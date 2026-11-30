@@ -127,8 +127,7 @@ func (s *serverInstrumentation) requestAttributes(callCtx *a2asrv.CallContext, m
 }
 
 // requestedProtocolVersion returns the version the request is handled with, which is the one requested
-// by the client. Transports which declare a served version treat a missing A2A-Version as 0.3. Other
-// transports accept any version, so the version is only known if the client sent one.
+// by the client.
 func requestedProtocolVersion(callCtx *a2asrv.CallContext) string {
 	if callCtx.ProtocolVersion != "" {
 		return string(callCtx.ClientProtocolVersion())
