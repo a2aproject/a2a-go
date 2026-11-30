@@ -38,7 +38,7 @@ import (
 // The provided [ExecutorContext] should be used as a [a2a.TaskInfoProvider] argument
 // for [a2a.Event]-s constructor functions, for example:
 //
-//	a2a.NewSubmittedTask(execCtx, a2a.TaskStateSubmitted, nil)
+//	a2a.NewSubmittedTask(execCtx, nil)
 //	a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil)
 //	a2a.NewArtifactEvent(execCtx, parts...)
 //	a2a.NewArtifactUpdateEvent(execCtx, artifactID, parts...)
@@ -57,7 +57,7 @@ import (
 //	func Execute(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
 //		return func(yield func(a2a.Event, error) bool) {
 //			if execCtx.StoredTask == nil {
-//				if !yield(a2a.NewSubmittedTask(execCtx, a2a.TaskStateSubmitted, nil), nil) {
+//				if !yield(a2a.NewSubmittedTask(execCtx, nil), nil) {
 //					return
 //				}
 //			}
