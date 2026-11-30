@@ -38,12 +38,15 @@ type Factory struct {
 
 type transportKey struct {
 	protocol       a2a.TransportProtocol
-	protocolSemver a2a.ProtocolVersion // must start with v
+	protocolSemver a2a.ProtocolVersion // vMAJOR.MINOR if valid semver
 }
 
 func makeTransportKey(version a2a.ProtocolVersion, protocol a2a.TransportProtocol) transportKey {
 	if !strings.HasPrefix(string(version), "v") {
 		version = a2a.ProtocolVersion("v" + string(version))
+	}
+	if mm := semver.MajorMinor(string(version)); mm != "" {
+		version = a2a.ProtocolVersion(mm)
 	}
 	return transportKey{protocol, version}
 }

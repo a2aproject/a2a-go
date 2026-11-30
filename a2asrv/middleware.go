@@ -20,6 +20,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/compat"
 )
 
 type callContextKeyType struct{}
@@ -64,12 +65,17 @@ func (cc *CallContext) Method() string {
 }
 
 // ClientProtocolVersion returns the A2A protocol version requested by the client in the A2A-Version
-// service parameter. A missing or empty value means "0.3".
+// service parameter, normalized to "Major.Minor" (e.g. "1.0.0" becomes "1.0"). A missing or empty
+// value means "0.3". Values which are not valid versions are returned as is.
 func (cc *CallContext) ClientProtocolVersion() a2a.ProtocolVersion {
-	if versions, _ := cc.svcParams.Get(a2a.SvcParamVersion); len(versions) > 0 && versions[0] != "" {
-		return a2a.ProtocolVersion(versions[0])
+	versions, _ := cc.svcParams.Get(a2a.SvcParamVersion)
+	if len(versions) == 0 || versions[0] == "" {
+		return "0.3"
 	}
-	return "0.3"
+	if mm := compat.MajorMinor(a2a.ProtocolVersion(versions[0])); mm != "" {
+		return a2a.ProtocolVersion(mm[1:])
+	}
+	return a2a.ProtocolVersion(versions[0])
 }
 
 // ServiceParams returns metadata of the request which created the call context.

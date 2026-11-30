@@ -272,6 +272,7 @@ func TestRequestedProtocolVersion(t *testing.T) {
 		{name: "older client on newer interface", served: "1.1", header: []string{"1.0"}, want: "1.0"},
 		{name: "no header on declared version", served: a2a.Version, want: "0.3"},
 		{name: "header without declared version", header: []string{"1.0"}, want: "1.0"},
+		{name: "patch version without declared version", header: []string{"1.0.0"}, want: "1.0"},
 		{name: "no header without declared version", want: ""},
 	}
 	for _, tc := range testCases {

@@ -129,11 +129,9 @@ func (s *serverInstrumentation) requestAttributes(callCtx *a2asrv.CallContext, m
 // requestedProtocolVersion returns the version the request is handled with, which is the one requested
 // by the client.
 func requestedProtocolVersion(callCtx *a2asrv.CallContext) string {
-	if callCtx.ProtocolVersion != "" {
-		return string(callCtx.ClientProtocolVersion())
+	versions, _ := callCtx.ServiceParams().Get(a2a.SvcParamVersion)
+	if callCtx.ProtocolVersion == "" && len(versions) != 1 {
+		return ""
 	}
-	if versions, ok := callCtx.ServiceParams().Get(a2a.SvcParamVersion); ok && len(versions) == 1 {
-		return versions[0]
-	}
-	return ""
+	return string(callCtx.ClientProtocolVersion())
 }
