@@ -50,7 +50,8 @@ type CallContext struct {
 	User *User
 
 	// ProtocolVersion is the A2A protocol version served by the transport that received the request.
-	// When set, requests with a different A2A-Version are rejected with [a2a.ErrVersionNotSupported].
+	// When set, requests with a different major A2A-Version or a newer minor one are rejected with
+	// [a2a.ErrVersionNotSupported].
 	ProtocolVersion a2a.ProtocolVersion
 
 	// tenant is an optional ID of the agent owner.
@@ -60,6 +61,15 @@ type CallContext struct {
 // Method returns the name of the RequestHandler method which is being executed.
 func (cc *CallContext) Method() string {
 	return cc.method
+}
+
+// ClientProtocolVersion returns the A2A protocol version requested by the client in the A2A-Version
+// service parameter. A missing or empty value means "0.3".
+func (cc *CallContext) ClientProtocolVersion() a2a.ProtocolVersion {
+	if versions, _ := cc.svcParams.Get(a2a.SvcParamVersion); len(versions) > 0 && versions[0] != "" {
+		return a2a.ProtocolVersion(versions[0])
+	}
+	return "0.3"
 }
 
 // ServiceParams returns metadata of the request which created the call context.

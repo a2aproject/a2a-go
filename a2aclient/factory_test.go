@@ -171,7 +171,7 @@ func TestFactory_TransportSelection(t *testing.T) {
 			serverSupports:    []string{"jsonrpc:1.0"},
 			clientSupports:    []string{"jsonrpc:1.5"},
 			wantInterface:     "jsonrpc:1.0",
-			wantClientVersion: "1.5",
+			wantClientVersion: "1.0",
 		},
 		{
 			name:              "compatible same major version (server newer)",
@@ -179,6 +179,20 @@ func TestFactory_TransportSelection(t *testing.T) {
 			clientSupports:    []string{"jsonrpc:1.0"},
 			wantInterface:     "jsonrpc:1.5",
 			wantClientVersion: "1.0",
+		},
+		{
+			name:              "newest compatible client transport is used",
+			serverSupports:    []string{"jsonrpc:1.5"},
+			clientSupports:    []string{"jsonrpc:1.0", "jsonrpc:1.2", "jsonrpc:2.0"},
+			wantInterface:     "jsonrpc:1.5",
+			wantClientVersion: "1.2",
+		},
+		{
+			name:              "0.x client transport sends its own version",
+			serverSupports:    []string{"jsonrpc:0.2"},
+			clientSupports:    []string{"jsonrpc:0.3"},
+			wantInterface:     "jsonrpc:0.2",
+			wantClientVersion: "0.3",
 		},
 		{
 			name:              "patch version in card is not sent",

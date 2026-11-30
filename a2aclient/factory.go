@@ -194,16 +194,21 @@ func (f *Factory) selectTransport(available []*a2a.AgentInterface) ([]transportC
 
 		candidate, ok := f.transports[key]
 		candidateVersion := key.protocolSemver
-		if !ok { // if no exact version match fallback to compatibility by major version
+		if !ok { // if no exact version match fallback to the newest transport with the same major version
+			var transportVersion a2a.ProtocolVersion
 			for otherKey, tr := range f.transports {
-				if otherKey.protocol != key.protocol {
+				if otherKey.protocol != key.protocol || semver.Major(string(key.protocolSemver)) != semver.Major(string(otherKey.protocolSemver)) {
 					continue
 				}
-				if semver.Major(string(key.protocolSemver)) == semver.Major(string(otherKey.protocolSemver)) {
-					candidate = tr
-					candidateVersion = otherKey.protocolSemver
-					break
+				if candidate == nil || semver.Compare(string(otherKey.protocolSemver), string(transportVersion)) > 0 {
+					candidate, transportVersion = tr, otherKey.protocolSemver
 				}
+			}
+			// From 1.x on, use the older of the two versions, so the client never requests a version newer than
+			// the server serves. 0.x minor versions are not compatible, so the transport's own version is sent.
+			v0 := semver.Major(string(transportVersion)) == "v0"
+			if candidate != nil && (v0 || semver.Compare(string(transportVersion), string(key.protocolSemver)) < 0) {
+				candidateVersion = transportVersion
 			}
 		}
 
