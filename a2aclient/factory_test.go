@@ -87,6 +87,7 @@ func TestFactory_TransportSelection(t *testing.T) {
 		connectFails      []string // specifies which transports fail to connect, used to test fallback logic
 		wantClientVersion a2a.ProtocolVersion
 		wantInterface     string
+		wantTransport     string // registered transport factory expected to be used
 		wantErr           bool
 	}{
 		{
@@ -208,6 +209,14 @@ func TestFactory_TransportSelection(t *testing.T) {
 			wantInterface:     "jsonrpc:0.3.0",
 			wantClientVersion: "0.3",
 		},
+		{
+			name:              "patch version in card matches client transport exactly",
+			serverSupports:    []string{"jsonrpc:1.0.0"},
+			clientSupports:    []string{"jsonrpc:1.0", "jsonrpc:1.1"},
+			wantInterface:     "jsonrpc:1.0.0",
+			wantTransport:     "jsonrpc:1.0",
+			wantClientVersion: "1.0",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -219,7 +228,7 @@ func TestFactory_TransportSelection(t *testing.T) {
 		}
 
 		t.Run(tc.name, func(t *testing.T) {
-			selectedProtocol := ""
+			selectedProtocol, selectedTransport := "", ""
 			options := make([]FactoryOption, len(tc.clientSupports))
 			for i, p := range tc.clientSupports {
 				protocol, version := parseProtocol(p)
@@ -227,6 +236,7 @@ func TestFactory_TransportSelection(t *testing.T) {
 					if slices.Contains(tc.connectFails, p) {
 						return nil, fmt.Errorf("connection failed")
 					}
+					selectedTransport = p
 					if strings.ContainsRune(p, ':') {
 						selectedProtocol = string(iface.ProtocolBinding) + ":" + string(iface.ProtocolVersion)
 					} else {
@@ -254,12 +264,15 @@ func TestFactory_TransportSelection(t *testing.T) {
 			if selectedProtocol != tc.wantInterface {
 				t.Fatalf("CreateFromCard() = %q, want %q", selectedProtocol, tc.wantInterface)
 			}
+			if tc.wantTransport != "" && selectedTransport != tc.wantTransport {
+				t.Fatalf("CreateFromCard() transport = %q, want %q", selectedTransport, tc.wantTransport)
+			}
 			if tc.wantClientVersion != "" && client.protocolVersion != tc.wantClientVersion {
 				t.Fatalf("CreateFromCard() client.protocolVersion = %q, want %q", client.protocolVersion, tc.wantClientVersion)
 			}
 
 			// CreateFromEndpoints
-			selectedProtocol = ""
+			selectedProtocol, selectedTransport = "", ""
 			client, err = factory.CreateFromEndpoints(ctx, makeEndpoints(tc.serverSupports))
 			if err != nil && !tc.wantErr {
 				t.Fatalf("CreateFromEndpoints() error = %v, want nil", err)
@@ -269,6 +282,9 @@ func TestFactory_TransportSelection(t *testing.T) {
 			}
 			if selectedProtocol != tc.wantInterface {
 				t.Fatalf("CreateFromEndpoints() = %q, want %q", selectedProtocol, tc.wantInterface)
+			}
+			if tc.wantTransport != "" && selectedTransport != tc.wantTransport {
+				t.Fatalf("CreateFromEndpoints() transport = %q, want %q", selectedTransport, tc.wantTransport)
 			}
 			if tc.wantClientVersion != "" && client.protocolVersion != tc.wantClientVersion {
 				t.Fatalf("CreateFromEndpoints() client.protocolVersion = %q, want %q", client.protocolVersion, tc.wantClientVersion)

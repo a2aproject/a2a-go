@@ -636,6 +636,7 @@ func TestCallContext_ClientProtocolVersion(t *testing.T) {
 		{name: "no header", want: "0.3"},
 		{name: "empty header", header: []string{""}, want: "0.3"},
 		{name: "1.1 header", header: []string{"1.1"}, want: "1.1"},
+		{name: "patch version is dropped", header: []string{"1.0.0"}, want: "1.0"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
