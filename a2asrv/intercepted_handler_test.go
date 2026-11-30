@@ -593,6 +593,12 @@ func TestInterceptedHandler_VersionNegotiation(t *testing.T) {
 		{name: "1.0 served, 1 header", served: a2a.Version, header: []string{"1"}},
 		{name: "1.0 served, 1.1 header", served: a2a.Version, header: []string{"1.1"}, wantErr: a2a.ErrVersionNotSupported},
 		{name: "1.0 served, invalid header", served: a2a.Version, header: []string{"latest"}, wantErr: a2a.ErrVersionNotSupported},
+		{name: "1.1 served, 1.0 header", served: "1.1", header: []string{"1.0"}},
+		{name: "1.1 served, 1.1 header", served: "1.1", header: []string{"1.1"}},
+		{name: "1.1 served, 1.2 header", served: "1.1", header: []string{"1.2"}, wantErr: a2a.ErrVersionNotSupported},
+		{name: "1.1 served, 2.0 header", served: "1.1", header: []string{"2.0"}, wantErr: a2a.ErrVersionNotSupported},
+		{name: "1.1 served, no header", served: "1.1", wantErr: a2a.ErrVersionNotSupported},
+		{name: "0.3 served, 0.2 header", served: "0.3", header: []string{"0.2"}, wantErr: a2a.ErrVersionNotSupported},
 	}
 	for _, tc := range tests {
 		for _, mc := range methodCalls {
@@ -616,6 +622,34 @@ func TestInterceptedHandler_VersionNegotiation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCallContext_ClientProtocolVersion(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		header []string
+		want   a2a.ProtocolVersion
+	}{
+		{name: "no header", want: "0.3"},
+		{name: "empty header", header: []string{""}, want: "0.3"},
+		{name: "1.1 header", header: []string{"1.1"}, want: "1.1"},
+		{name: "patch version is dropped", header: []string{"1.0.0"}, want: "1.0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			meta := map[string][]string{}
+			if tc.header != nil {
+				meta[a2a.SvcParamVersion] = tc.header
+			}
+			_, callCtx := NewCallContext(t.Context(), NewServiceParams(meta))
+			if got := callCtx.ClientProtocolVersion(); got != tc.want {
+				t.Fatalf("callCtx.ClientProtocolVersion() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

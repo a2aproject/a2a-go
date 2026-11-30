@@ -117,7 +117,7 @@ func (s *serverInstrumentation) startSpan(ctx context.Context, callCtx *a2asrv.C
 
 func (s *serverInstrumentation) requestAttributes(callCtx *a2asrv.CallContext, method string, req a2asrv.Request) []attribute.KeyValue {
 	attrs := requestAttributes(method, req.Payload)
-	if version := serverProtocolVersion(callCtx); version != "" {
+	if version := requestedProtocolVersion(callCtx); version != "" {
 		attrs = append(attrs, a2aProtocolVersionKey.String(version))
 	}
 	if tenant := callCtx.Tenant(); tenant != "" {
@@ -126,14 +126,12 @@ func (s *serverInstrumentation) requestAttributes(callCtx *a2asrv.CallContext, m
 	return append(attrs, s.agentAttributes...)
 }
 
-// serverProtocolVersion returns the version served by the transport. Transports which don't declare it
-// accept any version, so the version requested by the client is the one used.
-func serverProtocolVersion(callCtx *a2asrv.CallContext) string {
-	if callCtx.ProtocolVersion != "" {
-		return string(callCtx.ProtocolVersion)
+// requestedProtocolVersion returns the version the request is handled with, which is the one requested
+// by the client.
+func requestedProtocolVersion(callCtx *a2asrv.CallContext) string {
+	versions, _ := callCtx.ServiceParams().Get(a2a.SvcParamVersion)
+	if callCtx.ProtocolVersion == "" && len(versions) != 1 {
+		return ""
 	}
-	if versions, ok := callCtx.ServiceParams().Get(a2a.SvcParamVersion); ok && len(versions) == 1 {
-		return versions[0]
-	}
-	return ""
+	return string(callCtx.ClientProtocolVersion())
 }

@@ -285,20 +285,21 @@ func streamCall[Req any](
 }
 
 // checkProtocolVersion checks if the client's protocol version is compatible with the server's.
-// Unset or empty A2A-Version values are treated as "0.3". Only Major.Minor are compared.
+// Unset or empty A2A-Version values are treated as "0.3". Only Major.Minor are compared: the major
+// versions must match and the client's minor version must not be newer than the served one.
+// Minor versions of 0.x are not compatible with each other and must match.
 func checkProtocolVersion(callCtx *CallContext) error {
 	if callCtx.ProtocolVersion == "" {
 		return nil
 	}
-	versions, _ := callCtx.ServiceParams().Get(a2a.SvcParamVersion)
-	if len(versions) > 1 {
+	if versions, _ := callCtx.ServiceParams().Get(a2a.SvcParamVersion); len(versions) > 1 {
 		return fmt.Errorf("%w: %d protocol versions specified", a2a.ErrInvalidRequest, len(versions))
 	}
-	clientVersion := a2a.ProtocolVersion("0.3")
-	if len(versions) == 1 && versions[0] != "" {
-		clientVersion = a2a.ProtocolVersion(versions[0])
-	}
-	if mm := majorMinor(clientVersion); mm == "" || mm != majorMinor(callCtx.ProtocolVersion) {
+	clientVersion := callCtx.ClientProtocolVersion()
+	client, served := majorMinor(clientVersion), majorMinor(callCtx.ProtocolVersion)
+	compatibleV0 := semver.Major(served) == "v0" && client == served
+	compatibleV1Plus := semver.Major(served) != "v0" && semver.Major(client) == semver.Major(served) && semver.Compare(client, served) <= 0
+	if client == "" || !(compatibleV0 || compatibleV1Plus) {
 		return fmt.Errorf("%w: requested %q, served %q", a2a.ErrVersionNotSupported, clientVersion, callCtx.ProtocolVersion)
 	}
 	return nil

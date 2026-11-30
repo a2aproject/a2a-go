@@ -38,12 +38,15 @@ type Factory struct {
 
 type transportKey struct {
 	protocol       a2a.TransportProtocol
-	protocolSemver a2a.ProtocolVersion // must start with v
+	protocolSemver a2a.ProtocolVersion // vMAJOR.MINOR if valid semver
 }
 
 func makeTransportKey(version a2a.ProtocolVersion, protocol a2a.TransportProtocol) transportKey {
 	if !strings.HasPrefix(string(version), "v") {
 		version = a2a.ProtocolVersion("v" + string(version))
+	}
+	if mm := semver.MajorMinor(string(version)); mm != "" {
+		version = a2a.ProtocolVersion(mm)
 	}
 	return transportKey{protocol, version}
 }
@@ -194,16 +197,19 @@ func (f *Factory) selectTransport(available []*a2a.AgentInterface) ([]transportC
 
 		candidate, ok := f.transports[key]
 		candidateVersion := key.protocolSemver
-		if !ok { // if no exact version match fallback to compatibility by major version
+		if !ok { // if no exact version match fallback to the newest transport with the same major version
+			var transportVersion a2a.ProtocolVersion
 			for otherKey, tr := range f.transports {
-				if otherKey.protocol != key.protocol {
+				if otherKey.protocol != key.protocol || semver.Major(string(key.protocolSemver)) != semver.Major(string(otherKey.protocolSemver)) {
 					continue
 				}
-				if semver.Major(string(key.protocolSemver)) == semver.Major(string(otherKey.protocolSemver)) {
-					candidate = tr
-					candidateVersion = otherKey.protocolSemver
-					break
+				if candidate == nil || semver.Compare(string(otherKey.protocolSemver), string(transportVersion)) > 0 {
+					candidate, transportVersion = tr, otherKey.protocolSemver
 				}
+			}
+			v0 := semver.Major(string(transportVersion)) == "v0"
+			if candidate != nil && (v0 || semver.Compare(string(transportVersion), string(key.protocolSemver)) < 0) {
+				candidateVersion = transportVersion
 			}
 		}
 

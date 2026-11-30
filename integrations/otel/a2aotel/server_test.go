@@ -261,6 +261,36 @@ func TestServerPlugin_Spans(t *testing.T) {
 	}
 }
 
+func TestRequestedProtocolVersion(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name   string
+		served a2a.ProtocolVersion
+		header []string
+		want   string
+	}{
+		{name: "older client on newer interface", served: "1.1", header: []string{"1.0"}, want: "1.0"},
+		{name: "no header on declared version", served: a2a.Version, want: "0.3"},
+		{name: "header without declared version", header: []string{"1.0"}, want: "1.0"},
+		{name: "patch version without declared version", header: []string{"1.0.0"}, want: "1.0"},
+		{name: "no header without declared version", want: ""},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			params := map[string][]string{}
+			if tc.header != nil {
+				params[a2a.SvcParamVersion] = tc.header
+			}
+			_, callCtx := a2asrv.NewCallContext(t.Context(), a2asrv.NewServiceParams(params))
+			callCtx.ProtocolVersion = tc.served
+			if got := requestedProtocolVersion(callCtx); got != tc.want {
+				t.Fatalf("requestedProtocolVersion() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestServerPlugin_TransportSpan(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
