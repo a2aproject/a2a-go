@@ -16,6 +16,7 @@ package eventpipe
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -23,6 +24,9 @@ import (
 )
 
 const defaultBufferSize = 256
+
+// ErrPipeClosed is returned by [Reader.Read] when the pipe is closed and drained.
+var ErrPipeClosed = errors.New("pipe is closed")
 
 // Reader is an interface for reading events.
 type Reader interface {
@@ -121,7 +125,7 @@ func (r *pipeReader) Read(ctx context.Context) (a2a.Event, error) {
 		case event := <-r.events:
 			return event, nil
 		default:
-			return nil, eventqueue.ErrQueueClosed
+			return nil, ErrPipeClosed
 		}
 	}
 }

@@ -344,7 +344,7 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 		agentEvents:   pipe.Reader,
 		handleEventFn: processor.Process,
 		handleErrorFn: func(ctx context.Context, err error) (a2a.SendMessageResult, error) {
-			if errors.Is(err, eventqueue.ErrQueueClosed) {
+			if errors.Is(err, eventpipe.ErrPipeClosed) {
 				return processor.ProcessError(ctx, err)
 			}
 			return nil, err

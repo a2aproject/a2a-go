@@ -131,7 +131,7 @@ The detached context is critical: even if the client disconnects, the execution 
 1. Delegates to `updateManager.Process(ctx, event)` to validate and persist the event.
 2. Handles OCC errors from concurrent cancelation (see "OCC Error Handling in the Processor" below).
 3. Sends push notifications.
-4. Returns `ProcessorResult` with `ExecutionResult` set only for terminal events (`IsTerminal`). If the agent returns without one, the producer closes the pipe, the consumer drains it and `ProcessError(eventqueue.ErrQueueClosed)` returns the latest task as the result.
+4. Returns `ProcessorResult` with `ExecutionResult` set only for terminal events (`IsTerminal`). If the agent returns without one, the producer closes the pipe, the consumer drains it and `ProcessError(eventpipe.ErrPipeClosed)` returns the latest task as the result.
 
 `updateManager.Process` (taskupdate/manager.go:69) handles different event types:
 
