@@ -1898,6 +1898,49 @@ func TestRequestHandler_CancelTask_AgentCancelFails(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_CancelTask_AgentReturnsInNonTerminalState(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name   string
+		events func(execCtx *ExecutorContext) []a2a.Event
+	}{
+		{
+			name: "input-required",
+			events: func(execCtx *ExecutorContext) []a2a.Event {
+				return []a2a.Event{a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil)}
+			},
+		},
+		{
+			name:   "no events",
+			events: func(*ExecutorContext) []a2a.Event { return nil },
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			taskToCancel := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+			store := testutil.NewTestTaskStore().WithTasks(t, taskToCancel)
+			executor := &mockAgentExecutor{
+				CancelFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					return func(yield func(a2a.Event, error) bool) {
+						for _, event := range tc.events(execCtx) {
+							if !yield(event, nil) {
+								return
+							}
+						}
+					}
+				},
+			}
+			handler := NewHandler(executor, WithTaskStore(store))
+
+			_, err := handler.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: taskToCancel.ID})
+			if !errors.Is(err, a2a.ErrTaskNotCancelable) {
+				t.Fatalf("CancelTask() error = %v, want %v", err, a2a.ErrTaskNotCancelable)
+			}
+		})
+	}
+}
+
 func TestRequestHandler_CancelTask_ConcurrentModificationExhaustsRetries(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

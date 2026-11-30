@@ -343,13 +343,24 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 	handler := &executionHandler{
 		agentEvents:   pipe.Reader,
 		handleEventFn: processor.Process,
-		handleErrorFn: func(ctx context.Context, err error) (a2a.SendMessageResult, error) { return nil, err },
+		handleErrorFn: func(ctx context.Context, err error) (a2a.SendMessageResult, error) {
+			if errors.Is(err, eventqueue.ErrQueueClosed) {
+				return processor.ProcessError(ctx, err)
+			}
+			return nil, err
+		},
 	}
 	tracker := newInactivityTracker(m.inactivityTimeout)
 	producerWriter := newActivityTrackingWriter(pipe.Writer, tracker)
 	result, err := runProducerConsumer(
 		ctx,
-		func(ctx context.Context) error { return canceler.Cancel(ctx, producerWriter) },
+		func(ctx context.Context) error {
+			if err := canceler.Cancel(ctx, producerWriter); err != nil {
+				return err
+			}
+			pipe.Close()
+			return nil
+		},
 		handler.processEvents,
 		nil,
 		m.panicHandler,
