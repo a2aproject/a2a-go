@@ -605,12 +605,13 @@ func ToProtoTaskPushConfig(config *a2a.PushConfig) (*a2apb.TaskPushNotificationC
 	}
 
 	pConf := &a2apb.TaskPushNotificationConfig{
-		Tenant:         config.Tenant,
-		TaskId:         string(config.TaskID),
-		Id:             config.ID,
-		Url:            config.URL,
-		Token:          config.Token,
-		Authentication: auth,
+		Tenant:          config.Tenant,
+		TaskId:          string(config.TaskID),
+		Id:              config.ID,
+		Url:             config.URL,
+		Token:           config.Token,
+		Authentication:  auth,
+		ProtocolVersion: string(config.ProtocolVersion),
 	}
 
 	return pConf, nil

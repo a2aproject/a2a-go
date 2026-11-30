@@ -83,6 +83,10 @@ type PushConfig struct {
 
 	// URL is the callback URL where the agent should send push notifications.
 	URL string `json:"url" yaml:"url" mapstructure:"url"`
+
+	// ProtocolVersion is the A2A protocol version to use when delivering the notification.
+	// Defaults to the version of the request that created the configuration, or "1.0" if unset.
+	ProtocolVersion ProtocolVersion `json:"protocolVersion,omitempty" yaml:"protocolVersion,omitempty" mapstructure:"protocolVersion,omitempty"`
 }
 
 // TaskPushConfig is an alias for PushConfig for backward compatibility.

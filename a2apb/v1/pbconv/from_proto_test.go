@@ -303,18 +303,20 @@ func TestFromProto_fromProtoSendMessageRequest(t *testing.T) {
 		ReturnImmediately: true,
 		HistoryLength:     &historyLen,
 		TaskPushNotificationConfig: &a2apb.TaskPushNotificationConfig{
-			Id:    "push-config",
-			Url:   "http://example.com/hook",
-			Token: "secret",
+			Id:              "push-config",
+			Url:             "http://example.com/hook",
+			Token:           "secret",
+			ProtocolVersion: "1.1",
 		},
 	}
 	a2aConf := &a2a.SendMessageConfig{
 		ReturnImmediately: true,
 		HistoryLength:     &a2aHistoryLen,
 		PushConfig: &a2a.PushConfig{
-			ID:    "push-config",
-			URL:   "http://example.com/hook",
-			Token: "secret",
+			ID:              "push-config",
+			URL:             "http://example.com/hook",
+			Token:           "secret",
+			ProtocolVersion: "1.1",
 		},
 	}
 

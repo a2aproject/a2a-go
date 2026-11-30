@@ -20,12 +20,12 @@ import (
 	"iter"
 	"log/slog"
 	"slices"
-	"strings"
 
 	"github.com/google/uuid"
 	"golang.org/x/mod/semver"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/compat"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
@@ -158,7 +158,26 @@ func (h *InterceptedHandler) GetExtendedAgentCard(ctx context.Context, req *a2a.
 }
 
 func wrapCall(h *InterceptedHandler, next CallHandler) CallHandler {
-	return wrapWithPlugins(interceptCalls(h, next), h.plugins, Plugin.WrapCall)
+	return wrapWithPlugins(adaptToClientVersion(interceptCalls(h, next)), h.plugins, Plugin.WrapCall)
+}
+
+// adaptToClientVersion converts call results to the protocol version requested by the client.
+func adaptToClientVersion(next CallHandler) CallHandler {
+	return func(ctx context.Context, callCtx *CallContext, req Request) iter.Seq2[any, error] {
+		return func(yield func(any, error) bool) {
+			for payload, err := range next(ctx, callCtx, req) {
+				if err == nil {
+					var ok bool
+					if payload, ok = compat.ToVersion(payload, callCtx.ClientProtocolVersion()); !ok {
+						continue
+					}
+				}
+				if !yield(payload, err) {
+					return
+				}
+			}
+		}
+	}
 }
 
 func interceptCalls(h *InterceptedHandler, next CallHandler) CallHandler {
@@ -296,19 +315,11 @@ func checkProtocolVersion(callCtx *CallContext) error {
 		return fmt.Errorf("%w: %d protocol versions specified", a2a.ErrInvalidRequest, len(versions))
 	}
 	clientVersion := callCtx.ClientProtocolVersion()
-	client, served := majorMinor(clientVersion), majorMinor(callCtx.ProtocolVersion)
+	client, served := compat.MajorMinor(clientVersion), compat.MajorMinor(callCtx.ProtocolVersion)
 	compatibleV0 := semver.Major(served) == "v0" && client == served
 	compatibleV1Plus := semver.Major(served) != "v0" && semver.Major(client) == semver.Major(served) && semver.Compare(client, served) <= 0
 	if client == "" || !(compatibleV0 || compatibleV1Plus) {
 		return fmt.Errorf("%w: requested %q, served %q", a2a.ErrVersionNotSupported, clientVersion, callCtx.ProtocolVersion)
 	}
 	return nil
-}
-
-func majorMinor(v a2a.ProtocolVersion) string {
-	s := string(v)
-	if !strings.HasPrefix(s, "v") {
-		s = "v" + s
-	}
-	return semver.MajorMinor(s)
 }

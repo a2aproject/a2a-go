@@ -632,12 +632,13 @@ func FromProtoTaskPushConfig(pTaskConfig *a2apb.TaskPushNotificationConfig) (*a2
 	}
 
 	return &a2a.PushConfig{
-		Tenant: pTaskConfig.GetTenant(),
-		TaskID: a2a.TaskID(pTaskConfig.GetTaskId()),
-		ID:     pTaskConfig.GetId(),
-		URL:    url,
-		Auth:   auth,
-		Token:  pTaskConfig.GetToken(),
+		Tenant:          pTaskConfig.GetTenant(),
+		TaskID:          a2a.TaskID(pTaskConfig.GetTaskId()),
+		ID:              pTaskConfig.GetId(),
+		URL:             url,
+		Auth:            auth,
+		Token:           pTaskConfig.GetToken(),
+		ProtocolVersion: a2a.ProtocolVersion(pTaskConfig.GetProtocolVersion()),
 	}, nil
 }
 

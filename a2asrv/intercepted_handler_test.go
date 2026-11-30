@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -32,6 +33,7 @@ type mockHandler struct {
 	lastCallContext        *CallContext
 	resultErr              error
 	GetTaskFn              func(context.Context, *a2a.GetTaskRequest) (*a2a.Task, error)
+	ListTasksFn            func(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error)
 	SendMessageFn          func(context.Context, *a2a.SendMessageRequest) (a2a.SendMessageResult, error)
 	SendStreamingMessageFn func(context.Context, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error]
 }
@@ -51,6 +53,9 @@ func (h *mockHandler) GetTask(ctx context.Context, req *a2a.GetTaskRequest) (*a2
 
 func (h *mockHandler) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
 	h.lastCallContext, _ = CallContextFrom(ctx)
+	if h.ListTasksFn != nil {
+		return h.ListTasksFn(ctx, req)
+	}
 	if h.resultErr != nil {
 		return nil, h.resultErr
 	}
@@ -652,6 +657,128 @@ func TestCallContext_ClientProtocolVersion(t *testing.T) {
 	}
 }
 
+func TestInterceptedHandler_AdaptsResultsKeepsNilTasks(t *testing.T) {
+	t.Parallel()
+	handler := &InterceptedHandler{Handler: &mockHandler{}}
+
+	got, err := handler.ListTasks(t.Context(), &a2a.ListTasksRequest{})
+	if err != nil {
+		t.Fatalf("handler.ListTasks() error = %v, want nil", err)
+	}
+	if got.Tasks != nil {
+		t.Fatalf("handler.ListTasks() Tasks = %v, want nil", got.Tasks)
+	}
+}
+
+func TestInterceptedHandler_AdaptsResultsToClientVersion(t *testing.T) {
+	t.Parallel()
+
+	ts := &a2a.Timestamp{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	status := a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: &ts.Time}
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
+	newTask := func() *a2a.Task {
+		return &a2a.Task{
+			ID:         "task",
+			ContextID:  "ctx",
+			Status:     status,
+			History:    []*a2a.Message{msg},
+			Artifacts:  []*a2a.Artifact{{ID: "art", StartGeneration: 1, EndGeneration: 2, UpdatedAt: ts}},
+			Generation: 3,
+			Timeline:   []*a2a.TimelineEntry{{Message: msg, Generation: 1, Timestamp: ts}},
+			CreatedAt:  ts,
+			UpdatedAt:  ts,
+		}
+	}
+	newEvents := func() []a2a.Event {
+		return []a2a.Event{
+			newTask(),
+			&a2a.TaskStatusUpdateEvent{TaskID: "task", ContextID: "ctx", Status: status, Generation: 4, Timestamp: ts},
+			&a2a.TaskArtifactUpdateEvent{TaskID: "task", ContextID: "ctx", Artifact: &a2a.Artifact{ID: "art", StartGeneration: 5, UpdatedAt: ts}, Generation: 5},
+			&a2a.TaskMessageUpdateEvent{TaskID: "task", ContextID: "ctx", Message: msg, Generation: 6, Timestamp: ts},
+		}
+	}
+	hiddenTask := &a2a.Task{ID: "task", ContextID: "ctx", Status: status, History: []*a2a.Message{msg}, Artifacts: []*a2a.Artifact{{ID: "art"}}}
+	hiddenEvents := []a2a.Event{
+		hiddenTask,
+		&a2a.TaskStatusUpdateEvent{TaskID: "task", ContextID: "ctx", Status: status},
+		&a2a.TaskArtifactUpdateEvent{TaskID: "task", ContextID: "ctx", Artifact: &a2a.Artifact{ID: "art"}},
+	}
+
+	tests := []struct {
+		name       string
+		header     []string
+		wantTask   *a2a.Task
+		wantEvents []a2a.Event
+	}{
+		{name: "no header", wantTask: hiddenTask, wantEvents: hiddenEvents},
+		{name: "1.0 header", header: []string{"1.0"}, wantTask: hiddenTask, wantEvents: hiddenEvents},
+		{name: "1.1 header", header: []string{"1.1"}, wantTask: newTask(), wantEvents: newEvents()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			task, events := newTask(), newEvents()
+			mockHandler := &mockHandler{
+				GetTaskFn: func(context.Context, *a2a.GetTaskRequest) (*a2a.Task, error) {
+					return task, nil
+				},
+				ListTasksFn: func(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+					return &a2a.ListTasksResponse{Tasks: []*a2a.Task{task}}, nil
+				},
+				SendStreamingMessageFn: func(context.Context, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
+					return func(yield func(a2a.Event, error) bool) {
+						for _, event := range events {
+							if !yield(event, nil) {
+								return
+							}
+						}
+					}
+				},
+			}
+			handler := &InterceptedHandler{Handler: mockHandler}
+			meta := map[string][]string{}
+			if tc.header != nil {
+				meta[a2a.SvcParamVersion] = tc.header
+			}
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(meta))
+
+			gotTask, err := handler.GetTask(ctx, &a2a.GetTaskRequest{})
+			if err != nil {
+				t.Fatalf("handler.GetTask() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(tc.wantTask, gotTask); diff != "" {
+				t.Fatalf("handler.GetTask() wrong result (-want +got) diff = %s", diff)
+			}
+
+			gotList, err := handler.ListTasks(ctx, &a2a.ListTasksRequest{})
+			if err != nil {
+				t.Fatalf("handler.ListTasks() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff([]*a2a.Task{tc.wantTask}, gotList.Tasks); diff != "" {
+				t.Fatalf("handler.ListTasks() wrong result (-want +got) diff = %s", diff)
+			}
+
+			var gotEvents []a2a.Event
+			for event, err := range handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{}) {
+				if err != nil {
+					t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
+				}
+				gotEvents = append(gotEvents, event)
+			}
+			if diff := cmp.Diff(tc.wantEvents, gotEvents); diff != "" {
+				t.Fatalf("handler.SendStreamingMessage() wrong result (-want +got) diff = %s", diff)
+			}
+
+			if diff := cmp.Diff(newTask(), task); diff != "" {
+				t.Fatalf("handler.GetTask() modified the handler result (-want +got) diff = %s", diff)
+			}
+			if diff := cmp.Diff(newEvents(), events); diff != "" {
+				t.Fatalf("handler.SendStreamingMessage() modified the handler events (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
 func TestInterceptedHandler_ContextDataPassing(t *testing.T) {
 	for _, tc := range methodCalls {
 		t.Run(tc.method, func(t *testing.T) {
@@ -777,8 +904,8 @@ func TestInterceptedHandler_EarlyReturn(t *testing.T) {
 	if err != nil {
 		t.Errorf("OnGetTask() error = %v, want nil", err)
 	}
-	if response != earlyResult {
-		t.Errorf("OnGetTask() response = %v, want %v", response, earlyResult)
+	if diff := cmp.Diff(earlyResult, response); diff != "" {
+		t.Errorf("OnGetTask() wrong result (-want +got) diff = %s", diff)
 	}
 	if handlerCalled {
 		t.Error("Handler.OnGetTask() was called, want it to be skipped")

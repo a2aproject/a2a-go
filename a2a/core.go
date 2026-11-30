@@ -32,8 +32,14 @@ const ProtocolDomain = "a2a-protocol.org"
 // ProtocolVersion is a string constant which represents a version of the protocol.
 type ProtocolVersion string
 
-// Version is the protocol version which SDK implements.
-const Version ProtocolVersion = "1.0"
+const (
+	// Version10 is the A2A protocol version 1.0.
+	Version10 ProtocolVersion = "1.0"
+	// Version11 is the A2A protocol version 1.1.
+	Version11 ProtocolVersion = "1.1"
+	// Version is the protocol version which SDK implements.
+	Version = Version10
+)
 
 // TaskInfoProvider provides information about the Task.
 type TaskInfoProvider interface {

@@ -506,6 +506,7 @@ func TestToProto_ToProtoTaskPushConfig(t *testing.T) {
 					Scheme:      "Bearer",
 					Credentials: "cred",
 				},
+				ProtocolVersion: "1.1",
 			},
 			want: &a2apb.TaskPushNotificationConfig{
 				TaskId: "t1",
@@ -516,6 +517,7 @@ func TestToProto_ToProtoTaskPushConfig(t *testing.T) {
 					Scheme:      "Bearer",
 					Credentials: "cred",
 				},
+				ProtocolVersion: "1.1",
 			},
 		},
 		{

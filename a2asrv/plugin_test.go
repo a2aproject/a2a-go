@@ -290,8 +290,8 @@ func TestWithPlugins_Retry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handler.GetTask() error = %v, want nil", err)
 	}
-	if got != wantTask {
-		t.Fatalf("handler.GetTask() = %v, want %v", got, wantTask)
+	if diff := cmp.Diff(wantTask, got); diff != "" {
+		t.Fatalf("handler.GetTask() wrong result (-want +got) diff = %s", diff)
 	}
 	if attempts != 2 {
 		t.Fatalf("handler.GetTask() attempts = %d, want 2", attempts)
