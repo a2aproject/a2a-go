@@ -158,7 +158,7 @@ func (h *InterceptedHandler) GetExtendedAgentCard(ctx context.Context, req *a2a.
 }
 
 func wrapCall(h *InterceptedHandler, next CallHandler) CallHandler {
-	return wrapWithPlugins(adaptToClientVersion(interceptCalls(h, next)), h.plugins, Plugin.WrapCall)
+	return adaptToClientVersion(wrapWithPlugins(interceptCalls(h, next), h.plugins, Plugin.WrapCall))
 }
 
 // adaptToClientVersion converts call results to the protocol version requested by the client.

@@ -322,8 +322,8 @@ func TestWithPlugins_EarlyAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handler.GetTask() error = %v, want nil", err)
 	}
-	if got != earlyTask {
-		t.Fatalf("handler.GetTask() = %v, want %v", got, earlyTask)
+	if diff := cmp.Diff(earlyTask, got); diff != "" {
+		t.Fatalf("handler.GetTask() wrong result (-want +got) diff = %s", diff)
 	}
 	if interceptorCalled {
 		t.Fatal("interceptor called, want plugin early answer")
