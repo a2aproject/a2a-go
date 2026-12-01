@@ -18,13 +18,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"mime"
 	"net/http"
+	"net/url"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/eventjson"
 	"github.com/a2aproject/a2a-go/v2/internal/jsonrpc"
 	"github.com/a2aproject/a2a-go/v2/internal/sse"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
@@ -56,9 +59,9 @@ func WithJSONRPCTransport(client *http.Client) FactoryOption {
 //
 //	httpClient := &http.Client{Timeout: 5 * time.Minute}
 //	client := NewFromCard(ctx, card, WithJSONRPCTransport(httpClient))
-func NewJSONRPCTransport(url string, client *http.Client) Transport {
+func NewJSONRPCTransport(serverURL string, client *http.Client) Transport {
 	t := &jsonrpcTransport{
-		url:        url,
+		url:        serverURL,
 		httpClient: client,
 	}
 
@@ -90,9 +93,21 @@ func (t *jsonrpcTransport) newHTTPRequest(ctx context.Context, method string, pa
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", t.url, bytes.NewBuffer(reqBody))
+	requestURL := t.url
+	if extraQuery := HTTPQueryParamsFrom(ctx); len(extraQuery) > 0 {
+		u, err := url.Parse(t.url)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse endpoint URL: %w", err)
+		}
+		query := u.Query()
+		utils.MergeQueryParams(query, extraQuery)
+		u.RawQuery = query.Encode()
+		requestURL = u.String()
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewBuffer(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+		return nil, fmt.Errorf("failed to create HTTP request: %w", utils.RedactURLError(err))
 	}
 
 	httpReq.Header.Set("Content-Type", jsonrpc.ContentJSON)
@@ -115,7 +130,7 @@ func (t *jsonrpcTransport) sendRequest(ctx context.Context, method string, param
 
 	httpResp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send HTTP request: %w", err)
+		return nil, fmt.Errorf("failed to send HTTP request: %w", utils.RedactURLError(err))
 	}
 	defer func() {
 		if err := httpResp.Body.Close(); err != nil {
@@ -124,7 +139,7 @@ func (t *jsonrpcTransport) sendRequest(ctx context.Context, method string, param
 	}()
 
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status: %s", httpResp.Status)
+		return nil, jsonrpc.FromHTTPError(httpResp)
 	}
 
 	var resp jsonrpc.ClientResponse
@@ -133,36 +148,38 @@ func (t *jsonrpcTransport) sendRequest(ctx context.Context, method string, param
 	}
 
 	if resp.Error != nil {
-		return nil, jsonrpc.FromJSONRPCError(resp.Error)
+		return nil, utils.WithServiceParams(jsonrpc.FromJSONRPCError(resp.Error), utils.ServiceParamsFromHeader(httpResp.Header))
 	}
 
 	return resp.Result, nil
 }
 
-// sendStreamingRequest sends a streaming JSON-RPC request and returns an SSE stream.
-func (t *jsonrpcTransport) sendStreamingRequest(ctx context.Context, method string, params ServiceParams, req any) (io.ReadCloser, error) {
+// sendStreamingRequest sends a streaming JSON-RPC request and returns an SSE stream with the
+// response headers.
+func (t *jsonrpcTransport) sendStreamingRequest(ctx context.Context, method string, params ServiceParams, req any) (io.ReadCloser, http.Header, error) {
 	httpReq, err := t.newHTTPRequest(ctx, method, params, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+		return nil, nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
 	httpReq.Header.Set("Accept", sse.ContentEventStream+", "+jsonrpc.ContentJSON)
 
 	httpResp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send HTTP request: %w", err)
+		return nil, nil, fmt.Errorf("failed to send HTTP request: %w", utils.RedactURLError(err))
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
+		statusErr := jsonrpc.FromHTTPError(httpResp)
 		if err := httpResp.Body.Close(); err != nil {
 			log.Error(ctx, "failed to close http response body", err)
 		}
-		return nil, fmt.Errorf("unexpected HTTP status: %s", httpResp.Status)
+		return nil, nil, statusErr
 	}
 	// The server may refuse a streaming call before opening a stream (e.g. task in a terminal
 	// state) and answer with a plain JSON-RPC error instead of SSE.
 	mediaType, _, err := mime.ParseMediaType(httpResp.Header.Get("Content-Type"))
 	if err != nil || mediaType == sse.ContentEventStream {
-		return httpResp.Body, nil
+		return httpResp.Body, httpResp.Header, nil
 	}
 	defer func() {
 		if err := httpResp.Body.Close(); err != nil {
@@ -172,14 +189,14 @@ func (t *jsonrpcTransport) sendStreamingRequest(ctx context.Context, method stri
 	if mediaType == jsonrpc.ContentJSON {
 		var resp jsonrpc.ClientResponse
 		if err := utils.DecodeJSON(httpResp.Body, &resp); err != nil {
-			return nil, fmt.Errorf("failed to decode non-streaming response: %w", err)
+			return nil, nil, fmt.Errorf("failed to decode non-streaming response: %w", err)
 		}
 		if resp.Error != nil {
-			return nil, jsonrpc.FromJSONRPCError(resp.Error)
+			return nil, nil, utils.WithServiceParams(jsonrpc.FromJSONRPCError(resp.Error), utils.ServiceParamsFromHeader(httpResp.Header))
 		}
-		return nil, fmt.Errorf("expected %s, got a non-error %s response", sse.ContentEventStream, mediaType)
+		return nil, nil, fmt.Errorf("expected %s, got a non-error %s response", sse.ContentEventStream, mediaType)
 	}
-	return nil, fmt.Errorf("unexpected Content-Type %q", mediaType)
+	return nil, nil, fmt.Errorf("unexpected Content-Type %q", mediaType)
 }
 
 // parseSSEStream parses Server-Sent Events and yields JSON-RPC responses.
@@ -234,7 +251,7 @@ func (t *jsonrpcTransport) SendMessage(ctx context.Context, params ServiceParams
 // It converts the SSE stream into a sequence of A2A events.
 func (t *jsonrpcTransport) streamRequestToEvents(ctx context.Context, method string, params ServiceParams, req any) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		body, err := t.sendStreamingRequest(ctx, method, params, req)
+		body, header, err := t.sendStreamingRequest(ctx, method, params, req)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -247,14 +264,27 @@ func (t *jsonrpcTransport) streamRequestToEvents(ctx context.Context, method str
 
 		for result, err := range parseSSEStream(body) {
 			if err != nil {
-				yield(nil, err)
+				yield(nil, utils.WithServiceParams(err, utils.ServiceParamsFromHeader(header)))
 				return
 			}
 
 			var sr a2a.StreamResponse
 			if err := json.Unmarshal(result, &sr); err != nil {
-				yield(nil, err)
-				return
+				if !errors.Is(err, eventjson.ErrUnknownEventType) {
+					yield(nil, err)
+					return
+				}
+				fields, err := eventjson.NonNullFields(result)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				if len(fields) == 0 {
+					yield(nil, fmt.Errorf("stream response has no payload"))
+					return
+				}
+				log.Debug(ctx, "skipping unknown JSON-RPC stream response", "fields", fields)
+				continue
 			}
 			event := sr.Event
 

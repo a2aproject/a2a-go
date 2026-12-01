@@ -24,7 +24,9 @@ import (
 	"github.com/a2aproject/a2a-go/v2/errordetails"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -433,6 +435,65 @@ func TestFromGRPCErrorEdgeCases(t *testing.T) {
 
 			if !errors.Is(gotBaseErr, wantErr) {
 				t.Errorf("FromGRPCError() base error = %v, want %v", gotBaseErr, wantErr)
+			}
+		})
+	}
+}
+
+func TestFromGRPCErrorWithMetadata(t *testing.T) {
+	t.Parallel()
+
+	header := metadata.Pairs("www-authenticate", "Bearer", "x-both", "h")
+	trailer := metadata.Pairs("x-both", "t")
+
+	got := FromGRPCErrorWithMetadata(status.Error(codes.Unauthenticated, "token expired"), header, trailer)
+	var a2aErr *a2a.Error
+	if !errors.As(got, &a2aErr) || !errors.Is(got, a2a.ErrUnauthenticated) || got.Error() != "token expired" {
+		t.Fatalf("FromGRPCErrorWithMetadata() = %v, want *a2a.Error wrapping %v", got, a2a.ErrUnauthenticated)
+	}
+	want := map[string][]string{"www-authenticate": {"Bearer"}, "x-both": {"h", "t"}}
+	if diff := cmp.Diff(want, a2aErr.ServiceParams); diff != "" {
+		t.Fatalf("FromGRPCErrorWithMetadata() ServiceParams wrong (-want +got):\n%s", diff)
+	}
+
+	plain := errors.New("simple error")
+	if got := FromGRPCErrorWithMetadata(plain, header); got != plain {
+		t.Fatalf("FromGRPCErrorWithMetadata(non-status error) = %v, want the error unchanged", got)
+	}
+	if got := FromGRPCErrorWithMetadata(nil, header); got != nil {
+		t.Fatalf("FromGRPCErrorWithMetadata(nil) = %v, want nil", got)
+	}
+
+	got = FromGRPCErrorWithMetadata(status.Error(codes.Internal, "boom"))
+	if !errors.As(got, &a2aErr) || a2aErr.ServiceParams != nil {
+		t.Fatalf("FromGRPCErrorWithMetadata() without metadata = %#v, want nil ServiceParams", got)
+	}
+}
+
+func TestFromGRPCErrorTransportCode(t *testing.T) {
+	t.Parallel()
+
+	withOtherDomain, err := status.New(codes.PermissionDenied, "denied").WithDetails(&errdetails.ErrorInfo{
+		Reason: "IAM_DENIED",
+		Domain: "googleapis.com",
+	})
+	if err != nil {
+		t.Fatalf("status.WithDetails() error = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{name: "without ErrorInfo", err: status.Error(codes.Unavailable, "down"), wantCode: "UNAVAILABLE"},
+		{name: "non-A2A ErrorInfo domain", err: withOtherDomain.Err(), wantCode: "PERMISSION_DENIED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var a2aErr *a2a.Error
+			if got := FromGRPCError(tc.err); !errors.As(got, &a2aErr) || a2aErr.TransportCode != tc.wantCode {
+				t.Fatalf("FromGRPCError() TransportCode = %q, want %q", a2aErr.TransportCode, tc.wantCode)
 			}
 		})
 	}

@@ -25,18 +25,22 @@ import (
 	"maps"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/errordetails"
+	"github.com/a2aproject/a2a-go/v2/internal/eventjson"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
+	"github.com/a2aproject/a2a-go/v2/log"
 )
 
 // Content-Type header values.
 const (
-	ContentJSON    = "application/json"
-	ContentA2AJSON = "application/a2a+json"
+	ContentJSON             = "application/json"
+	ContentA2AJSON          = "application/a2a+json"
+	ContentA2AAgentCardJSON = "application/a2a-agent-card+json"
 )
 
 // Query parameter names for the v1 HTTP+JSON binding.
@@ -240,6 +244,10 @@ type ErrorBodyJSON struct {
 
 // ConvertErrorBody converts a parsed google.rpc.Status error body into an a2a error.
 func ConvertErrorBody(body *ErrorBodyJSON) error {
+	return convertErrorBody(body, 0)
+}
+
+func convertErrorBody(body *ErrorBodyJSON, httpStatus int) error {
 	var reason string
 	var typedDetails []*errordetails.Typed
 	errInfoMeta := make(map[string]string)
@@ -285,6 +293,13 @@ func ConvertErrorBody(body *ErrorBodyJSON) error {
 	}
 
 	out := a2a.NewError(baseErr, body.Message)
+	if reason == "" {
+		if code := httpStatus; code != 0 {
+			out.TransportCode = strconv.Itoa(code)
+		} else if body.Code != 0 {
+			out.TransportCode = strconv.Itoa(body.Code)
+		}
+	}
 	if len(errInfoMeta) > 0 {
 		out = out.WithErrorInfoMeta(errInfoMeta)
 	}
@@ -310,10 +325,15 @@ const (
 	maxErrorBodyQuoteBytes = 4096
 )
 
-// FromRESTError converts an HTTP error response to an a2a error.
+// FromRESTError converts an HTTP error response to an [a2a.Error] carrying the response headers as
+// [a2a.Error.ServiceParams].
 // Bodies in google.rpc.Status format are mapped using their ErrorInfo reason. Any other body, for example
 // an auth, proxy or gateway error, is mapped using the HTTP status code and quoted in the error message.
 func FromRESTError(resp *http.Response) error {
+	return utils.WithServiceParams(fromRESTError(resp), utils.ServiceParamsFromHeader(resp.Header))
+}
+
+func fromRESTError(resp *http.Response) error {
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyReadBytes))
 	if isJSONErrorContentType(resp.Header.Get("Content-Type")) {
 		var parsed struct {
@@ -321,10 +341,13 @@ func FromRESTError(resp *http.Response) error {
 		}
 		err := utils.DecodeJSON(bytes.NewReader(body), &parsed)
 		if err == nil && parsed.Error != nil {
-			return ConvertErrorBody(parsed.Error)
+			return convertErrorBody(parsed.Error, resp.StatusCode)
 		}
 		if errors.Is(err, utils.ErrTrailingData) {
-			return fmt.Errorf("failed to decode error response: %w: %w", err, a2a.ErrParseError)
+			return &a2a.Error{
+				Err:           fmt.Errorf("failed to decode error response: %w: %w", err, a2a.ErrParseError),
+				TransportCode: strconv.Itoa(resp.StatusCode),
+			}
 		}
 	}
 	return fromHTTPStatus(resp.StatusCode, body, readErr)
@@ -358,7 +381,9 @@ func fromHTTPStatus(statusCode int, body []byte, readErr error) error {
 	if readErr != nil {
 		msg += fmt.Sprintf(" (failed to read response body: %v)", readErr)
 	}
-	return a2a.NewError(errorFromHTTPStatus(statusCode, a2a.ErrServerError), msg)
+	out := a2a.NewError(errorFromHTTPStatus(statusCode, a2a.ErrServerError), msg)
+	out.TransportCode = strconv.Itoa(statusCode)
+	return out
 }
 
 // streamResponse is the JSON shape of a REST SSE stream response.
@@ -370,9 +395,10 @@ type streamResponse struct {
 	Error          *ErrorBodyJSON               `json:"error,omitempty"`
 }
 
-// ParseStreamResponse parses raw SSE stream data in a single JSON unmarshal.
-// Returns (event, nil) for event payloads or (nil, err) for server-side errors.
-func ParseStreamResponse(data []byte) (a2a.Event, error) {
+// ParseStreamResponse parses raw SSE stream data.
+// It returns (nil, nil) for an unknown payload that the caller must skip,
+// (event, nil) for known events, or (nil, err) for invalid responses and server errors.
+func ParseStreamResponse(ctx context.Context, data []byte) (a2a.Event, error) {
 	var wrapper streamResponse
 	if err := json.Unmarshal(data, &wrapper); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal stream response: %w", err)
@@ -401,7 +427,15 @@ func ParseStreamResponse(data []byte) (a2a.Event, error) {
 		n++
 	}
 	if n == 0 {
-		return nil, fmt.Errorf("unknown stream response type")
+		fields, err := eventjson.NonNullFields(data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unmarshal stream response: %w", err)
+		}
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("stream response has no payload")
+		}
+		log.Debug(ctx, "skipping unknown REST stream response", "fields", fields)
+		return nil, nil
 	}
 	if n != 1 {
 		return nil, fmt.Errorf("expected exactly one stream response type, got %d", n)

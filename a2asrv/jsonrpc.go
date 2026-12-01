@@ -52,6 +52,7 @@ func (h *jsonrpcHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 	ctx, callCtx := NewCallContext(ctx, newHTTPServiceParams(req))
 	callCtx.ProtocolVersion = a2a.Version
+	rw = withActivatedExtensions(rw, callCtx)
 
 	if req.Method != "POST" {
 		h.writeJSONRPCError(ctx, rw, a2a.ErrInvalidRequest, nil)
@@ -68,11 +69,16 @@ func (h *jsonrpcHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	dec := json.NewDecoder(req.Body)
 	dec.UseNumber()
 	if err := dec.Decode(&payload); err != nil {
-		h.writeJSONRPCError(ctx, rw, handleUnmarshalError(err), nil)
+		requestErr := a2a.ErrParseError
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			requestErr = a2a.ErrInvalidRequest
+		}
+		h.writeJSONRPCError(ctx, rw, requestErr, nil)
 		return
 	}
 	if err := utils.ExpectEOF(dec); err != nil {
-		h.writeJSONRPCError(ctx, rw, handleUnmarshalError(err), nil)
+		h.writeJSONRPCError(ctx, rw, a2a.ErrParseError, nil)
 		return
 	}
 

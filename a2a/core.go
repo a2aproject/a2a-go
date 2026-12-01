@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/internal/eventjson"
 	"github.com/google/uuid"
 )
 
@@ -141,7 +142,7 @@ func (sr *StreamResponse) UnmarshalJSON(data []byte) error {
 		n++
 	}
 	if n == 0 {
-		return fmt.Errorf("unknown event type: %v", jsonKeys(data))
+		return fmt.Errorf("%w: %v", eventjson.ErrUnknownEventType, jsonKeys(data))
 	}
 	if n != 1 {
 		return fmt.Errorf("expected exactly one event type, got %d", n)
@@ -372,6 +373,7 @@ type Task struct {
 
 // NewSubmittedTask is a utility for creating a Task in submitted state from the initial Message.
 // New values are generated for task and context id when they are missing.
+// A nil initialMessage leaves the task history empty.
 func NewSubmittedTask(infoProvider TaskInfoProvider, initialMessage *Message) *Task {
 	taskInfo := infoProvider.TaskInfo()
 	taskID := taskInfo.TaskID
@@ -382,12 +384,15 @@ func NewSubmittedTask(infoProvider TaskInfoProvider, initialMessage *Message) *T
 	if contextID == "" {
 		contextID = NewContextID()
 	}
-	return &Task{
+	task := &Task{
 		ID:        taskID,
 		ContextID: contextID,
 		Status:    TaskStatus{State: TaskStateSubmitted},
-		History:   []*Message{initialMessage},
 	}
+	if initialMessage != nil {
+		task.History = []*Message{initialMessage}
+	}
+	return task
 }
 
 // TaskStatus represents the status of a task at a specific point in time.
@@ -773,16 +778,17 @@ func (p *Part) UnmarshalJSON(b []byte) error {
 		content = *wrapper.Raw
 		n++
 	}
-	if len(wrapper.Data) > 0 {
+	if wrapper.URL != nil && *wrapper.URL != "" {
+		content = *wrapper.URL
+		n++
+	}
+	// An explicit null data value is content only when no other field is set.
+	if len(wrapper.Data) > 0 && (n == 0 || string(wrapper.Data) != "null") {
 		var data any
 		if err := json.Unmarshal(wrapper.Data, &data); err != nil {
 			return err
 		}
 		content = Data{Value: data}
-		n++
-	}
-	if wrapper.URL != nil && *wrapper.URL != "" {
-		content = *wrapper.URL
 		n++
 	}
 

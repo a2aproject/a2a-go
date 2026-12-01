@@ -121,17 +121,51 @@ func TestPartJSONCodecEmptyContent(t *testing.T) {
 	}
 }
 
-func TestPartJSONUnmarshalNullDataWithOtherContent(t *testing.T) {
+func TestPartJSONUnmarshalNullContentFields(t *testing.T) {
 	t.Parallel()
 
-	input := `{"text":"hello","data":null}`
-	var got Part
-	err := json.Unmarshal([]byte(input), &got)
-	if err == nil {
-		t.Fatalf("json.Unmarshal(%s) error = nil, want error", input)
+	tests := []struct {
+		name    string
+		json    string
+		want    *Part
+		wantErr string
+	}{
+		{name: "text with null data", json: `{"text":"hello","data":null}`, want: NewTextPart("hello")},
+		{name: "raw with null data", json: `{"raw":"//4=","data":null}`, want: NewRawPart([]byte{0xFF, 0xFE})},
+		{name: "url with null data", json: `{"url":"https://cats.com/1.png","data":null}`, want: NewFileURLPart("https://cats.com/1.png", "")},
+		{name: "url with null data and null text", json: `{"url":"https://cats.com/1.png","data":null,"text":null}`, want: NewFileURLPart("https://cats.com/1.png", "")},
+		{name: "text with null data and metadata", json: `{"text":"hello","data":null,"metadata":{"k":"v"}}`, want: &Part{Content: Text("hello"), Metadata: map[string]any{"k": "v"}}},
+		{name: "data with null text", json: `{"data":{"a":1},"text":null}`, want: NewDataPart(map[string]any{"a": float64(1)})},
+		{name: "data with null raw", json: `{"data":{"a":1},"raw":null}`, want: NewDataPart(map[string]any{"a": float64(1)})},
+		{name: "data with null url", json: `{"data":{"a":1},"url":null}`, want: NewDataPart(map[string]any{"a": float64(1)})},
+		{name: "text with null raw and url", json: `{"text":"hello","raw":null,"url":null}`, want: NewTextPart("hello")},
+		{name: "raw with null text", json: `{"raw":"//4=","text":null}`, want: NewRawPart([]byte{0xFF, 0xFE})},
+		{name: "null data with null text", json: `{"data":null,"text":null}`, want: NewDataPart(nil)},
+		{name: "null data with null raw and url", json: `{"data":null,"raw":null,"url":null}`, want: NewDataPart(nil)},
+		{name: "only null text", json: `{"text":null}`, wantErr: "unknown part content type: [text]"},
+		{name: "text with non-null data", json: `{"text":"hello","data":{"a":1}}`, wantErr: "expected exactly one of text, raw, data, or url, got 2"},
+		{name: "text with raw and null data", json: `{"text":"hello","raw":"//4=","data":null}`, wantErr: "expected exactly one of text, raw, data, or url, got 2"},
 	}
-	if want := "expected exactly one of text, raw, data, or url, got 2"; err.Error() != want {
-		t.Fatalf("json.Unmarshal(%s) error = %v, want %v", input, err, want)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got Part
+			err := json.Unmarshal([]byte(tc.json), &got)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("json.Unmarshal(%s) error = %v, want %v", tc.json, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("json.Unmarshal(%s) error = %v, want nil", tc.json, err)
+			}
+			if diff := cmp.Diff(tc.want, &got); diff != "" {
+				t.Fatalf("json.Unmarshal(%s) wrong result (-want +got) diff = %s", tc.json, diff)
+			}
+		})
 	}
 }
 
@@ -172,6 +206,94 @@ func TestSecuritySchemeJSONCodec(t *testing.T) {
 	if !reflect.DeepEqual(decodedJSON, decodedBack) {
 		t.Fatalf("Decoding back failed:\ngot: %s \nwant: %s", decodedBack, decodedJSON)
 	}
+}
+
+func TestOAuth2SecuritySchemeJSONMarshalPointerFlows(t *testing.T) {
+	t.Parallel()
+
+	scopes := map[string]string{"read": "read data"}
+	tests := []struct {
+		name  string
+		flows OAuthFlows
+		want  string
+	}{
+		{
+			name:  "authorization code",
+			flows: &AuthorizationCodeOAuthFlow{AuthorizationURL: "auth", TokenURL: "token", Scopes: scopes, PKCERequired: true},
+			want:  `{"flows":{"authorizationCode":{"authorizationUrl":"auth","tokenUrl":"token","scopes":{"read":"read data"},"pkceRequired":true}}}`,
+		},
+		{
+			name:  "client credentials",
+			flows: &ClientCredentialsOAuthFlow{TokenURL: "token", Scopes: scopes},
+			want:  `{"flows":{"clientCredentials":{"tokenUrl":"token","scopes":{"read":"read data"}}}}`,
+		},
+		{
+			name:  "implicit",
+			flows: &ImplicitOAuthFlow{AuthorizationURL: "auth", Scopes: scopes},
+			want:  `{"flows":{"implicit":{"authorizationUrl":"auth","scopes":{"read":"read data"}}}}`,
+		},
+		{
+			name:  "password",
+			flows: &PasswordOAuthFlow{TokenURL: "token", Scopes: scopes},
+			want:  `{"flows":{"password":{"tokenUrl":"token","scopes":{"read":"read data"}}}}`,
+		},
+		{
+			name:  "device code",
+			flows: &DeviceCodeOAuthFlow{DeviceAuthorizationURL: "device", TokenURL: "token", Scopes: scopes},
+			want:  `{"flows":{"deviceCode":{"deviceAuthorizationUrl":"device","tokenUrl":"token","scopes":{"read":"read data"}}}}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := mustMarshal(t, OAuth2SecurityScheme{Flows: tc.flows})
+			if diff := cmp.Diff(mustDecodeJSON(t, tc.want), mustDecodeJSON(t, got)); diff != "" {
+				t.Fatalf("json.Marshal() wrong result (-want +got) diff = %s", diff)
+			}
+
+			var decoded OAuth2SecurityScheme
+			mustUnmarshal(t, []byte(got), &decoded)
+			valueFlows := reflect.ValueOf(tc.flows).Elem().Interface()
+			if diff := cmp.Diff(valueFlows, decoded.Flows); diff != "" {
+				t.Fatalf("json.Unmarshal() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestOAuth2SecuritySchemeJSONMarshalNilFlows(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		flows OAuthFlows
+	}{
+		{name: "nil", flows: nil},
+		{name: "nil authorization code pointer", flows: (*AuthorizationCodeOAuthFlow)(nil)},
+		{name: "nil client credentials pointer", flows: (*ClientCredentialsOAuthFlow)(nil)},
+		{name: "nil implicit pointer", flows: (*ImplicitOAuthFlow)(nil)},
+		{name: "nil password pointer", flows: (*PasswordOAuthFlow)(nil)},
+		{name: "nil device code pointer", flows: (*DeviceCodeOAuthFlow)(nil)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got, err := json.Marshal(OAuth2SecurityScheme{Flows: tc.flows}); err == nil {
+				t.Fatalf("json.Marshal() = %s, want error", got)
+			}
+		})
+	}
+}
+
+func mustDecodeJSON(t *testing.T, s string) any {
+	t.Helper()
+	var v any
+	mustUnmarshal(t, []byte(s), &v)
+	return v
 }
 
 func TestSecurityRequirementsJSONMarshal(t *testing.T) {

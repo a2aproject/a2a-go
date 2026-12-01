@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aevent"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/limiter"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
@@ -34,10 +35,10 @@ import (
 var (
 	// ErrExecutionInProgress is returned when a caller attempts to start an execution for
 	// a Task concurrently with another execution.
-	ErrExecutionInProgress = errors.New("task execution is already in progress")
+	ErrExecutionInProgress = a2a.NewError(a2a.ErrUnsupportedOperation, "task execution is already in progress")
 	// ErrCancelationInProgress is returned when a caller attempts to start an execution for
 	// a Task concurrently with its cancelation.
-	ErrCancelationInProgress = errors.New("task cancelation is in progress")
+	ErrCancelationInProgress = a2a.NewError(a2a.ErrUnsupportedOperation, "task cancelation is in progress")
 )
 
 // localManager provides an API for executing and canceling tasks in a way that ensures
@@ -286,7 +287,7 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 		handledEventQueue: eventBroadcast,
 		handleEventFn: func(ctx context.Context, e a2a.Event) (*ProcessorResult, error) {
 			result, err := processor.Process(ctx, e)
-			execution.exiting.Store(err != nil || result.ExecutionResult != nil)
+			execution.exiting.Store(err != nil || result.ExecutionResult != nil || a2aevent.IsFinal(e))
 			return result, err
 		},
 		handleErrorFn: processor.ProcessError,
@@ -295,7 +296,13 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 	producerWriter := newActivityTrackingWriter(execution.pipe.Writer, tracker)
 	result, err := runProducerConsumer(
 		ctx,
-		func(ctx context.Context) error { return executor.Execute(ctx, producerWriter) },
+		func(ctx context.Context) error {
+			if err := executor.Execute(ctx, producerWriter); err != nil {
+				return err
+			}
+			execution.pipe.Close()
+			return nil
+		},
 		handler.processEvents,
 		nil,
 		m.panicHandler,
@@ -336,13 +343,24 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 	handler := &executionHandler{
 		agentEvents:   pipe.Reader,
 		handleEventFn: processor.Process,
-		handleErrorFn: func(ctx context.Context, err error) (a2a.SendMessageResult, error) { return nil, err },
+		handleErrorFn: func(ctx context.Context, err error) (a2a.SendMessageResult, error) {
+			if errors.Is(err, eventpipe.ErrPipeClosed) {
+				return processor.ProcessError(ctx, err)
+			}
+			return nil, err
+		},
 	}
 	tracker := newInactivityTracker(m.inactivityTimeout)
 	producerWriter := newActivityTrackingWriter(pipe.Writer, tracker)
 	result, err := runProducerConsumer(
 		ctx,
-		func(ctx context.Context) error { return canceler.Cancel(ctx, producerWriter) },
+		func(ctx context.Context) error {
+			if err := canceler.Cancel(ctx, producerWriter); err != nil {
+				return err
+			}
+			pipe.Close()
+			return nil
+		},
 		handler.processEvents,
 		nil,
 		m.panicHandler,
@@ -358,23 +376,31 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 	cancel.result.setValue(result)
 }
 
+func (m *localManager) cancelOnPipe(ctx context.Context, canceler Canceler, pipe eventpipe.Writer) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = m.cancelationPanicError(ctx, r)
+		}
+	}()
+	return canceler.Cancel(ctx, pipe)
+}
+
+func (m *localManager) cancelationPanicError(ctx context.Context, r any) error {
+	if m.panicHandler != nil {
+		return m.panicHandler(r)
+	}
+	err := fmt.Errorf("task cancelation panicked: %v\n%s", r, debug.Stack())
+	log.Warn(ctx, "cancelation panicked", "error", err)
+	return err
+}
+
 // Sends a cancelation request on the queue which is being used by an active execution.
 // Then waits for the execution to complete and resolves cancelation to the same result.
 func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel *cancelation, run *localExecution) {
 	defer func() {
 		if r := recover(); r != nil {
-			var err error
-			if m.panicHandler != nil {
-				err = m.panicHandler(r)
-			} else {
-				err := fmt.Errorf("task cancelation panicked: %v\n%s", r, debug.Stack())
-				log.Warn(ctx, "cancelation panicked", "error", err)
-			}
-			cancel.result.setError(err)
+			cancel.result.setError(m.cancelationPanicError(ctx, r))
 		}
-	}()
-
-	defer func() {
 		m.mu.Lock()
 		delete(m.cancelations, cancel.req.ID)
 		cancel.result.signalDone()
@@ -394,10 +420,15 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 	// non-terminal state (eg. input-required) before receiving the cancelation signal.
 	// In this case our cancel will resolve to ErrTaskNotCancelable. It would probably be more
 	// correct to restart the cancelation as if there was no concurrent execution at the moment of Cancel call.
-	if err := canceler.Cancel(ctx, run.pipe.Writer); err != nil {
-		cleaner.Cleanup(ctx, nil, err)
-		cancel.result.setError(err)
-		return
+	if err := m.cancelOnPipe(ctx, canceler, run.pipe.Writer); err != nil {
+		// The pipe is closed after the execution finishes. This happens when the agent ends the execution in
+		// response to the cancelation before the canceler writes its events, so we resolve to the execution result.
+		if !errors.Is(err, eventqueue.ErrQueueClosed) {
+			cleaner.Cleanup(ctx, nil, err)
+			cancel.result.setError(err)
+			return
+		}
+		log.Debug(ctx, "execution finished before the cancelation was written")
 	}
 
 	log.Debug(ctx, "waiting for concurrent cancelation result")

@@ -16,12 +16,15 @@ package a2asrv
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/jsonrpc"
 	"go.uber.org/goleak"
 )
 
@@ -29,11 +32,19 @@ func TestSSE_PanicAfterClientDisconnectDoesNotLeak(t *testing.T) {
 	testCases := []struct {
 		name          string
 		createHandler func(RequestHandler) http.Handler
+		createRequest func(context.Context) *http.Request
 	}{
 		{
 			name: "jsonrpc",
 			createHandler: func(rh RequestHandler) http.Handler {
 				return NewJSONRPCHandler(rh)
+			},
+			createRequest: func(ctx context.Context) *http.Request {
+				body := fmt.Sprintf(`{"jsonrpc":"2.0","id":"1","method":%q,"params":{"id":"task-1"}}`, jsonrpc.MethodTasksResubscribe)
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)).WithContext(ctx)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(a2a.SvcParamVersion, string(a2a.Version))
+				return req
 			},
 		},
 		{
@@ -41,20 +52,24 @@ func TestSSE_PanicAfterClientDisconnectDoesNotLeak(t *testing.T) {
 			createHandler: func(rh RequestHandler) http.Handler {
 				return NewRESTHandler(rh)
 			},
+			createRequest: func(ctx context.Context) *http.Request {
+				req := httptest.NewRequest(http.MethodGet, "/tasks/task-1:subscribe", nil).WithContext(ctx)
+				req.Header.Set(a2a.SvcParamVersion, string(a2a.Version))
+				return req
+			},
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// IgnoreCurrent snapshots goroutines already running (e.g. leaked by
-			// other tests in the package) so this check only flags goroutines
-			// leaked by the SSE handler under test.
 			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
+			entered := make(chan struct{})
 			release := make(chan struct{})
 			mock := &mockRequestHandler{
 				subscribeToTaskFunc: func(ctx context.Context, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
 					return func(yield func(a2a.Event, error) bool) {
+						close(entered)
 						<-release // stay parked until the client has "disconnected"
 						panic("boom")
 					}
@@ -62,12 +77,18 @@ func TestSSE_PanicAfterClientDisconnectDoesNotLeak(t *testing.T) {
 			}
 			handler := tc.createHandler(mock)
 			ctx, cancel := context.WithCancel(context.Background())
-			req := httptest.NewRequest(http.MethodGet, "/tasks/task-1:subscribe", nil).WithContext(ctx)
+			defer cancel()
+			req := tc.createRequest(ctx)
 			served := make(chan struct{})
 			go func() {
 				handler.ServeHTTP(httptest.NewRecorder(), req)
 				close(served)
 			}()
+			select {
+			case <-entered:
+			case <-served:
+				t.Fatal("ServeHTTP returned before subscribing to task")
+			}
 			cancel()       // client disconnect -> main select loop returns
 			<-served       // the panicChan reader is now gone
 			close(release) // the streaming goroutine panics into an unread panicChan

@@ -104,7 +104,7 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 			if !yield(event, nil) {
 				return
 			}
-			if a2aevent.IsFinal(event) {
+			if a2aevent.IsTerminal(event) {
 				return
 			}
 		}
@@ -112,7 +112,9 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 		// execution might not report the terminal event in case execution context.Context was canceled which
 		// might happen if event producer panics.
 		log.Debug(ctx, "subscription waiting for execution promise")
-		yield(s.execution.result.wait(ctx))
+		if result, err := s.execution.result.wait(ctx); err != nil || a2aevent.IsTerminal(result) {
+			yield(result, err)
+		}
 	}
 }
 
@@ -121,12 +123,23 @@ type remoteSubscription struct {
 	store    taskstore.Store
 	queue    eventqueue.Reader
 	consumed bool
+
+	cancel            bool
+	cancelFromVersion taskstore.TaskVersion
 }
 
 var _ Subscription = (*remoteSubscription)(nil)
 
 func newRemoteSubscription(queue eventqueue.Reader, store taskstore.Store, tid a2a.TaskID) *remoteSubscription {
 	return &remoteSubscription{tid: tid, queue: queue, store: store}
+}
+
+// newRemoteCancelSubscription creates a subscription to the events of a cancelation. A non-terminal task snapshot
+// is not emitted, because an input-required snapshot would be treated as the final event of the cancelation.
+// fromVersion must be loaded before the cancel request is written, so that a refusal persisted by a fast worker
+// before the snapshot is loaded is not skipped.
+func newRemoteCancelSubscription(queue eventqueue.Reader, store taskstore.Store, tid a2a.TaskID, fromVersion taskstore.TaskVersion) *remoteSubscription {
+	return &remoteSubscription{tid: tid, queue: queue, store: store, cancel: true, cancelFromVersion: fromVersion}
 }
 
 func (s *remoteSubscription) TaskID() a2a.TaskID {
@@ -160,13 +173,16 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 		snapshotVersion := taskstore.TaskVersionMissing
 		if storedTask != nil {
 			task := storedTask.Task
-			if !yield(task, nil) {
-				return
-			}
-			if task.Status.State.Terminal() {
-				return
+			terminal := task.Status.State.Terminal()
+			if !s.cancel || terminal {
+				if !yield(task, nil) || terminal {
+					return
+				}
 			}
 			snapshotVersion = storedTask.Version
+		}
+		if s.cancel {
+			snapshotVersion = s.cancelFromVersion
 		}
 
 		for {
@@ -178,6 +194,12 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			}
 			if msg.TaskVersion != taskstore.TaskVersionMissing && !msg.TaskVersion.After(snapshotVersion) {
 				log.Info(ctx, "skipping old event", "event", msg.Event, "version", msg.TaskVersion)
+				continue
+			}
+			// A task store which publishes its updates delivers the history update made for
+			// the caller's message. It is not an agent response and must not end the subscription.
+			if m, ok := msg.Event.(*a2a.Message); ok && m.Role == a2a.MessageRoleUser {
+				log.Debug(ctx, "skipping user message", "id", m.ID)
 				continue
 			}
 			if !yield(msg.Event, nil) {

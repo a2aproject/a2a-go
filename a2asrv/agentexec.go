@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
 	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -37,7 +38,7 @@ import (
 // The provided [ExecutorContext] should be used as a [a2a.TaskInfoProvider] argument
 // for [a2a.Event]-s constructor functions, for example:
 //
-//	a2a.NewSubmittedTask(execCtx, a2a.TaskStateSubmitted, nil)
+//	a2a.NewSubmittedTask(execCtx, nil)
 //	a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil)
 //	a2a.NewArtifactEvent(execCtx, parts...)
 //	a2a.NewArtifactUpdateEvent(execCtx, artifactID, parts...)
@@ -46,7 +47,8 @@ import (
 // A2A server stops processing events after one of these events:
 //   - An [a2a.Message] with any payload.
 //   - An [a2a.Task] or [a2a.TaskStatusUpdateEvent] with a [a2a.TaskState.Terminal] equal to true.
-//   - An [a2a.Task] or [a2a.TaskStatusUpdateEvent] in [a2a.TaskStateInputRequired] state.
+//
+// Execution also ends when Execute returns, which is expected after an [a2a.TaskStateInputRequired] event.
 //
 // In general, the executor should not emit an error after the first event was emitted,
 // but an [a2a.TaskStatusUpdateEvent] with a failed state.
@@ -56,7 +58,7 @@ import (
 //	func Execute(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
 //		return func(yield func(a2a.Event, error) bool) {
 //			if execCtx.StoredTask == nil {
-//				if !yield(a2a.NewSubmittedTask(execCtx, a2a.TaskStateSubmitted, nil), nil) {
+//				if !yield(a2a.NewSubmittedTask(execCtx, nil), nil) {
 //					return
 //				}
 //			}
@@ -153,9 +155,10 @@ type AgentExecutionCleaner interface {
 
 type factory struct {
 	taskStore          taskstore.Store
-	pushSender         push.Sender
+	pushDelivery       push.DeliveryHandler
 	pushConfigStore    push.ConfigStore
 	agent              AgentExecutor
+	cleaners           []AgentExecutionCleaner
 	interceptors       []ExecutorContextInterceptor
 	taskRetrySupported bool
 	materializer       taskstore.UpdateMaterializer
@@ -177,7 +180,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 	}
 
 	if params.Config != nil && params.Config.PushConfig != nil {
-		if f.pushConfigStore == nil || f.pushSender == nil {
+		if f.pushConfigStore == nil || f.pushDelivery == nil {
 			return nil, nil, nil, fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
 		}
 		if _, err := f.pushConfigStore.Save(ctx, tid, params.Config.PushConfig); err != nil {
@@ -193,11 +196,11 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 	processor := newProcessor(
 		updateManager,
 		f.pushConfigStore,
-		f.pushSender,
+		f.pushDelivery,
 		execCtx.ctx,
 		f.taskStore,
 	)
-	return executor, processor, &cleaner{agent: f.agent, execCtx: execCtx.ctx}, nil
+	return executor, processor, &cleaner{cleaners: f.cleaners, execCtx: execCtx.ctx}, nil
 }
 
 type executionContext struct {
@@ -262,12 +265,13 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 
 	return &executionContext{
 		ctx: &ExecutorContext{
-			Message:    message,
-			StoredTask: storedTask,
-			TaskID:     storedTask.ID,
-			ContextID:  storedTask.ContextID,
-			Metadata:   params.Metadata,
-			Tenant:     params.Tenant,
+			Message:             message,
+			StoredTask:          storedTask,
+			TaskID:              storedTask.ID,
+			ContextID:           storedTask.ContextID,
+			AcceptedOutputModes: acceptedOutputModes(params),
+			Metadata:            params.Metadata,
+			Tenant:              params.Tenant,
 		},
 		task: &taskstore.StoredTask{
 			Task:    trackedTask,
@@ -303,10 +307,11 @@ func (f *factory) createNewExecutionContext(tid a2a.TaskID, params *a2a.SendMess
 		contextID = a2a.NewContextID()
 	}
 	execCtx := &ExecutorContext{
-		Message:   msg,
-		TaskID:    tid,
-		ContextID: contextID,
-		Metadata:  params.Metadata,
+		Message:             msg,
+		TaskID:              tid,
+		ContextID:           contextID,
+		Metadata:            params.Metadata,
+		AcceptedOutputModes: acceptedOutputModes(params),
 	}
 	return &executionContext{ctx: execCtx, task: nil}, nil
 }
@@ -341,8 +346,15 @@ func (f *factory) CreateCanceler(ctx context.Context, params *a2a.CancelTaskRequ
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
 	}
-	processor := newProcessor(updateManager, f.pushConfigStore, f.pushSender, execCtx, f.taskStore)
-	return canceler, processor, &cleaner{agent: f.agent, execCtx: execCtx}, nil
+	processor := newProcessor(updateManager, f.pushConfigStore, f.pushDelivery, execCtx, f.taskStore)
+	return canceler, processor, &cleaner{cleaners: f.cleaners, execCtx: execCtx}, nil
+}
+
+func acceptedOutputModes(req *a2a.SendMessageRequest) []string {
+	if req.Config == nil {
+		return nil
+	}
+	return req.Config.AcceptedOutputModes
 }
 
 type executor struct {
@@ -375,8 +387,8 @@ func (e *executor) Execute(ctx context.Context, q eventpipe.Writer) error {
 }
 
 type cleaner struct {
-	agent   AgentExecutor
-	execCtx *ExecutorContext
+	cleaners []AgentExecutionCleaner
+	execCtx  *ExecutorContext
 }
 
 // Cleanup is called after an agent execution finishes with either result or an error.
@@ -396,7 +408,7 @@ func (e *cleaner) Cleanup(ctx context.Context, result a2a.SendMessageResult, err
 		}
 	}
 
-	if cleaner, ok := e.agent.(AgentExecutionCleaner); ok {
+	for _, cleaner := range e.cleaners {
 		cleaner.Cleanup(ctx, e.execCtx, result, err)
 	}
 }
@@ -441,18 +453,18 @@ type processor struct {
 	// gets initialized.
 	updateManager   *taskupdate.Manager
 	pushConfigStore push.ConfigStore
-	pushSender      push.Sender
+	pushDelivery    push.DeliveryHandler
 	execCtx         *ExecutorContext
 	store           taskstore.Store
 }
 
 var _ taskexec.Processor = (*processor)(nil)
 
-func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore, sender push.Sender, execCtx *ExecutorContext, store taskstore.Store) *processor {
+func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore, pushDelivery push.DeliveryHandler, execCtx *ExecutorContext, store taskstore.Store) *processor {
 	return &processor{
 		updateManager:   updateManager,
 		pushConfigStore: pushStore,
-		pushSender:      sender,
+		pushDelivery:    pushDelivery,
 		execCtx:         execCtx,
 		store:           store,
 	}
@@ -490,17 +502,22 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 	}
 
 	if msg, ok := event.(*a2a.Message); ok {
-		if err := p.sendPushNotifications(ctx, event); err != nil {
+		withCtx := *msg
+		if withCtx.ContextID == "" {
+			withCtx.ContextID = p.execCtx.ContextID
+		}
+		withCtx.TaskID = ""
+		if err := p.sendPushNotifications(ctx, &withCtx); err != nil {
 			return nil, fmt.Errorf("failed to send push notification for message response: %w", err)
 		}
-		return &taskexec.ProcessorResult{ExecutionResult: msg}, nil
+		return &taskexec.ProcessorResult{ExecutionResult: &withCtx, EventOverride: &withCtx}, nil
 	}
 
 	if err := p.sendPushNotifications(ctx, event); err != nil {
 		return p.setTaskFailed(ctx, err)
 	}
 
-	if !a2aevent.IsFinal(event) {
+	if !a2aevent.IsTerminal(event) {
 		return &taskexec.ProcessorResult{TaskVersion: version}, nil
 	}
 	result, err := p.loadResult(ctx)
@@ -513,6 +530,14 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 // ProcessError implements taskexec.ProcessError interface method.
 // Here we can try handling producer or queue error by moving the task to failed state and making it the execution result.
 func (p *processor) ProcessError(ctx context.Context, cause error) (a2a.SendMessageResult, error) {
+	if errors.Is(cause, eventpipe.ErrPipeClosed) {
+		result, err := p.loadResult(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("load result: %w: %w", err, cause)
+		}
+		return result.ExecutionResult, nil
+	}
+
 	if err := p.updateManager.SetTaskFailed(ctx); err != nil {
 		return nil, fmt.Errorf("set failed: %w: %w", err, cause)
 	}
@@ -556,7 +581,7 @@ func (p *processor) loadResult(ctx context.Context) (*taskexec.ProcessorResult, 
 }
 
 func (p *processor) sendPushNotifications(ctx context.Context, event a2a.Event) error {
-	if p.pushSender == nil || p.pushConfigStore == nil {
+	if p.pushDelivery == nil || p.pushConfigStore == nil {
 		return nil
 	}
 	taskID := p.execCtx.TaskID
@@ -568,7 +593,7 @@ func (p *processor) sendPushNotifications(ctx context.Context, event a2a.Event) 
 
 	// TODO(yarolegovich): consider dispatching in parallel with max concurrent calls cap
 	for _, config := range configs {
-		if err := p.pushSender.SendPush(ctx, config, event); err != nil {
+		if _, err := p.pushDelivery(ctx, &push.Delivery{Config: config, Event: event, Headers: http.Header{}}); err != nil {
 			return err
 		}
 	}

@@ -17,6 +17,7 @@ package a2asrv
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
@@ -38,13 +39,17 @@ func ExtensionsFrom(ctx context.Context) (*Extensions, bool) {
 
 // Active returns true if an extension has already been activated in the current CallContext using ExtensionContext.Activate.
 func (e *Extensions) Active(extension *a2a.AgentExtension) bool {
+	e.callCtx.extensionsMu.RLock()
+	defer e.callCtx.extensionsMu.RUnlock()
 	return slices.Contains(e.callCtx.activatedExtensions, extension.URI)
 }
 
 // Activate marks extension as activated in the current CallContext. A list of activated extensions might be attached as
 // response metadata by a transport implementation.
 func (e *Extensions) Activate(extension *a2a.AgentExtension) {
-	if e.Active(extension) {
+	e.callCtx.extensionsMu.Lock()
+	defer e.callCtx.extensionsMu.Unlock()
+	if slices.Contains(e.callCtx.activatedExtensions, extension.URI) {
 		return
 	}
 	e.callCtx.activatedExtensions = append(e.callCtx.activatedExtensions, extension.URI)
@@ -52,6 +57,8 @@ func (e *Extensions) Activate(extension *a2a.AgentExtension) {
 
 // ActivatedURIs returns URIs of all extensions activated during call processing.
 func (e *Extensions) ActivatedURIs() []string {
+	e.callCtx.extensionsMu.RLock()
+	defer e.callCtx.extensionsMu.RUnlock()
 	return slices.Clone(e.callCtx.activatedExtensions)
 }
 
@@ -61,10 +68,19 @@ func (e *Extensions) Requested(extension *a2a.AgentExtension) bool {
 }
 
 // RequestedURIs returns URIs of all extensions requested by the client.
+// Each [a2a.SvcParamExtensions] value is treated as a comma-separated list of URIs.
 func (e *Extensions) RequestedURIs() []string {
-	requested, ok := e.callCtx.ServiceParams().Get(a2a.SvcParamExtensions)
+	values, ok := e.callCtx.ServiceParams().Get(a2a.SvcParamExtensions)
 	if !ok {
 		return []string{}
 	}
-	return slices.Clone(requested)
+	uris := make([]string, 0, len(values))
+	for _, value := range values {
+		for uri := range strings.SplitSeq(value, ",") {
+			if uri = strings.Trim(uri, " \t"); uri != "" {
+				uris = append(uris, uri)
+			}
+		}
+	}
+	return uris
 }

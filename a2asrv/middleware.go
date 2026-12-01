@@ -16,6 +16,8 @@ package a2asrv
 
 import (
 	"context"
+	"iter"
+	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
@@ -43,6 +45,7 @@ type CallContext struct {
 	method              string
 	svcParams           *ServiceParams
 	activatedExtensions []string
+	extensionsMu        sync.RWMutex
 
 	// User can be set by authentication middleware to provide information about
 	// the user who initiated the request.
@@ -90,6 +93,11 @@ type Response struct {
 	// Err is set to indicate that request processing failed.
 	Err error
 }
+
+// CallHandler processes a call. A unary call yields one value, a streaming call yields one value per event.
+// It must not modify data shared with the caller's req, such as Payload, so that a middleware can call
+// next again with the original request. Changes are made on a copy.
+type CallHandler func(ctx context.Context, callCtx *CallContext, req Request) iter.Seq2[any, error]
 
 // CallInterceptor can be attached to an [RequestHandler]. If multiple interceptors are added:
 //   - Before will be executed in the order of attachment sequentially.

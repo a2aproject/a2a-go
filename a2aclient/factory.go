@@ -32,6 +32,7 @@ import (
 type Factory struct {
 	config       Config
 	interceptors []CallInterceptor
+	plugins      []Plugin
 	transports   map[transportKey]TransportFactory
 }
 
@@ -57,6 +58,13 @@ type transportCandidate struct {
 	priority int
 	// semver is the version of the protocol with a 'v' prefix.
 	semver string
+}
+
+func (tc *transportCandidate) headerVersion() a2a.ProtocolVersion {
+	if mm := semver.MajorMinor(tc.semver); mm != "" {
+		return a2a.ProtocolVersion(mm[1:])
+	}
+	return a2a.ProtocolVersion(strings.TrimPrefix(tc.semver, "v"))
 }
 
 // defaultOptions is a set of default configurations applied to every Factory unless WithDefaultsDisabled was used.
@@ -100,7 +108,7 @@ func (f *Factory) CreateFromCard(ctx context.Context, card *a2a.AgentCard) (*Cli
 		return nil, err
 	}
 
-	conn, selected, err := createTransport(ctx, candidates, card, &f.config)
+	conn, selected, err := createTransport(ctx, candidates, card)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open a connection: %w", err)
 	}
@@ -109,8 +117,9 @@ func (f *Factory) CreateFromCard(ctx context.Context, card *a2a.AgentCard) (*Cli
 		config:          f.config,
 		transport:       conn,
 		interceptors:    f.interceptors,
+		plugins:         f.plugins,
 		endpoint:        *selected.endpoint,
-		protocolVersion: a2a.ProtocolVersion(selected.semver[1:]),
+		protocolVersion: selected.headerVersion(),
 	}
 	client.card.Store(card)
 	return client, nil
@@ -128,7 +137,7 @@ func (f *Factory) CreateFromEndpoints(ctx context.Context, endpoints []*a2a.Agen
 		return nil, err
 	}
 
-	conn, selected, err := createTransport(ctx, candidates, nil, &f.config)
+	conn, selected, err := createTransport(ctx, candidates, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open a connection: %w", err)
 	}
@@ -137,14 +146,15 @@ func (f *Factory) CreateFromEndpoints(ctx context.Context, endpoints []*a2a.Agen
 		config:          f.config,
 		transport:       conn,
 		interceptors:    f.interceptors,
-		protocolVersion: a2a.ProtocolVersion(selected.semver[1:]),
+		plugins:         f.plugins,
+		protocolVersion: selected.headerVersion(),
 		endpoint:        *selected.endpoint,
 	}, nil
 }
 
 // createTransport attempts to connect using the provided transports, returning the first
 // one that succeeds. If all transports fail, it returns an error.
-func createTransport(ctx context.Context, candidates []transportCandidate, card *a2a.AgentCard, config *Config) (Transport, *transportCandidate, error) {
+func createTransport(ctx context.Context, candidates []transportCandidate, card *a2a.AgentCard) (Transport, *transportCandidate, error) {
 	if len(candidates) == 0 {
 		return nil, nil, fmt.Errorf("empty list of transport candidates was provided")
 	}
@@ -167,8 +177,6 @@ func createTransport(ctx context.Context, candidates []transportCandidate, card 
 	if len(failures) > 0 {
 		log.Info(ctx, "some transports failed to connect", "failures", failures)
 	}
-
-	transport = &tenantTransportDecorator{base: transport, tenant: selected.endpoint.Tenant, config: config}
 
 	return transport, selected, nil
 }
@@ -310,6 +318,7 @@ func WithAdditionalOptions(f *Factory, opts ...FactoryOption) *Factory {
 		WithDefaultsDisabled(),
 		WithConfig(f.config),
 		WithCallInterceptors(f.interceptors...),
+		WithPlugins(f.plugins...),
 	}
 	for k, v := range f.transports {
 		options = append(options, WithCompatTransport(k.protocolSemver, k.protocol, v))

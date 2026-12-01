@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"mime"
 	"net/http"
+	"net/url"
 	"time"
 
 	a2alegacy "github.com/a2aproject/a2a-go/a2a"
@@ -45,6 +47,8 @@ func WithJSONRPCTransport(cfg JSONRPCTransportConfig) a2aclient.FactoryOption {
 
 // JSONRPCTransportConfig holds the configuration for the JSON-RPC transport.
 type JSONRPCTransportConfig struct {
+	// URL is the JSON-RPC endpoint. If empty, the URL from the agent card
+	// interface will be used.
 	URL    string
 	Client *http.Client
 }
@@ -53,7 +57,9 @@ type JSONRPCTransportConfig struct {
 func NewJSONRPCTransportFactory(cfg JSONRPCTransportConfig) a2aclient.TransportFactory {
 	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
 		cfgCopy := cfg
-		cfgCopy.URL = iface.URL
+		if cfgCopy.URL == "" {
+			cfgCopy.URL = iface.URL
+		}
 		return NewJSONRPCTransport(cfgCopy), nil
 	})
 }
@@ -88,9 +94,21 @@ func (t *jsonrpcTransport) newHTTPRequest(ctx context.Context, method string, pa
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", t.url, bytes.NewBuffer(reqBody))
+	requestURL := t.url
+	if extraQuery := a2aclient.HTTPQueryParamsFrom(ctx); len(extraQuery) > 0 {
+		u, err := url.Parse(t.url)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse endpoint URL: %w", err)
+		}
+		query := u.Query()
+		utils.MergeQueryParams(query, extraQuery)
+		u.RawQuery = query.Encode()
+		requestURL = u.String()
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewBuffer(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+		return nil, fmt.Errorf("failed to create HTTP request: %w", utils.RedactURLError(err))
 	}
 
 	httpReq.Header.Set("Content-Type", jsonrpc.ContentJSON)
@@ -113,7 +131,7 @@ func (t *jsonrpcTransport) sendRequest(ctx context.Context, method string, param
 
 	httpResp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send HTTP request: %w", err)
+		return nil, fmt.Errorf("failed to send HTTP request: %w", utils.RedactURLError(err))
 	}
 	defer func() {
 		if err := httpResp.Body.Close(); err != nil {
@@ -122,7 +140,7 @@ func (t *jsonrpcTransport) sendRequest(ctx context.Context, method string, param
 	}()
 
 	if httpResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status: %s", httpResp.Status)
+		return nil, jsonrpc.FromHTTPError(httpResp)
 	}
 
 	var resp jsonrpc.ClientResponse
@@ -131,32 +149,50 @@ func (t *jsonrpcTransport) sendRequest(ctx context.Context, method string, param
 	}
 
 	if resp.Error != nil {
-		return nil, jsonrpc.FromJSONRPCError(resp.Error)
+		return nil, utils.WithServiceParams(jsonrpc.FromJSONRPCError(resp.Error), utils.ServiceParamsFromHeader(httpResp.Header))
 	}
 
 	return resp.Result, nil
 }
 
-func (t *jsonrpcTransport) sendStreamingRequest(ctx context.Context, method string, params a2aclient.ServiceParams, req any) (io.ReadCloser, error) {
+func (t *jsonrpcTransport) sendStreamingRequest(ctx context.Context, method string, params a2aclient.ServiceParams, req any) (io.ReadCloser, http.Header, error) {
 	httpReq, err := t.newHTTPRequest(ctx, method, params, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
+		return nil, nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
-	httpReq.Header.Set("Accept", sse.ContentEventStream)
+	httpReq.Header.Set("Accept", sse.ContentEventStream+", "+jsonrpc.ContentJSON)
 
 	httpResp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send HTTP request: %w", err)
+		return nil, nil, fmt.Errorf("failed to send HTTP request: %w", utils.RedactURLError(err))
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
+		statusErr := jsonrpc.FromHTTPError(httpResp)
 		if err := httpResp.Body.Close(); err != nil {
 			log.Error(ctx, "failed to close http response body", err)
 		}
-		return nil, fmt.Errorf("unexpected HTTP status: %s", httpResp.Status)
+		return nil, nil, statusErr
 	}
-
-	return httpResp.Body, nil
+	// The server may refuse a streaming call before opening a stream and answer
+	// with a plain JSON-RPC error instead of SSE.
+	mediaType, _, err := mime.ParseMediaType(httpResp.Header.Get("Content-Type"))
+	if err != nil || mediaType != jsonrpc.ContentJSON {
+		return httpResp.Body, httpResp.Header, nil
+	}
+	defer func() {
+		if err := httpResp.Body.Close(); err != nil {
+			log.Error(ctx, "failed to close http response body", err)
+		}
+	}()
+	var resp jsonrpc.ClientResponse
+	if err := utils.DecodeJSON(httpResp.Body, &resp); err != nil {
+		return nil, nil, fmt.Errorf("failed to decode non-streaming response: %w", err)
+	}
+	if resp.Error != nil {
+		return nil, nil, utils.WithServiceParams(jsonrpc.FromJSONRPCError(resp.Error), utils.ServiceParamsFromHeader(httpResp.Header))
+	}
+	return nil, nil, fmt.Errorf("expected %s, got a non-error %s response", sse.ContentEventStream, mediaType)
 }
 
 func parseSSEStream(body io.Reader) iter.Seq2[json.RawMessage, error] {
@@ -212,7 +248,7 @@ func (t *jsonrpcTransport) SendMessage(ctx context.Context, params a2aclient.Ser
 
 func (t *jsonrpcTransport) streamRequestToEvents(ctx context.Context, method string, params a2aclient.ServiceParams, req any) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		body, err := t.sendStreamingRequest(ctx, method, params, req)
+		body, header, err := t.sendStreamingRequest(ctx, method, params, req)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -225,7 +261,7 @@ func (t *jsonrpcTransport) streamRequestToEvents(ctx context.Context, method str
 
 		for result, err := range parseSSEStream(body) {
 			if err != nil {
-				yield(nil, err)
+				yield(nil, utils.WithServiceParams(err, utils.ServiceParamsFromHeader(header)))
 				return
 			}
 
