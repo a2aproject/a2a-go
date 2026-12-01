@@ -227,7 +227,15 @@ func TestResolver_FileURL(t *testing.T) {
 	t.Parallel()
 	want := &a2a.AgentCard{Name: "TestResolver_FileURL"}
 	dir := t.TempDir()
-	cardPath := filepath.Join(dir, "agent-card.json")
+	cardName := "agent card #1.json"
+	cardPath := filepath.Join(dir, cardName)
+	uriPath := func(path string) string {
+		path = filepath.ToSlash(path)
+		if !strings.HasPrefix(path, "/") {
+			return "/" + path
+		}
+		return path
+	}
 	if err := os.WriteFile(cardPath, mustMarshal(t, want), 0o600); err != nil {
 		t.Fatalf("failed to write card file: %v", err)
 	}
@@ -241,7 +249,7 @@ func TestResolver_FileURL(t *testing.T) {
 	}{
 		{
 			name:      "missing file",
-			url:       &url.URL{Scheme: "file", Path: filepath.Join(dir, "missing.json")},
+			url:       &url.URL{Scheme: "file", Path: uriPath(filepath.Join(dir, "missing.json"))},
 			wantErr:   true,
 			wantErrIs: os.ErrNotExist,
 		},
@@ -252,16 +260,16 @@ func TestResolver_FileURL(t *testing.T) {
 		},
 		{
 			name: "empty host",
-			url:  &url.URL{Scheme: "file", Path: cardPath},
+			url:  &url.URL{Scheme: "file", Path: uriPath(cardPath)},
 		},
 		{
 			name: "localhost",
-			url:  &url.URL{Scheme: "file", Host: "localhost", Path: cardPath},
+			url:  &url.URL{Scheme: "file", Host: "localhost", Path: uriPath(cardPath)},
 		},
 		{
 			name: "path as option",
-			url:  &url.URL{Scheme: "file", Host: "localhost", Path: dir},
-			opts: []ResolveOption{WithPath("agent-card.json")},
+			url:  &url.URL{Scheme: "file", Host: "localhost", Path: uriPath(dir)},
+			opts: []ResolveOption{WithPath(url.PathEscape(cardName))},
 		},
 	}
 
