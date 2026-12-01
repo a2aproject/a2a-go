@@ -166,7 +166,11 @@ func (e *testExecutor) Execute(ctx context.Context, queue eventpipe.Writer) erro
 		}
 	}
 
-	return e.executeErr
+	if e.executeErr != nil {
+		return e.executeErr
+	}
+	<-ctx.Done()
+	return nil
 }
 
 func (e *testProcessor) Cleanup(ctx context.Context, result a2a.SendMessageResult, err error) {
@@ -606,6 +610,7 @@ func TestManager_CancelWithoutActiveExecution(t *testing.T) {
 			manager, taskStore := clusterMode.newStaticManager(nil, canceler)
 			taskStore.WithTasks(t, &a2a.Task{ID: tid})
 			canceler.nextEventTerminal = true
+			canceler.block = make(chan struct{})
 
 			want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
 			go func() {
@@ -911,6 +916,7 @@ func TestManager_CanCancelAfterCancelFailed(t *testing.T) {
 	// Second cancelation succeeds
 	canceler2 := newCanceler()
 	canceler2.nextEventTerminal = true
+	canceler2.block = make(chan struct{})
 	go func() {
 		<-canceler2.cancelCalled
 		canceler2.mustWrite(t, &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}})
