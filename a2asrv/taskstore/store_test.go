@@ -62,6 +62,38 @@ func mustGet(t *testing.T, store *InMemory, id a2a.TaskID) *a2a.Task {
 	return got.Task
 }
 
+func TestInMemoryTaskStore_SubmittedTask(t *testing.T) {
+	t.Parallel()
+	initialMessage := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))
+	for _, tc := range []struct {
+		name    string
+		message *a2a.Message
+		history []*a2a.Message
+	}{
+		{name: "without initial message"},
+		{name: "with initial message", message: initialMessage, history: []*a2a.Message{initialMessage}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := NewInMemory(nil)
+			task := a2a.NewSubmittedTask(a2a.TaskInfo{TaskID: "task-1", ContextID: "context-1"}, tc.message)
+			if _, err := store.Create(t.Context(), task); err != nil {
+				t.Fatalf("InMemory.Create() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(tc.history, task.History); diff != "" {
+				t.Fatalf("NewSubmittedTask() history wrong result (-want +got) diff = %s", diff)
+			}
+			got, err := store.Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatalf("InMemory.Get() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(task, got.Task); diff != "" {
+				t.Fatalf("InMemory.Get() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
 func TestInMemoryTaskStore_GetSaved(t *testing.T) {
 	store := NewInMemory(nil)
 
