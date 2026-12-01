@@ -82,10 +82,20 @@ func TestManager_CancelAndInterruptedExecutionDoNotDeadlock(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { _, err := m.Cancel(ctx, &a2a.CancelTaskRequest{ID: id}); result <- err }()
 	<-canceler.start
+	local := m.(*localManager)
+	local.mu.Lock()
+	run := local.executions[id]
+	local.mu.Unlock()
 	close(executor.interrupt)
-	<-events
-	if err := <-errs; err != nil {
-		t.Fatal(err)
+	// InputRequired no longer ends a subscription until the producer returns.
+	// Gate cancellation on the stopped consumer, not subscription completion.
+	select {
+	case <-run.consumerDone:
+	case <-time.After(time.Second):
+		close(abort)
+		close(canceler.proceed)
+		<-result
+		t.Fatal("execution consumer did not stop")
 	}
 	close(canceler.proceed)
 	select {
@@ -97,5 +107,9 @@ func TestManager_CancelAndInterruptedExecutionDoNotDeadlock(t *testing.T) {
 		close(abort)
 		<-result
 		t.Fatal("Cancel() deadlocked while the executor waited for Cancel to return")
+	}
+	<-events
+	if err := <-errs; err != nil {
+		t.Fatal(err)
 	}
 }

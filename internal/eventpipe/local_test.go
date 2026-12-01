@@ -118,21 +118,32 @@ func TestLocalPipe_WriteBlocksWhenQueueFull(t *testing.T) {
 
 func TestLocalPipe_WriteTracked(t *testing.T) {
 	t.Parallel()
-	pipe := NewLocal()
-	event := &a2a.Message{ID: a2a.NewMessageID()}
-	stopped := make(chan struct{})
-	ack, err := pipe.WriteTracked(t.Context(), event, stopped)
-	if err != nil || ack == nil {
-		t.Fatalf("pipe.WriteTracked() = (%v, %v), want ack and nil", ack, err)
+	for _, closed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "open", true: "closed"}[closed], func(t *testing.T) {
+			t.Parallel()
+			pipe := NewLocal()
+			event := &a2a.Message{ID: a2a.NewMessageID()}
+			stopped := make(chan struct{})
+			ack, err := pipe.WriteTracked(t.Context(), event, stopped)
+			if err != nil || ack == nil {
+				t.Fatalf("pipe.WriteTracked() = (%v, %v), want ack and nil", ack, err)
+			}
+			if closed {
+				pipe.Close()
+			}
+			if diff := cmp.Diff(event, mustRead(t, pipe)); diff != "" {
+				t.Fatalf("pipe.Reader.Read() wrong result (-want +got) diff = %s", diff)
+			}
+			select {
+			case <-ack:
+			default:
+				t.Fatal("read was not acknowledged")
+			}
+			close(stopped)
+			pipe.Close()
+			if _, err := pipe.Reader.Read(t.Context()); !errors.Is(err, ErrPipeClosed) {
+				t.Fatalf("pipe.Reader.Read() error = %v, want %v", err, ErrPipeClosed)
+			}
+		})
 	}
-	if diff := cmp.Diff(event, mustRead(t, pipe)); diff != "" {
-		t.Fatalf("pipe.Reader.Read() wrong result (-want +got) diff = %s", diff)
-	}
-	select {
-	case <-ack:
-	default:
-		t.Fatal("read was not acknowledged")
-	}
-	close(stopped)
-	pipe.Close()
 }
