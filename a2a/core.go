@@ -593,7 +593,8 @@ type Artifact struct {
 	// StartGeneration is the task generation at which this artifact first appeared.
 	StartGeneration TaskGeneration `json:"startGeneration,omitempty" yaml:"startGeneration,omitempty" mapstructure:"startGeneration,omitempty"`
 
-	// EndGeneration is the task generation at which this artifact was completed; unset while streaming.
+	// EndGeneration is the task generation of the latest update to this artifact. It equals StartGeneration for an
+	// artifact written in a single update.
 	EndGeneration TaskGeneration `json:"endGeneration,omitempty" yaml:"endGeneration,omitempty" mapstructure:"endGeneration,omitempty"`
 
 	// UpdatedAt is the time when this artifact was last created or updated.
@@ -626,8 +627,6 @@ type TaskArtifactUpdateEvent struct {
 	ContextID string `json:"contextId" yaml:"contextId" mapstructure:"contextId"`
 
 	// LastChunk indicates if this is the final chunk of the artifact.
-	// The SDK server sets [Artifact.EndGeneration] only when it applies a chunk with LastChunk set, so artifacts
-	// sent without it never get one.
 	LastChunk bool `json:"lastChunk,omitempty" yaml:"lastChunk,omitempty" mapstructure:"lastChunk,omitempty"`
 
 	// TaskID is the ID of the task this artifact belongs to.

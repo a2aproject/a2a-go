@@ -1241,7 +1241,7 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 				t.Fatalf("m.Process() CreatedAt = %v, UpdatedAt = %v, Status.Timestamp = %v, want server time", createdTask.CreatedAt, createdTask.UpdatedAt, createdTask.Status.Timestamp)
 			}
 			mustProcess(t, m, &a2a.TaskArtifactUpdateEvent{
-				TaskID: task.ID, ContextID: task.ContextID, Append: true, LastChunk: true,
+				TaskID: task.ID, ContextID: task.ContextID, Append: true,
 				Artifact: &a2a.Artifact{ID: "a", Parts: makeTextParts("y")},
 			})
 			replacement := *task
@@ -1254,7 +1254,7 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 			got := tc.store.MustGet(t, task.ID).Task
 			wantArtifacts := []*a2a.Artifact{
 				{ID: "a", Parts: makeTextParts("x", "y"), StartGeneration: 1, EndGeneration: 2},
-				{ID: "b", Parts: makeTextParts("z"), StartGeneration: 3},
+				{ID: "b", Parts: makeTextParts("z"), StartGeneration: 3, EndGeneration: 3},
 			}
 			if diff := cmp.Diff(wantArtifacts, got.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
 				t.Fatalf("store.Get() wrong Artifacts (-want +got) diff = %s", diff)

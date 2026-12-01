@@ -305,6 +305,9 @@ func toListTasksResult(tasks []*storedTask, req *a2a.ListTasksRequest) ([]*a2a.T
 		if !req.IncludeArtifacts {
 			taskCopy.Artifacts = nil
 		}
+		if req.View != a2a.TaskViewFull {
+			taskCopy.Timeline = nil
+		}
 
 		result = append(result, taskCopy)
 	}

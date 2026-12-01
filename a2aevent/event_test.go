@@ -448,10 +448,10 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 			name: "new artifact sets generation",
 			event: &a2a.TaskArtifactUpdateEvent{
 				TaskID: ti.TaskID, ContextID: ti.ContextID, Generation: 2,
-				Artifact: &a2a.Artifact{ID: "b", Parts: makeTextParts("y"), StartGeneration: 2, UpdatedAt: ts2},
+				Artifact: &a2a.Artifact{ID: "b", Parts: makeTextParts("y"), StartGeneration: 2, EndGeneration: 2, UpdatedAt: ts2},
 			},
 			want: func(task *a2a.Task) *a2a.Task {
-				task.Artifacts = append(task.Artifacts, &a2a.Artifact{ID: "b", Parts: makeTextParts("y"), StartGeneration: 2, UpdatedAt: ts2})
+				task.Artifacts = append(task.Artifacts, &a2a.Artifact{ID: "b", Parts: makeTextParts("y"), StartGeneration: 2, EndGeneration: 2, UpdatedAt: ts2})
 				task.Generation, task.UpdatedAt = 2, ts2
 				return task
 			},

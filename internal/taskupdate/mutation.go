@@ -60,12 +60,9 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 		res := *v
 		res.Generation = gen
 		artifact := *v.Artifact
-		artifact.StartGeneration, artifact.EndGeneration = 0, 0
+		artifact.StartGeneration, artifact.EndGeneration = 0, gen
 		if !v.Append {
 			artifact.StartGeneration = gen
-		}
-		if v.LastChunk {
-			artifact.EndGeneration = gen
 		}
 		if artifact.UpdatedAt == nil {
 			artifact.UpdatedAt = now()
@@ -108,8 +105,7 @@ func messageID(msg *a2a.Message) string {
 }
 
 // withArtifactGenerations sets the generations of artifacts in a task snapshot. Artifacts present in prev keep
-// their generations, new artifacts start at gen. Artifacts are not completed by a snapshot, because it is not known
-// whether more chunks will follow.
+// their generations, new artifacts start and end at gen.
 func withArtifactGenerations(artifacts, prev []*a2a.Artifact, gen a2a.TaskGeneration, ts *a2a.Timestamp) []*a2a.Artifact {
 	res := slices.Clone(artifacts)
 	for i, artifact := range res {
@@ -117,7 +113,7 @@ func withArtifactGenerations(artifacts, prev []*a2a.Artifact, gen a2a.TaskGenera
 			continue
 		}
 		filled := *artifact
-		filled.StartGeneration, filled.EndGeneration = gen, 0
+		filled.StartGeneration, filled.EndGeneration = gen, gen
 		if idx := slices.IndexFunc(prev, func(a *a2a.Artifact) bool { return a != nil && a.ID == artifact.ID }); idx >= 0 {
 			filled.StartGeneration, filled.EndGeneration = prev[idx].StartGeneration, prev[idx].EndGeneration
 		}
