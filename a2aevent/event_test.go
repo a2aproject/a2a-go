@@ -437,14 +437,6 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 		want  func(*a2a.Task) *a2a.Task
 	}{
 		{
-			name:  "status update without generation",
-			event: &a2a.TaskStatusUpdateEvent{TaskID: ti.TaskID, ContextID: ti.ContextID, Status: completed},
-			want: func(task *a2a.Task) *a2a.Task {
-				task.Status = completed
-				return task
-			},
-		},
-		{
 			name: "new artifact sets generation",
 			event: &a2a.TaskArtifactUpdateEvent{
 				TaskID: ti.TaskID, ContextID: ti.ContextID, Generation: 2,

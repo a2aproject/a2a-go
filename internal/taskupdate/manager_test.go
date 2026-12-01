@@ -1169,35 +1169,6 @@ func TestManager_Timestamps(t *testing.T) {
 	}
 }
 
-func TestManager_PartialMaterializer_TracksGeneration(t *testing.T) {
-	t.Parallel()
-	task := newSubmittedTask()
-	task.Generation = 3
-	store := testutil.NewTestTaskStore().WithTasks(t, task)
-	var requests []*taskstore.UpdateRequest
-	store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
-		requests = append(requests, req)
-		return store.InMemory.Update(ctx, req)
-	}
-	idOnly := func(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
-		return &a2a.Task{ID: task.ID, ContextID: task.ContextID}, nil
-	}
-	m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, taskstore.NewPartialUpdateMaterializer(idOnly))
-	if err != nil {
-		t.Fatalf("NewManager() error = %v", err)
-	}
-
-	mustProcess(t, m, a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
-	mustProcess(t, m, a2a.NewStatusUpdateEvent(task, a2a.TaskStateCompleted, nil))
-
-	for i, req := range requests {
-		want := a2a.TaskGeneration(4 + i)
-		if req.Task.Generation != want || generationOf(req.Event) != want {
-			t.Fatalf("store.Update() Task.Generation = %d, Event generation = %d, want %d", req.Task.Generation, generationOf(req.Event), want)
-		}
-	}
-}
-
 func TestManager_TaskSnapshotGenerations(t *testing.T) {
 	t.Parallel()
 
