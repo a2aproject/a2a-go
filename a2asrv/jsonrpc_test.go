@@ -125,6 +125,7 @@ func TestJSONRPC_RequestRouting(t *testing.T) {
 		WithExtendedAgentCard(&a2a.AgentCard{}),
 	)
 	server := httptest.NewServer(NewJSONRPCHandler(reqHandler))
+	t.Cleanup(server.Close)
 
 	client, err := a2aclient.NewFromEndpoints(ctx, []*a2a.AgentInterface{
 		a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC),
@@ -290,6 +291,7 @@ func TestJSONRPC_Validations(t *testing.T) {
 	}).WithTasks(t, task)
 	reqHandler := NewHandler(&mockAgentExecutor{}, WithTaskStore(store))
 	server := httptest.NewServer(NewJSONRPCHandler(reqHandler))
+	t.Cleanup(server.Close)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -303,8 +305,13 @@ func TestJSONRPC_Validations(t *testing.T) {
 			}
 			resp, err := server.Client().Do(req)
 			if err != nil {
-				t.Errorf("client.Do() error = %v", err)
+				t.Fatalf("client.Do() error = %v", err)
 			}
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("resp.Body.Close() error = %v", err)
+				}
+			}()
 			if resp.StatusCode != 200 {
 				t.Errorf("resp.StatusCode = %d, want 200", resp.StatusCode)
 			}

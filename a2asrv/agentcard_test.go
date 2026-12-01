@@ -129,10 +129,12 @@ func TestAgentCardHandler(t *testing.T) {
 	}
 
 	staticServer := httptest.NewServer(NewStaticAgentCardHandler(card))
+	t.Cleanup(staticServer.Close)
 
 	server := httptest.NewServer(NewAgentCardHandler(AgentCardProducerFn(func(context.Context) (*a2a.AgentCard, error) {
 		return card, nil
 	})))
+	t.Cleanup(server.Close)
 	for _, tc := range testCases {
 		for srvType, srv := range map[string]*httptest.Server{"dynamic": server, "static": staticServer} {
 			name := tc.method
