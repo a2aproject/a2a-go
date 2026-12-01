@@ -22,7 +22,6 @@ import (
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/internal/compat"
 	"github.com/a2aproject/a2a-go/v2/log"
 
 	"golang.org/x/mod/semver"
@@ -43,11 +42,13 @@ type transportKey struct {
 }
 
 func makeTransportKey(version a2a.ProtocolVersion, protocol a2a.TransportProtocol) transportKey {
-	v := compat.MajorMinor(version)
-	if v == "" {
-		v = "v" + strings.TrimPrefix(string(version), "v")
+	if !strings.HasPrefix(string(version), "v") {
+		version = a2a.ProtocolVersion("v" + string(version))
 	}
-	return transportKey{protocol, a2a.ProtocolVersion(v)}
+	if mm := semver.MajorMinor(string(version)); mm != "" {
+		version = a2a.ProtocolVersion(mm)
+	}
+	return transportKey{protocol, version}
 }
 
 // transportCandidate represents an Agent endpoint with the protocol supported by the Client
@@ -63,6 +64,9 @@ type transportCandidate struct {
 }
 
 func (tc *transportCandidate) headerVersion() a2a.ProtocolVersion {
+	if mm := semver.MajorMinor(tc.semver); mm != "" {
+		return a2a.ProtocolVersion(mm[1:])
+	}
 	return a2a.ProtocolVersion(strings.TrimPrefix(tc.semver, "v"))
 }
 

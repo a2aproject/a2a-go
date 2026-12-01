@@ -161,7 +161,6 @@ func wrapCall(h *InterceptedHandler, next CallHandler) CallHandler {
 	return adaptToClientVersion(wrapWithPlugins(interceptCalls(h, next), h.plugins, Plugin.WrapCall))
 }
 
-// adaptToClientVersion converts call results to the protocol version requested by the client.
 func adaptToClientVersion(next CallHandler) CallHandler {
 	return func(ctx context.Context, callCtx *CallContext, req Request) iter.Seq2[any, error] {
 		return func(yield func(any, error) bool) {

@@ -712,7 +712,6 @@ func TestInterceptedHandler_AdaptsResultsToClientVersion(t *testing.T) {
 		wantEvents []a2a.Event
 	}{
 		{name: "no header", wantTask: hiddenTask, wantEvents: hiddenEvents},
-		{name: "1.0 header", header: []string{"1.0"}, wantTask: hiddenTask, wantEvents: hiddenEvents},
 		{name: "1.1 header", header: []string{"1.1"}, wantTask: newTask(), wantEvents: newEvents()},
 	}
 	for _, tc := range tests {

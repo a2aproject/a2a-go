@@ -506,7 +506,6 @@ func (h *defaultRequestHandler) CreateTaskPushConfig(ctx context.Context, req *a
 	return saved, nil
 }
 
-// adaptToPushVersion converts push notification events to the protocol version of the push config.
 func adaptToPushVersion(next push.DeliveryHandler) push.DeliveryHandler {
 	return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
 		event, ok := compat.ToVersion(d.Event, d.Config.ProtocolVersion)

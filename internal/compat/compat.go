@@ -16,6 +16,7 @@
 package compat
 
 import (
+	"slices"
 	"strings"
 
 	"golang.org/x/mod/semver"
@@ -30,7 +31,6 @@ func Compare(a, b a2a.ProtocolVersion) int {
 }
 
 // ToVersion returns v converted to the protocol version, or false if v doesn't exist in that version.
-// A copy is returned if v needs changes.
 func ToVersion[T any](v T, version a2a.ProtocolVersion) (T, bool) {
 	if Compare(version, a2a.Version11) >= 0 {
 		return v, true
@@ -101,11 +101,8 @@ func stripPushConfig(config *a2a.PushConfig) *a2a.PushConfig {
 }
 
 func mapSlice[T any](s []T, f func(T) T) []T {
-	if s == nil {
-		return nil
-	}
-	res := make([]T, len(s))
-	for i, v := range s {
+	res := slices.Clone(s)
+	for i, v := range res {
 		res[i] = f(v)
 	}
 	return res
