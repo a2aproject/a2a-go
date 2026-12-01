@@ -52,6 +52,7 @@ func (h *jsonrpcHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 	ctx, callCtx := NewCallContext(ctx, newHTTPServiceParams(req))
 	callCtx.ProtocolVersion = a2a.Version
+	rw = withActivatedExtensions(rw, callCtx)
 
 	if req.Method != "POST" {
 		h.writeJSONRPCError(ctx, rw, a2a.ErrInvalidRequest, nil)
