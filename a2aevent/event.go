@@ -26,6 +26,7 @@ import (
 
 // ApplyUpdate returns a new [a2a.Task] produced by applying the event to the provided task.
 // An [a2a.Message] is appended to the task history and must have [a2a.MessageRoleUser] role.
+// Status updates and task replacements which carry a generation are recorded on the task timeline.
 // The input task is never modified, the output task does not share any mutable structs with inputs.
 func ApplyUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 	return deepCopyResult(ApplyShallowUpdate(task, event))
@@ -33,6 +34,7 @@ func ApplyUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 
 // ApplyShallowUpdate returns a new [a2a.Task] produced by applying the event to the provided task.
 // An [a2a.Message] is appended to the task history and must have [a2a.MessageRoleUser] role.
+// Status updates and task replacements which carry a generation are recorded on the task timeline.
 // The input task is never modified. The output task shares mutable structs with inputs.
 func ApplyShallowUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 	if err := validateUpdate(task, event); err != nil {
@@ -43,6 +45,12 @@ func ApplyShallowUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 		shallow := *v
 		shallow.Artifacts = slices.Clone(v.Artifacts)
 		shallow.Metadata = maps.Clone(v.Metadata)
+		if shallow.Timeline == nil {
+			shallow.Timeline = appendStatusEntry(task.Timeline, &v.Status, v.Generation, v.UpdatedAt)
+		}
+		if shallow.CreatedAt == nil {
+			shallow.CreatedAt = task.CreatedAt
+		}
 		return &shallow, nil
 	case *a2a.Message:
 		return applyShallowHistoryUpdate(task, v), nil
@@ -105,6 +113,12 @@ func applyShallowArtifactUpdate(src *a2a.Task, event *a2a.TaskArtifactUpdateEven
 	toUpdate := *task.Artifacts[updateIdx]
 	toUpdate.Parts = slices.Clone(toUpdate.Parts)
 	toUpdate.Parts = append(toUpdate.Parts, artifact.Parts...)
+	if artifact.EndGeneration != 0 {
+		toUpdate.EndGeneration = artifact.EndGeneration
+	}
+	if artifact.UpdatedAt != nil {
+		toUpdate.UpdatedAt = artifact.UpdatedAt
+	}
 	task.Artifacts[updateIdx] = &toUpdate
 
 	if artifact.Metadata != nil {
@@ -133,7 +147,17 @@ func applyShallowStatusUpdate(src *a2a.Task, event *a2a.TaskStatusUpdateEvent) *
 		maps.Copy(task.Metadata, event.Metadata)
 	}
 	task.Status = event.Status
+	task.Timeline = appendStatusEntry(src.Timeline, &event.Status, event.Generation, event.Timestamp)
 	return &task
+}
+
+// appendStatusEntry records the status on the timeline. Events without a generation were not assigned one
+// by the server, so they don't produce timeline entries.
+func appendStatusEntry(timeline []*a2a.TimelineEntry, status *a2a.TaskStatus, gen a2a.TaskGeneration, ts *a2a.Timestamp) []*a2a.TimelineEntry {
+	if gen == 0 {
+		return timeline
+	}
+	return append(slices.Clone(timeline), &a2a.TimelineEntry{Status: status, Generation: gen, Timestamp: ts})
 }
 
 func applyShallowHistoryUpdate(src *a2a.Task, msg *a2a.Message) *a2a.Task {

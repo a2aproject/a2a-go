@@ -1217,7 +1217,7 @@ func TestAgentExecutionCleaner(t *testing.T) {
 
 				if tt.wantCleanupResult != nil {
 					if diff := cmp.Diff(tt.wantCleanupResult, gotCleanup.result,
-						cmpopts.IgnoreFields(a2a.Task{}, "ID", "ContextID", "History", "Artifacts", "Metadata"),
+						cmpopts.IgnoreFields(a2a.Task{}, "ID", "ContextID", "History", "Artifacts", "Metadata", "Generation", "Timeline", "UpdatedAt"),
 						cmpopts.IgnoreFields(a2a.TaskStatus{}, "Timestamp", "Message"),
 					); diff != "" {
 						t.Errorf("Cleanup() result mismatch (-want +got):\n%s", diff)
@@ -2202,9 +2202,8 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 	ctx := t.Context()
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
 	event := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
-	event.Generation, event.Timestamp = 1, &a2a.Timestamp{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	hiddenEvent := *event
-	hiddenEvent.Generation, hiddenEvent.Timestamp = 0, nil
+	withGeneration := *event
+	withGeneration.Generation, withGeneration.Timestamp = 1, &a2a.Timestamp{Time: *event.Status.Timestamp}
 
 	ps := testutil.NewTestPushConfigStore()
 	for id, version := range map[string]a2a.ProtocolVersion{"unset": "", "v11": "1.1"} {
@@ -2233,7 +2232,7 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 	for i, config := range pn.PushedConfigs {
 		got[config.ID] = pn.PushedEvents[i]
 	}
-	want := map[string]a2a.Event{"unset": &hiddenEvent, "v11": event}
+	want := map[string]a2a.Event{"unset": event, "v11": &withGeneration}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("pushed events wrong result (-want +got) diff = %s", diff)
 	}
@@ -2729,6 +2728,58 @@ func TestRequestHandler_SendMessage_PartialMaterializerFullStoredTask(t *testing
 	wantStoredTask.History = []*a2a.Message{prevMsg, msg}
 	if diff := cmp.Diff(&wantStoredTask, gotStoredTask); diff != "" {
 		t.Fatalf("ExecutorContext.StoredTask wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestRequestHandler_SendMessage_NoOpMaterializerKeepsGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	taskSeed := &a2a.Task{
+		ID:         a2a.NewTaskID(),
+		ContextID:  a2a.NewContextID(),
+		Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
+		Generation: 3,
+	}
+	executor := newEventReplayAgent([]a2a.Event{a2a.NewStatusUpdateEvent(taskSeed, a2a.TaskStateCompleted, nil)}, nil)
+	store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+	handler := NewHandler(executor, WithTaskStore(store), WithUpdateMaterializer(taskstore.NewNoOpUpdateMaterializer()))
+
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, taskSeed, a2a.NewTextPart("work"))
+	if _, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg}); err != nil {
+		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+	}
+
+	if got := store.MustGet(t, taskSeed.ID).Task.Generation; got != 4 {
+		t.Fatalf("store.Get() Generation = %d, want 4", got)
+	}
+}
+
+func TestRequestHandler_SendStreamingMessage_EventGenerations(t *testing.T) {
+	t.Parallel()
+	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+	executor := newEventReplayAgent([]a2a.Event{
+		newTaskStatusUpdate(taskSeed, a2a.TaskStateWorking, "Working..."),
+		a2a.NewArtifactEvent(taskSeed, a2a.NewTextPart("result")),
+		newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!"),
+	}, nil)
+	handler := NewHandler(executor, WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, taskSeed)))
+	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+
+	var got []a2a.TaskGeneration
+	for event, err := range handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}) {
+		if err != nil {
+			t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
+		}
+		switch v := event.(type) {
+		case *a2a.TaskStatusUpdateEvent:
+			got = append(got, v.Generation)
+		case *a2a.TaskArtifactUpdateEvent:
+			got = append(got, v.Generation)
+		}
+	}
+
+	if diff := cmp.Diff([]a2a.TaskGeneration{1, 2, 3}, got); diff != "" {
+		t.Fatalf("handler.SendStreamingMessage() wrong event generations (-want +got) diff = %s", diff)
 	}
 }
 

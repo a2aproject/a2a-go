@@ -77,31 +77,33 @@ func (mgr *Manager) SetTaskFailed(ctx context.Context) error {
 	if mgr.state.Terminal() {
 		return fmt.Errorf("%q task can not be moved to failed state", mgr.state)
 	}
-	_, err := mgr.apply(ctx, a2a.NewStatusUpdateEvent(mgr.taskInfo, a2a.TaskStateFailed, nil))
+	_, _, err := mgr.apply(ctx, a2a.NewStatusUpdateEvent(mgr.taskInfo, a2a.TaskStateFailed, nil))
 	return err
 }
 
 // Process validates the event associated with the managed [a2a.Task] and integrates the new state into it.
-func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (taskstore.TaskVersion, error) {
+// It returns the event to deliver to subscribers. For task mutations it is a copy of the event carrying the
+// task generation and time of the mutation.
+func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (a2a.Event, taskstore.TaskVersion, error) {
 	if _, ok := event.(*a2a.Message); ok {
 		if mgr.tracked != nil {
-			return taskstore.TaskVersionMissing, fmt.Errorf("message not allowed after task was stored: %w", a2a.ErrInvalidAgentResponse)
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("message not allowed after task was stored: %w", a2a.ErrInvalidAgentResponse)
 		}
-		return taskstore.TaskVersionMissing, nil
+		return event, taskstore.TaskVersionMissing, nil
 	}
 
 	if mgr.state.Terminal() {
 		if v, ok := event.(*a2a.Task); ok {
 			if mgr.initTask != nil && v == mgr.initTask.Task {
-				return mgr.version, nil
+				return event, mgr.version, nil
 			}
 		}
-		return taskstore.TaskVersionMissing, fmt.Errorf("%q task state updates are not allowed: %w", mgr.state, a2a.ErrInvalidAgentResponse)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("%q task state updates are not allowed: %w", mgr.state, a2a.ErrInvalidAgentResponse)
 	}
 
 	if v, ok := event.(*a2a.Task); ok {
 		if err := mgr.validate(v); err != nil {
-			return taskstore.TaskVersionMissing, err
+			return nil, taskstore.TaskVersionMissing, err
 		}
 		if mgr.tracked == nil {
 			return mgr.create(ctx, v)
@@ -112,80 +114,87 @@ func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (taskstore.Tas
 	switch v := event.(type) {
 	case *a2a.TaskArtifactUpdateEvent:
 		if err := mgr.validate(v); err != nil {
-			return taskstore.TaskVersionMissing, err
+			return nil, taskstore.TaskVersionMissing, err
 		}
 		if len(v.Artifact.Parts) == 0 {
-			return taskstore.TaskVersionMissing, fmt.Errorf("artifact cannot be empty: %w", a2a.ErrInvalidAgentResponse)
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("artifact cannot be empty: %w", a2a.ErrInvalidAgentResponse)
 		}
 		return mgr.apply(ctx, v)
 
 	case *a2a.TaskStatusUpdateEvent:
 		if err := mgr.validate(v); err != nil {
-			return taskstore.TaskVersionMissing, err
+			return nil, taskstore.TaskVersionMissing, err
 		}
 		return mgr.updateStatus(ctx, v)
 
 	default:
-		return taskstore.TaskVersionMissing, fmt.Errorf("unexpected event type %T", v)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("unexpected event type %T", v)
 	}
 }
 
-func (mgr *Manager) updateStatus(ctx context.Context, event *a2a.TaskStatusUpdateEvent) (taskstore.TaskVersion, error) {
+func (mgr *Manager) updateStatus(ctx context.Context, event *a2a.TaskStatusUpdateEvent) (a2a.Event, taskstore.TaskVersion, error) {
 	for range maxCancelationAttempts {
-		version, err := mgr.apply(ctx, event)
+		emitted, version, err := mgr.apply(ctx, event)
 		if err == nil {
-			return version, nil
+			return emitted, version, nil
 		}
 
 		if !errors.Is(err, taskstore.ErrConcurrentModification) || event.Status.State != a2a.TaskStateCanceled {
-			return taskstore.TaskVersionMissing, err
+			return nil, taskstore.TaskVersionMissing, err
 		}
 
 		storedTask, getErr := mgr.store.Get(ctx, event.TaskID)
 		if getErr != nil {
-			return taskstore.TaskVersionMissing, fmt.Errorf("failed to get task: %w", getErr)
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to get task: %w", getErr)
 		}
 
 		if storedTask.Task.Status.State.Terminal() && storedTask.Task.Status.State != a2a.TaskStateCanceled {
-			return taskstore.TaskVersionMissing, fmt.Errorf("task moved to %q before it could be cancelled: %w", storedTask.Task.Status.State, taskstore.ErrConcurrentModification)
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("task moved to %q before it could be cancelled: %w", storedTask.Task.Status.State, taskstore.ErrConcurrentModification)
 		}
 
 		mgr.track(storedTask.Task, storedTask.Version, storedTask.Task.Status.State)
 
 		if storedTask.Task.Status.State == a2a.TaskStateCanceled {
-			return mgr.version, nil
+			return storedTask.Task, mgr.version, nil
 		}
 	}
 
-	return taskstore.TaskVersionMissing, fmt.Errorf("max task cancelation attempts reached: %w", taskstore.ErrConcurrentModification)
+	return nil, taskstore.TaskVersionMissing, fmt.Errorf("max task cancelation attempts reached: %w", taskstore.ErrConcurrentModification)
 }
 
-func (mgr *Manager) create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+func (mgr *Manager) create(ctx context.Context, task *a2a.Task) (a2a.Event, taskstore.TaskVersion, error) {
 	created, err := utils.DeepCopy(task)
 	if err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("failed to copy task: %w", err)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to copy task: %w", err)
 	}
+	recordCreation(created)
 	version, err := mgr.store.Create(ctx, created)
 	if err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("failed to create task: %w", err)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to create task: %w", err)
 	}
 	mgr.track(created, version, created.Status.State)
-	return version, nil
+	return created, version, nil
 }
 
-func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (taskstore.TaskVersion, error) {
+func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, taskstore.TaskVersion, error) {
 	if mgr.tracked == nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
 	}
 
 	prevTask := mgr.tracked
+	gen := prevTask.Generation + 1
+	event, updatedAt := recordMutation(event, gen, prevTask.UpdatedAt)
 	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, event)
 	if err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
 	}
 	if task == nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", event)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", event)
 	}
+	// Materializers are not required to track the generation, so it's set on the result.
+	withGen := *task
+	withGen.Generation, withGen.UpdatedAt = gen, updatedAt
+	task = &withGen
 
 	version, err := mgr.store.Update(ctx, &taskstore.UpdateRequest{
 		Task:        task,
@@ -194,7 +203,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (taskstore.TaskV
 		PrevVersion: mgr.version,
 	})
 	if err != nil {
-		return taskstore.TaskVersionMissing, fmt.Errorf("failed to save task state: %w", err)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to save task state: %w", err)
 	}
 
 	state := mgr.state
@@ -206,7 +215,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (taskstore.TaskV
 	}
 	mgr.track(task, version, state)
 
-	return version, nil
+	return event, version, nil
 }
 
 func (mgr *Manager) track(t *a2a.Task, v taskstore.TaskVersion, state a2a.TaskState) {

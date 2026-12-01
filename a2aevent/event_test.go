@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
@@ -403,6 +404,94 @@ func TestApplyUpdate_StatusUpdate(t *testing.T) {
 				}
 				if diff := cmp.Diff(before, tc.base, opts...); diff != "" {
 					t.Fatalf("input task was mutated (-before +after) diff = %s", diff)
+				}
+			})
+		}
+	}
+}
+
+func TestApplyUpdate_GenerationFields(t *testing.T) {
+	t.Parallel()
+
+	_, ti := newTestTaskInfo()
+	ts1 := &a2a.Timestamp{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	ts2 := &a2a.Timestamp{Time: ts1.Add(time.Second)}
+	working := a2a.TaskStatus{State: a2a.TaskStateWorking}
+	completed := a2a.TaskStatus{State: a2a.TaskStateCompleted}
+	userEntry := &a2a.TimelineEntry{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), Generation: 1, Timestamp: ts1}
+	ownEntry := &a2a.TimelineEntry{Status: &completed, Generation: 5, Timestamp: ts2}
+	newBase := func() *a2a.Task {
+		return &a2a.Task{
+			ID: ti.TaskID, ContextID: ti.ContextID,
+			Status:     working,
+			Artifacts:  []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), StartGeneration: 1, UpdatedAt: ts1}},
+			Generation: 1,
+			Timeline:   []*a2a.TimelineEntry{userEntry},
+			UpdatedAt:  ts1,
+			CreatedAt:  ts1,
+		}
+	}
+
+	testCases := []struct {
+		name  string
+		event a2a.Event
+		want  func(*a2a.Task) *a2a.Task
+	}{
+		{
+			name:  "status update appends timeline entry",
+			event: &a2a.TaskStatusUpdateEvent{TaskID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Generation: 2, Timestamp: ts2},
+			want: func(task *a2a.Task) *a2a.Task {
+				task.Status = completed
+				task.Timeline = append(task.Timeline, &a2a.TimelineEntry{Status: &completed, Generation: 2, Timestamp: ts2})
+				return task
+			},
+		},
+		{
+			name: "artifact chunk keeps start generation",
+			event: &a2a.TaskArtifactUpdateEvent{
+				TaskID: ti.TaskID, ContextID: ti.ContextID,
+				Append: true, LastChunk: true, Generation: 2,
+				Artifact: &a2a.Artifact{ID: "a", Parts: makeTextParts("y"), EndGeneration: 2, UpdatedAt: ts2},
+			},
+			want: func(task *a2a.Task) *a2a.Task {
+				task.Artifacts = []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x", "y"), StartGeneration: 1, EndGeneration: 2, UpdatedAt: ts2}}
+				return task
+			},
+		},
+		{
+			name:  "task replacement keeps timeline and creation time",
+			event: &a2a.Task{ID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Generation: 2, UpdatedAt: ts2},
+			want: func(task *a2a.Task) *a2a.Task {
+				return &a2a.Task{
+					ID: ti.TaskID, ContextID: ti.ContextID,
+					Status:     completed,
+					Generation: 2,
+					Timeline:   append(task.Timeline, &a2a.TimelineEntry{Status: &completed, Generation: 2, Timestamp: ts2}),
+					UpdatedAt:  ts2,
+					CreatedAt:  ts1,
+				}
+			},
+		},
+		{
+			name:  "task replacement keeps its own timeline and creation time",
+			event: &a2a.Task{ID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Timeline: []*a2a.TimelineEntry{ownEntry}, CreatedAt: ts2},
+			want: func(*a2a.Task) *a2a.Task {
+				return &a2a.Task{ID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Timeline: []*a2a.TimelineEntry{ownEntry}, CreatedAt: ts2}
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		for _, tc := range testCases {
+			t.Run(tc.name+mode.suffix, func(t *testing.T) {
+				t.Parallel()
+
+				got, err := mode.applyUpdate(newBase(), tc.event)
+				if err != nil {
+					t.Fatalf("applyUpdateFn() error = %v, want nil", err)
+				}
+				if diff := cmp.Diff(tc.want(newBase()), got); diff != "" {
+					t.Fatalf("applyUpdateFn() wrong result (-want +got) diff = %s", diff)
 				}
 			})
 		}

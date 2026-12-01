@@ -287,6 +287,11 @@ func (f *factory) updateHistory(ctx context.Context, task *a2a.Task, version tas
 	if newTask == nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", message)
 	}
+	// The message doesn't advance the generation yet. Materializers are not required to track it,
+	// so it's kept on the result the update manager continues from.
+	withGen := *newTask
+	withGen.Generation, withGen.UpdatedAt = task.Generation, task.UpdatedAt
+	newTask = &withGen
 	newVersion, err := f.taskStore.Update(ctx, &taskstore.UpdateRequest{
 		Task:        newTask,
 		Event:       message,
@@ -473,7 +478,7 @@ func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore,
 // A (nil, nil) result means the processing should continue.
 // A non-nill result becomes the result of the execution.
 func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.ProcessorResult, error) {
-	version, processingErr := p.updateManager.Process(ctx, event)
+	emitted, version, processingErr := p.updateManager.Process(ctx, event)
 
 	if processingErr != nil && errors.Is(processingErr, taskstore.ErrConcurrentModification) {
 		log.Debug(ctx, "occ conflict detected, reloading task")
@@ -512,17 +517,18 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 		return &taskexec.ProcessorResult{ExecutionResult: &withCtx, EventOverride: &withCtx}, nil
 	}
 
-	if err := p.sendPushNotifications(ctx, event); err != nil {
+	if err := p.sendPushNotifications(ctx, emitted); err != nil {
 		return p.setTaskFailed(ctx, err)
 	}
 
 	if !a2aevent.IsFinal(event) {
-		return &taskexec.ProcessorResult{TaskVersion: version}, nil
+		return &taskexec.ProcessorResult{TaskVersion: version, EventOverride: emitted}, nil
 	}
 	result, err := p.loadResult(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load result: %w", err)
 	}
+	result.EventOverride = emitted
 	return result, nil
 }
 
