@@ -21,21 +21,21 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
 
-// recordCreation sets the generation of a created task, records the request message on its timeline and fills
-// the timestamps the agent left unset.
+// recordCreation sets the generation and timestamps of a created task and records the request message on its
+// timeline.
 func recordCreation(task *a2a.Task, request *a2a.Message) {
 	task.Generation = 1
-	if task.CreatedAt == nil {
-		task.CreatedAt = now()
-	}
-	if task.UpdatedAt == nil {
-		task.UpdatedAt = task.CreatedAt
+	task.CreatedAt = now()
+	task.UpdatedAt = task.CreatedAt
+	if task.Status.Timestamp == nil {
+		createdAt := task.CreatedAt.Time
+		task.Status.Timestamp = &createdAt
 	}
 	task.Timeline = nil
 	if request != nil {
 		task.Timeline = []*a2a.TimelineEntry{{Message: request, Generation: 1, Timestamp: task.CreatedAt}}
 	}
-	task.Artifacts = withArtifactGeneration(task.Artifacts, 1, task.UpdatedAt)
+	task.Artifacts = withArtifactGenerations(task.Artifacts, nil, 1, task.UpdatedAt)
 }
 
 // recordMutation returns a copy of the event with the generation of the mutation it causes, and the task's
@@ -50,9 +50,11 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 		} else if res.Timestamp == nil {
 			res.Timestamp = now()
 		}
+		// Clients use the event timestamp as the task updatedAt, so it must not be earlier than the previous one.
+		res.Timestamp = laterOf(prev.UpdatedAt, res.Timestamp)
 		statusTime := res.Timestamp.Time
 		res.Status.Timestamp = &statusTime
-		return &res, laterOf(prev.UpdatedAt, res.Timestamp)
+		return &res, res.Timestamp
 
 	case *a2a.TaskArtifactUpdateEvent:
 		res := *v
@@ -68,31 +70,56 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 		if artifact.UpdatedAt == nil {
 			artifact.UpdatedAt = now()
 		}
+		artifact.UpdatedAt = laterOf(prev.UpdatedAt, artifact.UpdatedAt)
 		res.Artifact = &artifact
-		return &res, laterOf(prev.UpdatedAt, artifact.UpdatedAt)
+		return &res, artifact.UpdatedAt
 
 	case *a2a.Task:
 		res := *v
-		status := v.Status
 		res.Generation = gen
-		res.UpdatedAt = laterOf(prev.UpdatedAt, now())
 		res.CreatedAt = prev.CreatedAt
-		res.Timeline = append(slices.Clone(prev.Timeline), &a2a.TimelineEntry{Status: &status, Generation: gen, Timestamp: res.UpdatedAt})
-		res.Artifacts = withArtifactGeneration(v.Artifacts, gen, res.UpdatedAt)
+		res.UpdatedAt = laterOf(prev.UpdatedAt, now())
+		res.Timeline = prev.Timeline
+		res.Status.Timestamp = prev.Status.Timestamp
+		if statusChanged(prev.Status, v.Status) {
+			if v.Status.Timestamp != nil {
+				res.UpdatedAt = laterOf(prev.UpdatedAt, &a2a.Timestamp{Time: *v.Status.Timestamp})
+			}
+			statusTime := res.UpdatedAt.Time
+			res.Status.Timestamp = &statusTime
+			status := res.Status
+			res.Timeline = append(slices.Clone(prev.Timeline), &a2a.TimelineEntry{Status: &status, Generation: gen, Timestamp: res.UpdatedAt})
+		}
+		res.Artifacts = withArtifactGenerations(v.Artifacts, prev.Artifacts, gen, res.UpdatedAt)
 		return &res, res.UpdatedAt
 	}
 	return event, prev.UpdatedAt
 }
 
-func withArtifactGeneration(artifacts []*a2a.Artifact, gen a2a.TaskGeneration, ts *a2a.Timestamp) []*a2a.Artifact {
+func statusChanged(prev, next a2a.TaskStatus) bool {
+	return prev.State != next.State || messageID(prev.Message) != messageID(next.Message)
+}
+
+func messageID(msg *a2a.Message) string {
+	if msg == nil {
+		return ""
+	}
+	return msg.ID
+}
+
+// withArtifactGenerations sets the generations of artifacts in a task snapshot. Artifacts present in prev keep
+// their generations, new artifacts start at gen. Artifacts are not completed by a snapshot, because it is not known
+// whether more chunks will follow.
+func withArtifactGenerations(artifacts, prev []*a2a.Artifact, gen a2a.TaskGeneration, ts *a2a.Timestamp) []*a2a.Artifact {
 	res := slices.Clone(artifacts)
 	for i, artifact := range res {
-		if artifact == nil || (artifact.StartGeneration != 0 && artifact.UpdatedAt != nil) {
+		if artifact == nil {
 			continue
 		}
 		filled := *artifact
-		if filled.StartGeneration == 0 {
-			filled.StartGeneration = gen
+		filled.StartGeneration, filled.EndGeneration = gen, 0
+		if idx := slices.IndexFunc(prev, func(a *a2a.Artifact) bool { return a != nil && a.ID == artifact.ID }); idx >= 0 {
+			filled.StartGeneration, filled.EndGeneration = prev[idx].StartGeneration, prev[idx].EndGeneration
 		}
 		if filled.UpdatedAt == nil {
 			filled.UpdatedAt = ts

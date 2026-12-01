@@ -28,6 +28,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil/testexecutor"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func TestJSONRPC_Streaming(t *testing.T) {
@@ -71,7 +72,8 @@ func TestJSONRPC_Streaming(t *testing.T) {
 		received = append(received, event)
 	}
 
-	if diff := cmp.Diff(executor.Emitted(), received); diff != "" {
+	// The server moves status timestamps forward to the task updatedAt, which is set after the events are created.
+	if diff := cmp.Diff(executor.Emitted(), received, cmpopts.IgnoreFields(a2a.TaskStatus{}, "Timestamp")); diff != "" {
 		t.Fatalf("client.SendStreamingMessage() wrong events (-want +got) diff = %s", diff)
 	}
 }

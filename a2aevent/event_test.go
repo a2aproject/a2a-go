@@ -437,11 +437,32 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 		want  func(*a2a.Task) *a2a.Task
 	}{
 		{
+			name:  "status update without generation",
+			event: &a2a.TaskStatusUpdateEvent{TaskID: ti.TaskID, ContextID: ti.ContextID, Status: completed},
+			want: func(task *a2a.Task) *a2a.Task {
+				task.Status = completed
+				return task
+			},
+		},
+		{
+			name: "new artifact sets generation",
+			event: &a2a.TaskArtifactUpdateEvent{
+				TaskID: ti.TaskID, ContextID: ti.ContextID, Generation: 2,
+				Artifact: &a2a.Artifact{ID: "b", Parts: makeTextParts("y"), StartGeneration: 2, UpdatedAt: ts2},
+			},
+			want: func(task *a2a.Task) *a2a.Task {
+				task.Artifacts = append(task.Artifacts, &a2a.Artifact{ID: "b", Parts: makeTextParts("y"), StartGeneration: 2, UpdatedAt: ts2})
+				task.Generation, task.UpdatedAt = 2, ts2
+				return task
+			},
+		},
+		{
 			name:  "status update appends timeline entry",
 			event: &a2a.TaskStatusUpdateEvent{TaskID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Generation: 2, Timestamp: ts2},
 			want: func(task *a2a.Task) *a2a.Task {
 				task.Status = completed
 				task.Timeline = append(task.Timeline, &a2a.TimelineEntry{Status: &completed, Generation: 2, Timestamp: ts2})
+				task.Generation, task.UpdatedAt = 2, ts2
 				return task
 			},
 		},
@@ -454,6 +475,7 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 			},
 			want: func(task *a2a.Task) *a2a.Task {
 				task.Artifacts = []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x", "y"), StartGeneration: 1, EndGeneration: 2, UpdatedAt: ts2}}
+				task.Generation, task.UpdatedAt = 2, ts2
 				return task
 			},
 		},

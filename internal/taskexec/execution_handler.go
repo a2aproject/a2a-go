@@ -61,7 +61,9 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 		if h.handledEventQueue != nil {
 			toEmit := event
 			if processResult.EventOverride != nil {
-				log.Debug(ctx, "event overridden by processor", "cause", processResult.ExecutionFailureCause)
+				if processResult.ExecutionFailureCause != nil {
+					log.Debug(ctx, "event overridden by processor", "cause", processResult.ExecutionFailureCause)
+				}
 				toEmit = processResult.EventOverride
 			}
 

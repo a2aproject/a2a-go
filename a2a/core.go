@@ -626,6 +626,8 @@ type TaskArtifactUpdateEvent struct {
 	ContextID string `json:"contextId" yaml:"contextId" mapstructure:"contextId"`
 
 	// LastChunk indicates if this is the final chunk of the artifact.
+	// The SDK server sets [Artifact.EndGeneration] only when it applies a chunk with LastChunk set, so artifacts
+	// sent without it never get one.
 	LastChunk bool `json:"lastChunk,omitempty" yaml:"lastChunk,omitempty" mapstructure:"lastChunk,omitempty"`
 
 	// TaskID is the ID of the task this artifact belongs to.

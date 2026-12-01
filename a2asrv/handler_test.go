@@ -37,7 +37,8 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
-var fixedTime = time.Now()
+// fixedTime is in the future, so the server doesn't move status timestamps forward to the task updatedAt.
+var fixedTime = time.Now().Add(time.Hour)
 
 func TestRequestHandler_SendMessage(t *testing.T) {
 	artifactID := a2a.NewArtifactID()
@@ -1604,6 +1605,13 @@ func TestRequestHandler_ListTasks(t *testing.T) {
 			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
 		},
 		{
+			name:         "timeline not returned without view",
+			givenTasks:   []*a2a.Task{{ID: id1, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
 			name:        "invalid pageToken",
 			givenTasks:  []*a2a.Task{{ID: id1}, {ID: id2}, {ID: id3}},
 			request:     &a2a.ListTasksRequest{PageToken: "invalidPageToken"},
@@ -1620,7 +1628,7 @@ func TestRequestHandler_ListTasks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := t.Context()
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
 			ts := testutil.NewTestTaskStoreWithConfig(tt.storeConfig).WithTasks(t, tt.givenTasks...)
 			handler := newTestHandler(WithTaskStore(ts))
 			result, err := handler.ListTasks(ctx, tt.request)

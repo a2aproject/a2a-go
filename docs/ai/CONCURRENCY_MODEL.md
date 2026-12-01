@@ -128,7 +128,7 @@ The detached context is critical: even if the client disconnects, the execution 
 
 `processor.Process` (agentexec.go:377):
 
-1. Delegates to `updateManager.Process(ctx, event)` to validate and persist the event.
+1. Delegates to `updateManager.Process(ctx, event)` to validate and persist the event. It returns the event to emit: a copy of the agent's event with the server-assigned generation and timestamps (taskupdate/mutation.go).
 2. Handles OCC errors from concurrent cancelation (see "OCC Error Handling in the Processor" below).
 3. Sends push notifications.
 4. Returns `ProcessorResult` with `ExecutionResult` set only for terminal events (`IsFinal`).

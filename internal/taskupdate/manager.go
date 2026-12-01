@@ -166,17 +166,18 @@ func (mgr *Manager) updateStatus(ctx context.Context, event *a2a.TaskStatusUpdat
 }
 
 func (mgr *Manager) create(ctx context.Context, task *a2a.Task) (a2a.Event, taskstore.TaskVersion, error) {
-	created, err := utils.DeepCopy(task)
+	recorded := *task
+	recordCreation(&recorded, mgr.request)
+	created, err := utils.DeepCopy(&recorded)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to copy task: %w", err)
 	}
-	recordCreation(created, mgr.request)
 	version, err := mgr.store.Create(ctx, created)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to create task: %w", err)
 	}
 	mgr.track(created, version, created.Status.State)
-	return created, version, nil
+	return &recorded, version, nil
 }
 
 func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, taskstore.TaskVersion, error) {
@@ -188,14 +189,14 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	gen := prevTask.Generation + 1
 	recordBase := prevTask
 	if _, ok := event.(*a2a.Task); ok && !mgr.materializer.ReturnsFullSnapshot() {
-		// A task replacement carries the timeline, which partial materializers don't track.
+		// A task replacement is built from the full previous task, which partial materializers don't track.
 		stored, err := mgr.store.Get(ctx, mgr.taskInfo.TaskID)
 		if err != nil {
 			return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load task: %w", err)
 		}
-		withTimeline := *prevTask
-		withTimeline.Timeline = stored.Task.Timeline
-		recordBase = &withTimeline
+		withStored := *stored.Task
+		withStored.UpdatedAt, withStored.CreatedAt = prevTask.UpdatedAt, prevTask.CreatedAt
+		recordBase = &withStored
 	}
 	event, updatedAt := recordMutation(event, gen, recordBase)
 	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, event)
