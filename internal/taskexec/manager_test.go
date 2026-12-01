@@ -786,9 +786,11 @@ func TestManager_ConcurrentCancelationsResolveToTheSameResult(t *testing.T) {
 	t.Parallel()
 	ctx, tid := t.Context(), a2a.NewTaskID()
 
+	want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
 	canceler1 := newCanceler()
 	canceler1.nextEventTerminal = true
 	canceler1.block = make(chan struct{})
+	canceler1.emitTask = want
 
 	canceler2 := newCanceler()
 	canceler2.cancelErr = errors.New("test error") // this should never be returned
@@ -834,8 +836,6 @@ func TestManager_ConcurrentCancelationsResolveToTheSameResult(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	close(canceler1.block)
-	want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
-	canceler1.mustWrite(t, want)
 	wg.Wait()
 
 	t1, t2 := <-results, <-results
