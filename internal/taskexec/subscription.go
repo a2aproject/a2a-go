@@ -32,6 +32,7 @@ type localSubscription struct {
 	queue         eventqueue.Reader
 	store         taskstore.Store
 	startWithTask bool
+	lastSeenGen   *a2a.TaskGeneration
 	consumed      bool
 }
 
@@ -72,11 +73,12 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 			}
 
 			if storedTask != nil {
-				if !yield(storedTask.Task, nil) {
-					return
-				}
-				if storedTask.Task.Status.State.Terminal() {
-					return
+				task := storedTask.Task
+				terminal := task.Status.State.Terminal()
+				if !skipSnapshot(task, s.lastSeenGen) || terminal {
+					if !yield(task, nil) || terminal {
+						return
+					}
 				}
 				emittedTaskVersion = storedTask.Version
 			}
@@ -122,6 +124,7 @@ type remoteSubscription struct {
 	queue    eventqueue.Reader
 	consumed bool
 
+	lastSeenGen       *a2a.TaskGeneration
 	cancel            bool
 	cancelFromVersion taskstore.TaskVersion
 }
@@ -172,7 +175,7 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 		if storedTask != nil {
 			task := storedTask.Task
 			terminal := task.Status.State.Terminal()
-			if !s.cancel || terminal {
+			if (!s.cancel && !skipSnapshot(task, s.lastSeenGen)) || terminal {
 				if !yield(task, nil) || terminal {
 					return
 				}
@@ -208,4 +211,10 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			}
 		}
 	}
+}
+
+// skipSnapshot reports whether the client already saw the snapshot. Generation 0 means the task
+// doesn't track generations, so it never matches.
+func skipSnapshot(task *a2a.Task, lastSeen *a2a.TaskGeneration) bool {
+	return lastSeen != nil && *lastSeen > 0 && *lastSeen == task.Generation
 }

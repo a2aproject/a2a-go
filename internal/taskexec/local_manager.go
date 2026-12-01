@@ -131,19 +131,20 @@ func newLocalExecution(qm eventqueue.Manager, store taskstore.Store, tid a2a.Tas
 	}
 }
 
-func (m *localManager) Resubscribe(ctx context.Context, taskID a2a.TaskID) (Subscription, error) {
+func (m *localManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTaskRequest) (Subscription, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	execution, ok := m.executions[taskID]
+	execution, ok := m.executions[req.ID]
 	if !ok {
 		return nil, fmt.Errorf("no active execution")
 	}
-	queue, err := m.queueManager.CreateReader(ctx, taskID)
+	queue, err := m.queueManager.CreateReader(ctx, req.ID)
 	if err != nil {
 		return nil, fmt.Errorf("no queue for active execution")
 	}
 	subscription := newLocalSubscription(execution, queue)
 	subscription.startWithTask = true
+	subscription.lastSeenGen = req.LastSeenGeneration
 	return subscription, nil
 }
 

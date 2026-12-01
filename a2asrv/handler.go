@@ -376,7 +376,7 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 			return
 		}
 
-		subscription, err := h.execManager.Resubscribe(ctx, req.ID)
+		subscription, err := h.execManager.Resubscribe(ctx, req)
 		if err != nil {
 			storedTask, getErr := h.taskStore.Get(ctx, req.ID)
 			if getErr != nil || storedTask == nil {

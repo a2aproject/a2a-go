@@ -71,7 +71,7 @@ func TestClusterFrontend_GetExecution(t *testing.T) {
 				WorkQueue:    testutil.NewTestWorkQueue(),
 			})
 
-			_, err := frontend.Resubscribe(t.Context(), tc.taskID)
+			_, err := frontend.Resubscribe(t.Context(), &a2a.SubscribeToTaskRequest{ID: tc.taskID})
 			if err != nil && tc.wantSuccess {
 				t.Errorf("GetExecution() error = %v, want %v", err, tc.wantSuccess)
 			}
