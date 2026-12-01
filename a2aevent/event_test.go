@@ -419,7 +419,6 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 	working := a2a.TaskStatus{State: a2a.TaskStateWorking}
 	completed := a2a.TaskStatus{State: a2a.TaskStateCompleted}
 	userEntry := &a2a.TimelineEntry{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), Generation: 1, Timestamp: ts1}
-	ownEntry := &a2a.TimelineEntry{Status: &completed, Generation: 5, Timestamp: ts2}
 	newBase := func() *a2a.Task {
 		return &a2a.Task{
 			ID: ti.TaskID, ContextID: ti.ContextID,
@@ -456,27 +455,6 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 			want: func(task *a2a.Task) *a2a.Task {
 				task.Artifacts = []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x", "y"), StartGeneration: 1, EndGeneration: 2, UpdatedAt: ts2}}
 				return task
-			},
-		},
-		{
-			name:  "task replacement keeps timeline and creation time",
-			event: &a2a.Task{ID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Generation: 2, UpdatedAt: ts2},
-			want: func(task *a2a.Task) *a2a.Task {
-				return &a2a.Task{
-					ID: ti.TaskID, ContextID: ti.ContextID,
-					Status:     completed,
-					Generation: 2,
-					Timeline:   append(task.Timeline, &a2a.TimelineEntry{Status: &completed, Generation: 2, Timestamp: ts2}),
-					UpdatedAt:  ts2,
-					CreatedAt:  ts1,
-				}
-			},
-		},
-		{
-			name:  "task replacement keeps its own timeline and creation time",
-			event: &a2a.Task{ID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Timeline: []*a2a.TimelineEntry{ownEntry}, CreatedAt: ts2},
-			want: func(*a2a.Task) *a2a.Task {
-				return &a2a.Task{ID: ti.TaskID, ContextID: ti.ContextID, Status: completed, Timeline: []*a2a.TimelineEntry{ownEntry}, CreatedAt: ts2}
 			},
 		},
 	}

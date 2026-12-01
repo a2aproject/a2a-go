@@ -21,8 +21,9 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
 
-// recordCreation sets the generation of a created task and fills the timestamps the agent left unset.
-func recordCreation(task *a2a.Task) {
+// recordCreation sets the generation of a created task, records the request message on its timeline and fills
+// the timestamps the agent left unset.
+func recordCreation(task *a2a.Task, request *a2a.Message) {
 	task.Generation = 1
 	if task.CreatedAt == nil {
 		task.CreatedAt = now()
@@ -30,22 +31,28 @@ func recordCreation(task *a2a.Task) {
 	if task.UpdatedAt == nil {
 		task.UpdatedAt = task.CreatedAt
 	}
+	task.Timeline = nil
+	if request != nil {
+		task.Timeline = []*a2a.TimelineEntry{{Message: request, Generation: 1, Timestamp: task.CreatedAt}}
+	}
 	task.Artifacts = withArtifactGeneration(task.Artifacts, 1, task.UpdatedAt)
 }
 
 // recordMutation returns a copy of the event with the generation of the mutation it causes, and the task's
-// updatedAt after the mutation. Times set by the agent are kept, the task's updatedAt never decreases.
-func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prevUpdatedAt *a2a.Timestamp) (a2a.Event, *a2a.Timestamp) {
+// updatedAt after the mutation. The task's updatedAt never decreases.
+func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2a.Event, *a2a.Timestamp) {
 	switch v := event.(type) {
 	case *a2a.TaskStatusUpdateEvent:
 		res := *v
 		res.Generation = gen
-		if v.Status.Timestamp != nil {
+		if res.Timestamp == nil && v.Status.Timestamp != nil {
 			res.Timestamp = &a2a.Timestamp{Time: *v.Status.Timestamp}
-		} else if v.Timestamp == nil {
+		} else if res.Timestamp == nil {
 			res.Timestamp = now()
 		}
-		return &res, laterOf(prevUpdatedAt, res.Timestamp)
+		statusTime := res.Timestamp.Time
+		res.Status.Timestamp = &statusTime
+		return &res, laterOf(prev.UpdatedAt, res.Timestamp)
 
 	case *a2a.TaskArtifactUpdateEvent:
 		res := *v
@@ -62,19 +69,19 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prevUpdatedAt *a2a.
 			artifact.UpdatedAt = now()
 		}
 		res.Artifact = &artifact
-		return &res, laterOf(prevUpdatedAt, artifact.UpdatedAt)
+		return &res, laterOf(prev.UpdatedAt, artifact.UpdatedAt)
 
 	case *a2a.Task:
 		res := *v
+		status := v.Status
 		res.Generation = gen
-		if res.UpdatedAt == nil {
-			res.UpdatedAt = now()
-		}
-		res.UpdatedAt = laterOf(prevUpdatedAt, res.UpdatedAt)
+		res.UpdatedAt = laterOf(prev.UpdatedAt, now())
+		res.CreatedAt = prev.CreatedAt
+		res.Timeline = append(slices.Clone(prev.Timeline), &a2a.TimelineEntry{Status: &status, Generation: gen, Timestamp: res.UpdatedAt})
 		res.Artifacts = withArtifactGeneration(v.Artifacts, gen, res.UpdatedAt)
 		return &res, res.UpdatedAt
 	}
-	return event, prevUpdatedAt
+	return event, prev.UpdatedAt
 }
 
 func withArtifactGeneration(artifacts []*a2a.Artifact, gen a2a.TaskGeneration, ts *a2a.Timestamp) []*a2a.Artifact {

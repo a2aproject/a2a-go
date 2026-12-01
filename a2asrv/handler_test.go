@@ -2754,6 +2754,28 @@ func TestRequestHandler_SendMessage_NoOpMaterializerKeepsGeneration(t *testing.T
 	}
 }
 
+func TestRequestHandler_SendMessage_NewTaskTimeline(t *testing.T) {
+	t.Parallel()
+	executor := &mockAgentExecutor{
+		ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+			return newEventReplayAgent([]a2a.Event{a2a.NewSubmittedTask(execCtx, execCtx.Message)}, nil).Execute(ctx, execCtx)
+		},
+	}
+	handler := NewHandler(executor)
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("work"))
+	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+
+	result, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
+	if err != nil {
+		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+	}
+
+	want := []*a2a.TimelineEntry{{Message: msg, Generation: 1}}
+	if diff := cmp.Diff(want, result.(*a2a.Task).Timeline, cmpopts.IgnoreFields(a2a.TimelineEntry{}, "Timestamp")); diff != "" {
+		t.Fatalf("handler.SendMessage() wrong Timeline (-want +got) diff = %s", diff)
+	}
+}
+
 func TestRequestHandler_SendStreamingMessage_EventGenerations(t *testing.T) {
 	t.Parallel()
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}

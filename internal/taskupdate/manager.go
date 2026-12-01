@@ -33,6 +33,8 @@ type Manager struct {
 	store        taskstore.Store
 	materializer taskstore.UpdateMaterializer
 	initTask     *taskstore.StoredTask
+	// request is the client message recorded on the timeline when the agent creates a task.
+	request *a2a.Message
 
 	// tracked is the state produced by the materializer. It can be shared with the store and event subscribers,
 	// so it must never be modified in place.
@@ -43,9 +45,10 @@ type Manager struct {
 	version taskstore.TaskVersion
 }
 
-// NewManager is a [Manager] constructor function.
-func NewManager(store taskstore.Store, info a2a.TaskInfo, task *taskstore.StoredTask, m taskstore.UpdateMaterializer) (*Manager, error) {
-	mgr := &Manager{taskInfo: info, store: store, materializer: m, initTask: task}
+// NewManager is a [Manager] constructor function. The request is the client message which started the execution,
+// it is recorded on the timeline if the execution creates a task.
+func NewManager(store taskstore.Store, info a2a.TaskInfo, task *taskstore.StoredTask, request *a2a.Message, m taskstore.UpdateMaterializer) (*Manager, error) {
+	mgr := &Manager{taskInfo: info, store: store, materializer: m, initTask: task, request: request}
 	if mgr.materializer == nil {
 		return nil, fmt.Errorf("materializer must be set")
 	}
@@ -167,7 +170,7 @@ func (mgr *Manager) create(ctx context.Context, task *a2a.Task) (a2a.Event, task
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to copy task: %w", err)
 	}
-	recordCreation(created)
+	recordCreation(created, mgr.request)
 	version, err := mgr.store.Create(ctx, created)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to create task: %w", err)
@@ -183,7 +186,18 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 
 	prevTask := mgr.tracked
 	gen := prevTask.Generation + 1
-	event, updatedAt := recordMutation(event, gen, prevTask.UpdatedAt)
+	recordBase := prevTask
+	if _, ok := event.(*a2a.Task); ok && !mgr.materializer.ReturnsFullSnapshot() {
+		// A task replacement carries the timeline, which partial materializers don't track.
+		stored, err := mgr.store.Get(ctx, mgr.taskInfo.TaskID)
+		if err != nil {
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load task: %w", err)
+		}
+		withTimeline := *prevTask
+		withTimeline.Timeline = stored.Task.Timeline
+		recordBase = &withTimeline
+	}
+	event, updatedAt := recordMutation(event, gen, recordBase)
 	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, event)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
@@ -191,9 +205,9 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	if task == nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", event)
 	}
-	// Materializers are not required to track the generation, so it's set on the result.
+	// Materializers are not required to track these fields, so they're set on the result.
 	withGen := *task
-	withGen.Generation, withGen.UpdatedAt = gen, updatedAt
+	withGen.Generation, withGen.UpdatedAt, withGen.CreatedAt = gen, updatedAt, prevTask.CreatedAt
 	task = &withGen
 
 	version, err := mgr.store.Update(ctx, &taskstore.UpdateRequest{

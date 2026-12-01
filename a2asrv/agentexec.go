@@ -187,7 +187,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		}
 	}
 
-	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, f.materializer)
+	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
 	}
@@ -290,7 +290,7 @@ func (f *factory) updateHistory(ctx context.Context, task *a2a.Task, version tas
 	// The message doesn't advance the generation yet. Materializers are not required to track it,
 	// so it's kept on the result the update manager continues from.
 	withGen := *newTask
-	withGen.Generation, withGen.UpdatedAt = task.Generation, task.UpdatedAt
+	withGen.Generation, withGen.UpdatedAt, withGen.CreatedAt = task.Generation, task.UpdatedAt, task.CreatedAt
 	newTask = &withGen
 	newVersion, err := f.taskStore.Update(ctx, &taskstore.UpdateRequest{
 		Task:        newTask,
@@ -346,7 +346,7 @@ func (f *factory) CreateCanceler(ctx context.Context, params *a2a.CancelTaskRequ
 
 	canceler := &canceler{agent: f.agent, execCtx: execCtx, task: task, interceptors: f.interceptors}
 	// if the task was already canceled the canceler emits it as is, which the manager accepts as an idempotent update
-	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.TaskInfo(), &taskstore.StoredTask{Task: task, Version: version}, f.materializer)
+	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.TaskInfo(), &taskstore.StoredTask{Task: task, Version: version}, nil, f.materializer)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
 	}
