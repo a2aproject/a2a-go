@@ -31,6 +31,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 	"github.com/a2aproject/a2a-go/v2/internal/compat"
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
+	"github.com/a2aproject/a2a-go/v2/log"
 )
 
 // ErrAgentInactivityTimeout is the cancellation cause set on an agent's
@@ -38,6 +39,8 @@ import (
 // duration configured via [WithAgentInactivityTimeout]. Callers can detect
 // this condition with errors.Is.
 var ErrAgentInactivityTimeout = taskexec.ErrAgentInactivityTimeout
+
+const defaultLongPollTimeout = 30 * time.Second
 
 var defaultMaterializer = taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate)
 
@@ -95,6 +98,7 @@ type defaultRequestHandler struct {
 	reqContextInterceptors []ExecutorContextInterceptor
 
 	agentInactivityTimeout time.Duration
+	longPollTimeout        time.Duration
 
 	authenticatedCardProducer ExtendedAgentCardProducer
 }
@@ -158,6 +162,15 @@ func WithAgentInactivityTimeout(d time.Duration) RequestHandlerOption {
 	}
 }
 
+// WithLongPollTimeout sets the maximum time GetTask holds a request with CurrentGeneration set
+// while waiting for the task generation to advance. Defaults to 30 seconds. Keep it below the request timeouts
+// of proxies and load balancers in front of the server. A value of 0 or negative disables long-polling.
+func WithLongPollTimeout(d time.Duration) RequestHandlerOption {
+	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
+		h.longPollTimeout = d
+	}
+}
+
 // WithConcurrencyConfig allows to set limits on the number of concurrent executions.
 func WithConcurrencyConfig(config limiter.ConcurrencyConfig) RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
@@ -215,7 +228,7 @@ func WithClusterMode(config ClusterConfig) RequestHandlerOption {
 
 // NewHandler creates a new request handler.
 func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) RequestHandler {
-	h := &defaultRequestHandler{agentExecutor: executor}
+	h := &defaultRequestHandler{agentExecutor: executor, longPollTimeout: defaultLongPollTimeout}
 	ih := &InterceptedHandler{Handler: h, Logger: slog.Default()}
 
 	for _, option := range options {
@@ -302,9 +315,48 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		return nil, fmt.Errorf("failed to get task: %w", err)
 	}
 
-	task := trimTaskHistory(storedTask.Task, req.HistoryLength)
+	if cur := req.CurrentGeneration; h.longPollTimeout > 0 && cur != nil && storedTask.Task.Generation <= *cur && !storedTask.Task.Status.State.Terminal() {
+		h.waitForGeneration(ctx, taskID, *cur)
+		if storedTask, err = h.taskStore.Get(ctx, taskID); err != nil {
+			return nil, fmt.Errorf("failed to load task after long-poll: %w", err)
+		}
+	}
 
-	return task, nil
+	return trimTaskHistory(storedTask.Task, req.HistoryLength), nil
+}
+
+func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) {
+	ctx, cancel := context.WithTimeout(ctx, h.longPollTimeout)
+	defer cancel()
+
+	sub, err := h.execManager.Resubscribe(ctx, taskID)
+	if err != nil {
+		log.Debug(ctx, "long-poll resubscribe failed", "error", err)
+		return
+	}
+	for ev, err := range sub.Events(ctx) {
+		if err != nil {
+			log.Debug(ctx, "long-poll subscription ended", "error", err)
+			return
+		}
+		if eventGeneration(ev) > after {
+			return
+		}
+	}
+}
+
+func eventGeneration(event a2a.Event) a2a.TaskGeneration {
+	switch v := event.(type) {
+	case *a2a.Task:
+		return v.Generation
+	case *a2a.TaskStatusUpdateEvent:
+		return v.Generation
+	case *a2a.TaskArtifactUpdateEvent:
+		return v.Generation
+	case *a2a.TaskMessageUpdateEvent:
+		return v.Generation
+	}
+	return 0
 }
 
 // ListTasks implements RequestHandler.

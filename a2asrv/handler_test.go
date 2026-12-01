@@ -28,6 +28,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
@@ -1559,6 +1560,72 @@ func TestRequestHandler_GetTask_StoreGetFails(t *testing.T) {
 	result, err := handler.GetTask(ctx, &a2a.GetTaskRequest{ID: a2a.NewTaskID()})
 	if result != nil || !errors.Is(err, wantErr) {
 		t.Fatalf("GetTask() = (%v, %v), want error %v", result, err, wantErr)
+	}
+}
+
+func TestRequestHandler_GetTask_LongPoll(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		cluster bool
+		timeout time.Duration
+		advance bool
+	}{
+		{name: "returns when generation advances", timeout: time.Minute, advance: true},
+		{name: "returns current task on timeout", timeout: time.Millisecond},
+		{name: "cluster mode returns when generation advances", cluster: true, timeout: time.Minute, advance: true},
+		{name: "cluster mode returns current task on timeout", cluster: true, timeout: time.Millisecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+			progress, done := make(chan struct{}), make(chan struct{})
+			defer close(done)
+			executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					if !yield(newTaskWithStatus(execCtx, a2a.TaskStateWorking, "Working..."), nil) {
+						return
+					}
+					select {
+					case <-progress:
+					case <-done:
+						return
+					}
+					if yield(newTaskStatusUpdate(execCtx, a2a.TaskStateWorking, "Progress"), nil) {
+						<-done
+					}
+				}
+			}}
+			opts := []RequestHandlerOption{WithLongPollTimeout(tt.timeout)}
+			if tt.cluster {
+				opts = append(opts, WithClusterMode(ClusterConfig{
+					QueueManager: eventqueue.NewInMemoryManager(),
+					WorkQueue:    testutil.NewInMemoryWorkQueue(),
+					TaskStore:    testutil.NewTestTaskStore(),
+				}))
+			}
+			handler := NewHandler(executor, opts...)
+			msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Work"))
+			res, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
+			if err != nil {
+				t.Fatalf("handler.SendMessage() error = %v", err)
+			}
+			task := res.(*a2a.Task)
+			wantGeneration := task.Generation
+			if tt.advance {
+				wantGeneration++
+				time.AfterFunc(50*time.Millisecond, func() { close(progress) })
+			}
+
+			got, err := handler.GetTask(ctx, &a2a.GetTaskRequest{ID: task.ID, CurrentGeneration: &task.Generation, HistoryLength: new(0)})
+			if err != nil {
+				t.Fatalf("handler.GetTask() error = %v", err)
+			}
+			if got.Generation != wantGeneration || len(got.History) != 0 {
+				t.Fatalf("handler.GetTask() = %v, want generation %d and no history", got, wantGeneration)
+			}
+		})
 	}
 }
 
