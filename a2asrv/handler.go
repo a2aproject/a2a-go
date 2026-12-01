@@ -325,7 +325,7 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		}
 	}
 
-	return trimTaskHistory(storedTask.Task, req.HistoryLength), nil
+	return applyTaskView(trimTaskHistory(storedTask.Task, req.HistoryLength), req.View), nil
 }
 
 func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) {
@@ -364,16 +364,23 @@ func eventGeneration(event a2a.Event) a2a.TaskGeneration {
 
 // ListTasks implements RequestHandler.
 func (h *defaultRequestHandler) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	listResponse, err := h.taskStore.List(ctx, req)
+	hasView := req.View == a2a.TaskViewFull || req.View == a2a.TaskViewSummary
+	storeReq := *req
+	if hasView {
+		storeReq.IncludeArtifacts = req.View == a2a.TaskViewFull
+	}
+	listResponse, err := h.taskStore.List(ctx, &storeReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tasks: %w", err)
 	}
-	if req.View == a2a.TaskViewUnspecified {
-		for i, task := range listResponse.Tasks {
-			withoutTimeline := *task
-			withoutTimeline.Timeline = nil
-			listResponse.Tasks[i] = &withoutTimeline
+	for i, task := range listResponse.Tasks {
+		if hasView {
+			listResponse.Tasks[i] = applyTaskView(task, req.View)
+			continue
 		}
+		withoutTimeline := *task
+		withoutTimeline.Timeline = nil
+		listResponse.Tasks[i] = &withoutTimeline
 	}
 	return listResponse, nil
 }
@@ -398,7 +405,7 @@ func (h *defaultRequestHandler) SendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, err
 	}
 	if task, ok := result.(*a2a.Task); ok && req.Config != nil {
-		return trimTaskHistory(task, req.Config.HistoryLength), nil
+		return applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), req.Config.TaskView), nil
 	}
 	return result, nil
 }
@@ -414,7 +421,7 @@ func (h *defaultRequestHandler) SendStreamingMessage(ctx context.Context, req *a
 
 		for ev, err := range subscription.Events(ctx) {
 			if task, ok := ev.(*a2a.Task); ok && req.Config != nil {
-				ev = trimTaskHistory(task, req.Config.HistoryLength)
+				ev = applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), req.Config.TaskView)
 			}
 			if !yield(ev, err) {
 				return
@@ -660,4 +667,13 @@ func trimTaskHistory(task *a2a.Task, historyLength *int) *a2a.Task {
 		trimmed.History = task.History[len(task.History)-hl:]
 	}
 	return &trimmed
+}
+
+func applyTaskView(task *a2a.Task, view a2a.TaskView) *a2a.Task {
+	if task == nil || view != a2a.TaskViewSummary {
+		return task
+	}
+	summary := *task
+	summary.Artifacts, summary.History, summary.Timeline = nil, nil, nil
+	return &summary
 }

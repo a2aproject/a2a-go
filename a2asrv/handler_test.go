@@ -285,6 +285,22 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 				},
 			},
 			{
+				name: "SUMMARY TaskView leaves out artifacts and history",
+				input: &a2a.SendMessageRequest{
+					Message: newUserMessage(taskSeed, "Syn"),
+					Config:  &a2a.SendMessageConfig{TaskView: a2a.TaskViewSummary},
+				},
+				agentEvents: []a2a.Event{
+					newArtifactEvent(taskSeed, artifactID, a2a.NewTextPart("Hello")),
+					newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!"),
+				},
+				wantResult: &a2a.Task{
+					ID:        taskSeed.ID,
+					ContextID: taskSeed.ContextID,
+					Status:    a2a.TaskStatus{State: a2a.TaskStateCompleted, Message: newAgentMessage("Done!"), Timestamp: &fixedTime},
+				},
+			},
+			{
 				name:    "fails if no message",
 				input:   &a2a.SendMessageRequest{},
 				wantErr: fmt.Errorf("message is required: %w", a2a.ErrInvalidParams),
@@ -511,6 +527,11 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 			wantHistory: func(taskSeed *a2a.Task) []*a2a.Message {
 				return []*a2a.Message{newUserMessage(taskSeed, "Work"), newAgentMessage("Ack")}
 			},
+		},
+		{
+			name:        "SUMMARY TaskView leaves out task event history",
+			config:      &a2a.SendMessageConfig{TaskView: a2a.TaskViewSummary},
+			wantHistory: func(*a2a.Task) []*a2a.Message { return nil },
 		},
 	}
 
@@ -1522,6 +1543,11 @@ func TestRequestHandler_GetTask(t *testing.T) {
 			query: &a2a.GetTaskRequest{ID: existingTaskID, HistoryLength: ptr(-1)},
 			want:  &a2a.Task{ID: existingTaskID, History: make([]*a2a.Message, 0)},
 		},
+		{
+			name:  "get task with SUMMARY view",
+			query: &a2a.GetTaskRequest{ID: existingTaskID, View: a2a.TaskViewSummary},
+			want:  &a2a.Task{ID: existingTaskID},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1684,6 +1710,27 @@ func TestRequestHandler_ListTasks(t *testing.T) {
 			name:         "timeline not returned without view",
 			givenTasks:   []*a2a.Task{{ID: id1, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
 			request:      &a2a.ListTasksRequest{},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
+			name:         "FULL view returns artifacts and timeline",
+			givenTasks:   []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{View: a2a.TaskViewFull},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
+			name:         "SUMMARY view leaves out artifacts, history and timeline",
+			givenTasks:   []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, History: []*a2a.Message{{ID: "test-message-1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{View: a2a.TaskViewSummary, IncludeArtifacts: true},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
+			name:         "unknown view keeps default behavior",
+			givenTasks:   []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{View: "TASK_VIEW_UNSPECIFIED"},
 			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1}}, TotalSize: 1, PageSize: 50},
 			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
 		},
