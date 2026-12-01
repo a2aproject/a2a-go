@@ -674,6 +674,10 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 			ctx := t.Context()
 			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
 			executor, waitingChan := createExecutor(tt.agentEvents)
+			cleanedUp := make(chan struct{})
+			executor.CleanupFn = func(context.Context, a2a.SendMessageResult, error) {
+				close(cleanedUp)
+			}
 			if tt.blocking {
 				close(waitingChan)
 			}
@@ -683,6 +687,7 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 			if !tt.blocking {
 				close(waitingChan)
 			}
+			<-cleanedUp
 			if gotErr != nil {
 				t.Errorf("SendMessage() error = %v, wantErr nil", gotErr)
 				return
@@ -1365,11 +1370,17 @@ func TestRequestHandler_SendMessage_QueueReadFails(t *testing.T) {
 	wantErr := errors.New("Read() failed")
 	queue := testutil.NewTestEventQueue().SetReadOverride(nil, wantErr)
 	qm := testutil.NewTestQueueManager().SetQueue(queue)
-	handler := newTestHandler(WithEventQueueManager(qm))
+	cleanedUp := make(chan struct{})
+	executor := newEventReplayAgent([]a2a.Event{newAgentMessage("ok")}, nil)
+	executor.CleanupFn = func(context.Context, a2a.SendMessageResult, error) {
+		close(cleanedUp)
+	}
+	handler := NewHandler(executor, WithEventQueueManager(qm))
 
 	result, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{
 		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Work")),
 	})
+	<-cleanedUp
 	if result != nil || !errors.Is(err, wantErr) {
 		t.Fatalf("handler.SendMessage() = (%v, %v), want error %v", result, err, wantErr)
 	}
@@ -1439,7 +1450,7 @@ func TestRequestHandler_OnSendMessage_NoTaskCreated(t *testing.T) {
 			var opts []RequestHandlerOption
 			if clusterMode {
 				opts = append(opts, WithClusterMode(ClusterConfig{
-					QueueManager: testutil.NewTestQueueManager(),
+					QueueManager: newCleanableQueueManager(t),
 					WorkQueue:    testutil.NewInMemoryWorkQueue(),
 					TaskStore:    mockStore,
 				}))
@@ -1826,13 +1837,16 @@ func TestRequestHandler_ResubscribeToTask_Success(t *testing.T) {
 		}
 	}
 
+	sendDone := make(chan struct{})
 	go func() {
+		defer close(sendDone)
 		var once sync.Once
 		for range handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: userMsg}) {
 			once.Do(func() { close(firstEventConsumed) })
 			// Events have to be consumed to prevent a deadlock.
 		}
 	}()
+	t.Cleanup(func() { <-sendDone })
 
 	<-firstEventConsumed
 
