@@ -29,7 +29,7 @@ docker compose up -d
 ```
 
 This will start:
-- 3 replicas of the [server](./examples/clustermode/server/main.go) application
+- 3 replicas of the [server](../main.go) application
 - 1 MySQL instance
 - 1 Nginx load balancer
 
