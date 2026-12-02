@@ -53,13 +53,16 @@ func (q *inMemoryQueue) Write(ctx context.Context, p *Payload) (a2a.TaskID, erro
 		return "", fmt.Errorf("failed to acquire a lease: %w", err)
 	}
 
-	if !q.concurrencyQuota.tryAcquire() {
+	consumeQuota := p.Type != PayloadTypeCancel
+	if consumeQuota && !q.concurrencyQuota.tryAcquire() {
 		lease.Release(ctx)
 		return "", ErrConcurrencyLimitExceeded
 	}
 
 	go func(ctx context.Context) {
-		defer q.concurrencyQuota.release()
+		if consumeQuota {
+			defer q.concurrencyQuota.release()
+		}
 		defer lease.Release(ctx)
 		if hb, ok := lease.(Heartbeater); ok {
 			ctx = AttachHeartbeater(ctx, hb)
