@@ -16,6 +16,7 @@ package taskexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -93,6 +94,10 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 		}
 		executor, processor, localCleaner, err := b.factory.CreateExecutor(ctx, payload.TaskID, payload.ExecuteRequest)
 		if err != nil {
+			if errors.Is(err, a2a.ErrTaskGenerationMismatch) {
+				log.Info(ctx, "skipping execution due to task generation mismatch", "error", err)
+				return nil, nil
+			}
 			return nil, fmt.Errorf("executor setup failed: %w", err)
 		}
 		eventProducer = func(ctx context.Context) error {

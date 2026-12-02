@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/taskupdate"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
 
@@ -118,6 +120,11 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 	}
 }
 
+type generationGuard struct {
+	expected  a2a.TaskGeneration
+	messageID string
+}
+
 type remoteSubscription struct {
 	tid      a2a.TaskID
 	store    taskstore.Store
@@ -129,6 +136,7 @@ type remoteSubscription struct {
 	skipActiveSnapshot bool
 	fromVersion        taskstore.TaskVersion
 	followUp           bool
+	genGuard           *generationGuard
 }
 
 var _ Subscription = (*remoteSubscription)(nil)
@@ -188,8 +196,39 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			return
 		}
 
+		genGuard := s.genGuard
+		var pendingSnapshot *a2a.Task
 		snapshotVersion := taskstore.TaskVersionMissing
-		if storedTask != nil {
+		if genGuard != nil {
+			if storedTask == nil || storedTask.Task == nil {
+				yield(nil, fmt.Errorf("task snapshot loading failed: %w", a2a.ErrTaskNotFound))
+				return
+			}
+			task := storedTask.Task
+			target := genGuard.expected + 1
+			if task.Generation >= target {
+				if !taskHasMessageAt(task, target, genGuard.messageID) {
+					yield(nil, generationMismatchError(s.tid, genGuard.expected, task.Generation))
+					return
+				}
+				genGuard = nil
+				if !yield(task, nil) || task.Status.State.Terminal() {
+					return
+				}
+			} else {
+				if task.Status.State.Terminal() {
+					yield(nil, fmt.Errorf("task in a terminal state %q: %w", task.Status.State, a2a.ErrUnsupportedOperation))
+					return
+				}
+				if !s.skipActiveSnapshot {
+					pendingSnapshot = task
+				}
+			}
+			snapshotVersion = storedTask.Version
+			if genGuard != nil && s.skipActiveSnapshot {
+				snapshotVersion = s.fromVersion
+			}
+		} else if storedTask != nil {
 			task := storedTask.Task
 			terminal := task.Status.State.Terminal()
 			if !s.skipActiveSnapshot || terminal {
@@ -198,8 +237,10 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 				}
 			}
 			snapshotVersion = storedTask.Version
-		}
-		if s.skipActiveSnapshot {
+			if s.skipActiveSnapshot {
+				snapshotVersion = s.fromVersion
+			}
+		} else if s.skipActiveSnapshot {
 			snapshotVersion = s.fromVersion
 		}
 
@@ -220,6 +261,23 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 				log.Debug(ctx, "skipping user message", "id", m.ID)
 				continue
 			}
+			if genGuard != nil {
+				resolved, err := s.verifyEventGeneration(ctx, genGuard, msg.Event)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				if !resolved {
+					continue
+				}
+				genGuard = nil
+				if pendingSnapshot != nil {
+					if !yield(pendingSnapshot, nil) {
+						return
+					}
+					pendingSnapshot = nil
+				}
+			}
 			if !yield(msg.Event, nil) {
 				return
 			}
@@ -228,4 +286,41 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			}
 		}
 	}
+}
+
+func (s *remoteSubscription) verifyEventGeneration(ctx context.Context, guard *generationGuard, event a2a.Event) (bool, error) {
+	target := guard.expected + 1
+	evGen := eventGeneration(event)
+	if evGen > 0 && evGen < target {
+		return false, nil
+	}
+	if evGen == target {
+		m, ok := event.(*a2a.TaskMessageUpdateEvent)
+		if !ok || m.Message == nil || m.Message.ID != guard.messageID {
+			return false, generationMismatchError(s.tid, guard.expected, evGen)
+		}
+		return true, nil
+	}
+	current, err := s.store.Get(ctx, s.tid)
+	if err != nil {
+		return false, fmt.Errorf("task snapshot loading failed: %w", err)
+	}
+	if current == nil || current.Task == nil {
+		return false, fmt.Errorf("task snapshot loading failed: %w", a2a.ErrTaskNotFound)
+	}
+	if (evGen > target || current.Task.Generation >= target) && !taskHasMessageAt(current.Task, target, guard.messageID) {
+		return false, generationMismatchError(s.tid, guard.expected, max(current.Task.Generation, evGen))
+	}
+	return true, nil
+}
+
+func taskHasMessageAt(task *a2a.Task, gen a2a.TaskGeneration, msgID string) bool {
+	if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool {
+		return e != nil && e.Generation == gen && e.Message != nil && e.Message.ID == msgID
+	}) {
+		return true
+	}
+	return taskupdate.LegacyMessageUpdate() && slices.ContainsFunc(task.History, func(m *a2a.Message) bool {
+		return m != nil && m.ID == msgID
+	})
 }
