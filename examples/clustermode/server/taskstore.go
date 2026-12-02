@@ -175,6 +175,8 @@ func getEventType(e a2a.Event) string {
 		return "status-update"
 	case *a2a.TaskArtifactUpdateEvent:
 		return "artifact-update"
+	case *a2a.TaskMessageUpdateEvent:
+		return "message-update"
 	default:
 		return "unknown"
 	}

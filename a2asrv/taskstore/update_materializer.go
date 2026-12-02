@@ -26,7 +26,8 @@ import (
 // task snapshot in memory.
 type UpdateMaterializer interface {
 	// ApplyUpdate is called for every [a2a.Task], [a2a.TaskStatusUpdateEvent] and [a2a.TaskArtifactUpdateEvent] produced by
-	// an agent, and for a user [a2a.Message] which gets appended to the history of an existing task. The input task is passed to [Store.Update] as [UpdateRequest.PrevTask] and the output task is passed
+	// an agent, and for an [a2a.TaskMessageUpdateEvent] when a user message gets appended to the history of an existing task
+	// (see [UpdateRequest.Event]). The input task is passed to [Store.Update] as [UpdateRequest.PrevTask] and the output task is passed
 	// to [Store.Update] as [UpdateRequest.Task]. The output task becomes the input task argument for the next invocation.
 	//
 	// The task argument can be:

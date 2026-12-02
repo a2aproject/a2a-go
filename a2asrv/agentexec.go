@@ -29,6 +29,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/internal/eventpipe"
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 	"github.com/a2aproject/a2a-go/v2/internal/taskupdate"
+	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
 
@@ -178,6 +179,31 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx.Tenant = callCtx.Tenant()
 	}
 
+	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
+	}
+	var appended a2a.Event
+	var appendedVersion taskstore.TaskVersion
+	if execCtx.appendMessage {
+		appended, appendedVersion, err = updateManager.AppendMessage(ctx, execCtx.ctx.Message)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("history update: %w", err)
+		}
+		// The agent gets a copy, so that it can't modify the state tracked by the manager.
+		if snapshot, ok := updateManager.InMemorySnapshot(); ok {
+			execCtx.ctx.StoredTask, err = utils.DeepCopy(snapshot.Task)
+		} else {
+			execCtx.ctx.StoredTask, err = a2aevent.ApplyShallowUpdate(execCtx.ctx.StoredTask, appended)
+		}
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("history update: %w", err)
+		}
+		if taskupdate.LegacyMessageUpdate() {
+			appended = nil // not broadcast, nodes running older SDK versions can't decode it
+		}
+	}
+
 	if params.Config != nil && params.Config.PushConfig != nil {
 		if f.pushConfigStore == nil || f.pushDelivery == nil {
 			return nil, nil, nil, fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
@@ -187,11 +213,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		}
 	}
 
-	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
-	}
-	executor := &executor{agent: f.agent, execCtx: execCtx.ctx, interceptors: f.interceptors}
+	executor := &executor{agent: f.agent, execCtx: execCtx.ctx, interceptors: f.interceptors, appended: appended}
 	processor := newProcessor(
 		updateManager,
 		f.pushConfigStore,
@@ -199,12 +221,14 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx,
 		f.taskStore,
 	)
+	processor.appended, processor.appendedVersion = appended, appendedVersion
 	return executor, processor, &cleaner{cleaners: f.cleaners, execCtx: execCtx.ctx}, nil
 }
 
 type executionContext struct {
-	ctx  *ExecutorContext
-	task *taskstore.StoredTask
+	ctx           *ExecutorContext
+	task          *taskstore.StoredTask
+	appendMessage bool
 }
 
 // loadExecutionContext returns the information necessary for creating agent executor and agent event processor.
@@ -224,7 +248,7 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 		return nil, fmt.Errorf("task loading failed: %w", err)
 	}
 
-	storedTask, lastVersion := taskStoreTask.Task, taskStoreTask.Version
+	storedTask := taskStoreTask.Task
 	if message.TaskID != "" && message.TaskID != tid {
 		return nil, fmt.Errorf("bug: message task id different from executor task id")
 	}
@@ -241,25 +265,11 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 		return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
 	}
 
-	updateHistory := !slices.ContainsFunc(storedTask.History, func(m *a2a.Message) bool {
-		return m.ID == message.ID // message will already be present if we're retrying execution
-	})
-
-	// trackedTask is the materializer output passed to the update manager, it can be partial.
-	// The agent always gets the full task state.
-	trackedTask := storedTask
-	if updateHistory {
-		trackedTask, lastVersion, err = f.updateHistory(ctx, storedTask, lastVersion, message)
-		if err != nil {
-			return nil, fmt.Errorf("history update: %w", err)
-		}
-		if f.materializer.ReturnsFullSnapshot() {
-			storedTask = trackedTask
-		} else if storedTask, err = a2aevent.ApplyShallowUpdate(storedTask, message); err != nil {
-			return nil, fmt.Errorf("history update: %w", err)
-		}
-	} else {
-		log.Debug(ctx, "history update skipped because message was already in history")
+	// The message is already recorded if we're retrying the execution.
+	appendMessage := !slices.ContainsFunc(storedTask.History, func(m *a2a.Message) bool { return m.ID == message.ID }) &&
+		!slices.ContainsFunc(storedTask.Timeline, func(e *a2a.TimelineEntry) bool { return e.Message != nil && e.Message.ID == message.ID })
+	if !appendMessage {
+		log.Debug(ctx, "history update skipped because message was already recorded")
 	}
 
 	return &executionContext{
@@ -272,36 +282,9 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 			Metadata:            params.Metadata,
 			Tenant:              params.Tenant,
 		},
-		task: &taskstore.StoredTask{
-			Task:    trackedTask,
-			Version: lastVersion,
-		},
+		task:          taskStoreTask,
+		appendMessage: appendMessage,
 	}, nil
-}
-
-func (f *factory) updateHistory(ctx context.Context, task *a2a.Task, version taskstore.TaskVersion, message *a2a.Message) (*a2a.Task, taskstore.TaskVersion, error) {
-	newTask, err := f.materializer.ApplyUpdate(ctx, task, message)
-	if err != nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
-	}
-	if newTask == nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", message)
-	}
-	// The message doesn't advance the generation yet. Materializers are not required to track it,
-	// so it's kept on the result the update manager continues from.
-	withGen := *newTask
-	withGen.Generation, withGen.UpdatedAt, withGen.CreatedAt = task.Generation, task.UpdatedAt, task.CreatedAt
-	newTask = &withGen
-	newVersion, err := f.taskStore.Update(ctx, &taskstore.UpdateRequest{
-		Task:        newTask,
-		Event:       message,
-		PrevTask:    task,
-		PrevVersion: version,
-	})
-	if err != nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("store update: %w", err)
-	}
-	return newTask, newVersion, nil
 }
 
 func (f *factory) createNewExecutionContext(tid a2a.TaskID, params *a2a.SendMessageRequest) (*executionContext, error) {
@@ -365,12 +348,19 @@ type executor struct {
 	agent        AgentExecutor
 	execCtx      *ExecutorContext
 	interceptors []ExecutorContextInterceptor
+	appended     a2a.Event
 }
 
 var _ taskexec.Executor = (*executor)(nil)
 
 // Execute invokes the agent execution logic and writes events to the provided writer.
 func (e *executor) Execute(ctx context.Context, q eventpipe.Writer) error {
+	if e.appended != nil {
+		if err := q.Write(ctx, e.appended); err != nil {
+			return err
+		}
+	}
+
 	var err error
 	for _, interceptor := range e.interceptors {
 		ctx, err = interceptor.Intercept(ctx, e.execCtx)
@@ -460,6 +450,9 @@ type processor struct {
 	pushDelivery    push.DeliveryHandler
 	execCtx         *ExecutorContext
 	store           taskstore.Store
+	// appended is the stored client message event which the processor only broadcasts.
+	appended        a2a.Event
+	appendedVersion taskstore.TaskVersion
 }
 
 var _ taskexec.Processor = (*processor)(nil)
@@ -478,6 +471,9 @@ func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore,
 // A (nil, nil) result means the processing should continue.
 // A non-nill result becomes the result of the execution.
 func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.ProcessorResult, error) {
+	if p.appended != nil && event == p.appended {
+		return &taskexec.ProcessorResult{TaskVersion: p.appendedVersion}, nil
+	}
 	emitted, version, processingErr := p.updateManager.Process(ctx, event)
 
 	if processingErr != nil && errors.Is(processingErr, taskstore.ErrConcurrentModification) {
