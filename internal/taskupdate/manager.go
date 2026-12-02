@@ -21,6 +21,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/godebug"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 )
 
@@ -82,6 +83,12 @@ func (mgr *Manager) SetTaskFailed(ctx context.Context) error {
 	}
 	_, _, err := mgr.apply(ctx, a2a.NewStatusUpdateEvent(mgr.taskInfo, a2a.TaskStateFailed, nil))
 	return err
+}
+
+// AppendMessage records a client message on the task. It returns the [a2a.TaskMessageUpdateEvent] to deliver
+// to subscribers.
+func (mgr *Manager) AppendMessage(ctx context.Context, msg *a2a.Message) (a2a.Event, taskstore.TaskVersion, error) {
+	return mgr.apply(ctx, a2a.NewMessageUpdateEvent(mgr.taskInfo, msg))
 }
 
 // Process validates the event associated with the managed [a2a.Task] and integrates the new state into it.
@@ -188,7 +195,11 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	prevTask := mgr.tracked
 	gen := prevTask.Generation + 1
 	event, updatedAt := recordMutation(event, gen, prevTask)
-	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, event)
+	update := event
+	if v, ok := event.(*a2a.TaskMessageUpdateEvent); ok && LegacyMessageUpdate() {
+		update = v.Message
+	}
+	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, update)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
 	}
@@ -202,7 +213,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 
 	version, err := mgr.store.Update(ctx, &taskstore.UpdateRequest{
 		Task:        task,
-		Event:       event,
+		Event:       update,
 		PrevTask:    prevTask,
 		PrevVersion: mgr.version,
 	})
@@ -220,6 +231,12 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	mgr.track(task, version, state)
 
 	return event, version, nil
+}
+
+// LegacyMessageUpdate reports whether A2AGODEBUG=messageupdateevent=0 restores the behavior of earlier SDK versions,
+// where a client message appended to a task is stored as an [a2a.Message] and is not sent to subscribers.
+func LegacyMessageUpdate() bool {
+	return godebug.Value("messageupdateevent") == "0"
 }
 
 func (mgr *Manager) track(t *a2a.Task, v taskstore.TaskVersion, state a2a.TaskState) {

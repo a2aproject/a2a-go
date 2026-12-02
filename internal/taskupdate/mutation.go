@@ -71,6 +71,12 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 		res.Artifact = &artifact
 		return &res, artifact.UpdatedAt
 
+	case *a2a.TaskMessageUpdateEvent:
+		res := *v
+		res.Generation = gen
+		res.Timestamp = laterOf(prev.UpdatedAt, now())
+		return &res, res.Timestamp
+
 	case *a2a.Task:
 		res := *v
 		res.Generation = gen

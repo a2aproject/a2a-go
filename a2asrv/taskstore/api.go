@@ -68,7 +68,10 @@ type UpdateRequest struct {
 	// produced by [UpdateMaterializer], which might not be the full task state if a partial materializer was provided.
 	// The store MUST NOT modify the task, because it can share data with the event and with the previous task state.
 	Task *a2a.Task
-	// Event is the event that triggered the update. It can be a user message which is added to task history.
+	// Event is the event that triggered the update. When a client message is appended to an existing task, it is
+	// an [a2a.TaskMessageUpdateEvent]. Setting A2AGODEBUG=messageupdateevent=0 restores the behavior of earlier SDK
+	// versions: the event is the [a2a.Message] and the SDK doesn't broadcast it. Use it while processes built with earlier
+	// SDK versions read the events (e.g. a cluster-mode rolling upgrade). This setting will be removed in a future release.
 	// The store MUST NOT modify the event, because it is delivered to subscribers concurrently.
 	Event a2a.Event
 	// PrevTask is the previous state of the task in the store. It is passed for implementations which
@@ -85,7 +88,8 @@ type Store interface {
 	Create(ctx context.Context, task *a2a.Task) (TaskVersion, error)
 
 	// Update updates the stored task. It should return [a2a.ErrTaskNotFound] if a task with the provided ID doesn't exist.
-	// When a new user message gets appended to the history of an existing task, [UpdateRequest.Event] is the message.
+	// When a new user message gets appended to the history of an existing task, [UpdateRequest.Event] is
+	// an [a2a.TaskMessageUpdateEvent] (see [UpdateRequest.Event]).
 	Update(ctx context.Context, update *UpdateRequest) (TaskVersion, error)
 
 	// Get retrieves a task by ID. If a Task doesn't exist the method should return [a2a.ErrTaskNotFound].

@@ -1238,3 +1238,53 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 		})
 	}
 }
+
+func TestManager_AppendMessage(t *testing.T) {
+	testCases := []struct {
+		name    string
+		godebug string
+	}{
+		{name: "message update event"},
+		{name: "message for messageupdateevent=0", godebug: "messageupdateevent=0"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("A2AGODEBUG", tc.godebug)
+			task := newSubmittedTask()
+			task.Generation, task.UpdatedAt = 1, &a2a.Timestamp{Time: time.Now().Add(time.Hour).UTC()}
+			m, store := newUpdaterWithStoredTask(t, task)
+			var gotStoreEvent a2a.Event
+			store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+				gotStoreEvent = req.Event
+				return store.InMemory.Update(ctx, req)
+			}
+			msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("hi"))
+
+			emitted, _, err := m.AppendMessage(t.Context(), msg)
+			if err != nil {
+				t.Fatalf("m.AppendMessage() error = %v, want nil", err)
+			}
+
+			wantEvent := &a2a.TaskMessageUpdateEvent{TaskID: task.ID, ContextID: task.ContextID, Message: msg, Generation: 2, Timestamp: task.UpdatedAt}
+			if diff := cmp.Diff(wantEvent, emitted); diff != "" {
+				t.Fatalf("m.AppendMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			var wantStoreEvent a2a.Event = wantEvent
+			if tc.godebug != "" {
+				wantStoreEvent = msg
+			}
+			if diff := cmp.Diff(wantStoreEvent, gotStoreEvent); diff != "" {
+				t.Fatalf("store.Update() wrong event (-want +got) diff = %s", diff)
+			}
+			want := *task
+			want.History = []*a2a.Message{msg}
+			want.Generation = 2
+			if tc.godebug == "" {
+				want.Timeline = []*a2a.TimelineEntry{{Message: msg, Generation: 2, Timestamp: task.UpdatedAt}}
+			}
+			if diff := cmp.Diff(&want, store.MustGet(t, task.ID).Task); diff != "" {
+				t.Fatalf("store.Get() wrong task (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
