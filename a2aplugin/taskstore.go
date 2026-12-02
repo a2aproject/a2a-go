@@ -58,6 +58,10 @@ func (s *hookStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (t
 	return version, err
 }
 
+func (s *hookStore) GetView(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error) {
+	return taskstore.GetView(ctx, s.Store, taskID, view)
+}
+
 func (s *hookStore) before(ctx context.Context, write TaskWrite) (context.Context, error) {
 	if s.hooks.BeforeTaskWrite == nil {
 		return ctx, nil

@@ -211,6 +211,25 @@ func TestServer_TaskStoreHooksSkipReads(t *testing.T) {
 	}
 }
 
+func TestServer_TaskStoreHooksForwardGetView(t *testing.T) {
+	t.Parallel()
+	var gotView a2a.TaskView
+	store := testutil.NewTestTaskStore()
+	store.GetViewFunc = func(_ context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error) {
+		gotView = view
+		return &taskstore.StoredTask{Task: newTask(taskID)}, nil
+	}
+	plugin := Server("hooks", ServerHooks{AfterTaskWrite: func(context.Context, TaskWrite, error) {}})
+
+	wrapped := plugin.WrapTaskStore(store)
+	if _, err := taskstore.GetView(t.Context(), wrapped, "task-1", a2a.TaskViewSummary); err != nil {
+		t.Fatalf("taskstore.GetView() error = %v, want nil", err)
+	}
+	if gotView != a2a.TaskViewSummary {
+		t.Fatalf("store.GetView() view = %v, want %v", gotView, a2a.TaskViewSummary)
+	}
+}
+
 type loggingStore struct {
 	taskstore.Store
 	name  string

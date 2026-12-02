@@ -310,7 +310,7 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		return nil, fmt.Errorf("missing TaskID: %w", a2a.ErrInvalidParams)
 	}
 
-	storedTask, err := h.taskStore.Get(ctx, taskID)
+	storedTask, err := taskstore.GetView(ctx, h.taskStore, taskID, req.View)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get task: %w", err)
 	}
@@ -467,6 +467,10 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, err
 	}
 
+	var view a2a.TaskView
+	if req.Config != nil {
+		view = req.Config.TaskView
+	}
 	var lastEvent a2a.Event
 	for event, err := range subscription.Events(ctx) {
 		if err != nil {
@@ -474,7 +478,7 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 		}
 
 		if taskID, interrupt := shouldInterruptNonStreaming(req, event); interrupt {
-			storedTask, err := h.taskStore.Get(ctx, taskID)
+			storedTask, err := taskstore.GetView(ctx, h.taskStore, taskID, view)
 			if err != nil {
 				return nil, fmt.Errorf("failed to load task on event processing interrupt: %w", err)
 			}
@@ -491,7 +495,7 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, fmt.Errorf("execution finished without producing any events: %w", a2a.ErrInvalidAgentResponse)
 	}
 
-	task, err := h.taskStore.Get(ctx, lastEvent.TaskInfo().TaskID)
+	task, err := taskstore.GetView(ctx, h.taskStore, lastEvent.TaskInfo().TaskID, view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load result after execution finished: %w", err)
 	}
@@ -521,7 +525,7 @@ func (h *defaultRequestHandler) GetTaskPushConfig(ctx context.Context, req *a2a.
 		return nil, err
 	}
 	// Authorize: only the task owner can read its push configs.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return nil, fmt.Errorf("failed to get push config: %w", err)
 	}
 	config, err := h.pushConfigStore.Get(ctx, req.TaskID, req.ID)
@@ -543,7 +547,7 @@ func (h *defaultRequestHandler) ListTaskPushConfigs(ctx context.Context, req *a2
 		return nil, err
 	}
 	// Authorize: only the task owner can list its push configs.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return nil, fmt.Errorf("failed to list push configs: %w", err)
 	}
 	configs, err := h.pushConfigStore.List(ctx, req.TaskID)
@@ -563,7 +567,7 @@ func (h *defaultRequestHandler) CreateTaskPushConfig(ctx context.Context, req *a
 	}
 
 	// Authorize: only the task owner can create push configs for it.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return nil, fmt.Errorf("failed to create push config: %w", err)
 	}
 
@@ -610,7 +614,7 @@ func (h *defaultRequestHandler) DeleteTaskPushConfig(ctx context.Context, req *a
 		return err
 	}
 	// Authorize: only the task owner can delete its push configs.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return fmt.Errorf("failed to delete push config: %w", err)
 	}
 	return h.pushConfigStore.Delete(ctx, req.TaskID, req.ID)

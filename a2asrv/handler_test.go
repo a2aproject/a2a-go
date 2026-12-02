@@ -1777,6 +1777,82 @@ func TestRequestHandler_ListTasks(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_SummaryReads(t *testing.T) {
+	t.Parallel()
+	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	config := &a2a.PushConfig{ID: "config-1", URL: "https://example.com/push"}
+	summary := &a2a.SendMessageConfig{TaskView: a2a.TaskViewSummary}
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context, h RequestHandler) error
+	}{
+		{
+			name: "GetTask",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.GetTask(ctx, &a2a.GetTaskRequest{ID: taskSeed.ID, View: a2a.TaskViewSummary})
+				return err
+			},
+		},
+		{
+			name: "SendMessage",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work"), Config: summary})
+				return err
+			},
+		},
+		{
+			name: "GetTaskPushConfig",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{TaskID: taskSeed.ID, ID: config.ID})
+				return err
+			},
+		},
+		{
+			name: "ListTaskPushConfigs",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: taskSeed.ID})
+				return err
+			},
+		},
+		{
+			name: "CreateTaskPushConfig",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.CreateTaskPushConfig(ctx, &a2a.PushConfig{TaskID: taskSeed.ID, URL: config.URL})
+				return err
+			},
+		},
+		{
+			name: "DeleteTaskPushConfig",
+			call: func(ctx context.Context, h RequestHandler) error {
+				return h.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: taskSeed.ID, ID: config.ID})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotViews []a2a.TaskView
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+			store.GetViewFunc = func(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error) {
+				gotViews = append(gotViews, view)
+				return store.InMemory.Get(ctx, taskID)
+			}
+			executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")}, nil)
+			ps := testutil.NewTestPushConfigStore().WithConfigs(t, taskSeed.ID, config)
+			handler := NewHandler(executor, WithTaskStore(store), WithPushNotifications(ps, testutil.NewTestPushSender(t)))
+
+			if err := tc.call(t.Context(), handler); err != nil {
+				t.Fatalf("handler.%s() error = %v, want nil", tc.name, err)
+			}
+			if diff := cmp.Diff([]a2a.TaskView{a2a.TaskViewSummary}, gotViews); diff != "" {
+				t.Fatalf("store.GetView() wrong views (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
 func testAuthenticator() func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		return "test", nil
