@@ -2213,8 +2213,17 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 		}
 	}
 	pn := testutil.NewTestPushSender(t).SetSendPushError(nil)
+	pluginGot := map[string]a2a.Event{}
+	plugin := &mockPlugin{
+		wrapPushFn: func(next push.DeliveryHandler) push.DeliveryHandler {
+			return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
+				pluginGot[d.Config.ID] = d.Event
+				return next(ctx, d)
+			}
+		},
+	}
 	store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
-	handler := NewHandler(newEventReplayAgent([]a2a.Event{event}, nil), WithTaskStore(store), WithPushNotifications(ps, pn))
+	handler := NewHandler(newEventReplayAgent([]a2a.Event{event}, nil), WithTaskStore(store), WithPushNotifications(ps, pn), WithPlugins(plugin))
 
 	if _, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}); err != nil {
 		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
@@ -2227,6 +2236,9 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 	want := map[string]a2a.Event{"unset": &hiddenEvent, "v11": event}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("pushed events wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(want, pluginGot); diff != "" {
+		t.Fatalf("plugin pushed events wrong result (-want +got) diff = %s", diff)
 	}
 }
 

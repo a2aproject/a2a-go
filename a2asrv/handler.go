@@ -243,7 +243,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 
 	pushDelivery := push.NewDeliveryHandler(h.pushSender)
 	if pushDelivery != nil {
-		pushDelivery = wrapWithPlugins(adaptToPushVersion(pushDelivery), ih.plugins, Plugin.WrapPushDelivery)
+		pushDelivery = adaptToPushVersion(wrapWithPlugins(pushDelivery, ih.plugins, Plugin.WrapPushDelivery))
 	}
 
 	agent, cleaners := wrapExecutor(h.agentExecutor, ih.plugins)
