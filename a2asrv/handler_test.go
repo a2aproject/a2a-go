@@ -86,29 +86,6 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 				wantResult:  newTaskWithStatus(taskSeed, a2a.TaskStateInputRequired, "need more input"),
 			},
 			{
-				name: "final task overwrites intermediate task events",
-				input: &a2a.SendMessageRequest{
-					Message: newUserMessage(taskSeed, "Work"),
-				},
-				agentEvents: []a2a.Event{
-					newTaskWithMeta(taskSeed, map[string]any{"foo": "bar"}),
-					newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "meta lost"),
-				},
-				wantResult: newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "meta lost"),
-			},
-			{
-				name: "final task overwrites intermediate status updates",
-				input: &a2a.SendMessageRequest{
-					Message: newUserMessage(taskSeed, "Work"),
-				},
-				agentEvents: []a2a.Event{
-					newTaskStatusUpdate(taskSeed, a2a.TaskStateSubmitted, "Ack"),
-					newTaskStatusUpdate(taskSeed, a2a.TaskStateWorking, "Working..."),
-					newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "no status change history"),
-				},
-				wantResult: newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "no status change history"),
-			},
-			{
 				name:  "task status update accumulation",
 				input: &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Syn")},
 				agentEvents: []a2a.Event{
@@ -625,7 +602,7 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 				agentEvents: func(execCtx *ExecutorContext) []a2a.Event {
 					return []a2a.Event{
 						newTaskWithStatus(execCtx, a2a.TaskStateWorking, "Working..."),
-						newTaskWithStatus(execCtx, a2a.TaskStateCompleted, "Done"),
+						newFinalTaskStatusUpdate(execCtx, a2a.TaskStateCompleted, "Done"),
 					}
 				},
 				wantState:  a2a.TaskStateCompleted,
@@ -637,7 +614,7 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 				agentEvents: func(execCtx *ExecutorContext) []a2a.Event {
 					return []a2a.Event{
 						newTaskWithStatus(execCtx, a2a.TaskStateWorking, "Working..."),
-						newTaskWithStatus(execCtx, a2a.TaskStateCompleted, "Done"),
+						newFinalTaskStatusUpdate(execCtx, a2a.TaskStateCompleted, "Done"),
 					}
 				},
 				wantState:  a2a.TaskStateWorking,
@@ -3268,10 +3245,6 @@ func newTaskWithStatus(task a2a.TaskInfoProvider, state a2a.TaskState, msg strin
 	status := a2a.TaskStatus{State: state, Message: newAgentMessage(msg)}
 	status.Timestamp = &fixedTime
 	return &a2a.Task{ID: info.TaskID, ContextID: info.ContextID, Status: status}
-}
-
-func newTaskWithMeta(task a2a.TaskInfoProvider, meta map[string]any) *a2a.Task {
-	return &a2a.Task{ID: task.TaskInfo().TaskID, ContextID: task.TaskInfo().ContextID, Metadata: meta}
 }
 
 func newArtifactEvent(task a2a.TaskInfoProvider, aid a2a.ArtifactID, parts ...*a2a.Part) *a2a.TaskArtifactUpdateEvent {

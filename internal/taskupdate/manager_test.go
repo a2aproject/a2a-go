@@ -691,12 +691,11 @@ func TestManager_PartialMaterializer_TerminalStateUpdateNotAllowed(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			task := newSubmittedTask()
-			store := testutil.NewTestTaskStore()
-			m, err := NewManager(store, task.TaskInfo(), nil, nil, taskstore.NewNoOpUpdateMaterializer())
+			store := testutil.NewTestTaskStore().WithTasks(t, task)
+			m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, taskstore.NewNoOpUpdateMaterializer())
 			if err != nil {
 				t.Fatalf("NewManager() error = %v", err)
 			}
-			mustProcess(t, m, task)
 			mustProcess(t, m, tc.terminalEvent(task))
 
 			_, _, err = m.Process(t.Context(), a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
@@ -1215,10 +1214,14 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 				t.Fatalf("m.Process() wrong Artifacts (-want +got) diff = %s", diff)
 			}
 
+			followUp, err := NewManager(tc.store, task.TaskInfo(), tc.store.MustGet(t, task.ID), nil, tc.materializer)
+			if err != nil {
+				t.Fatalf("NewManager() error = %v", err)
+			}
 			replacement := *task
 			replacement.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
 			replacement.Timeline = nil
-			emitted, _, err := m.Process(t.Context(), &replacement)
+			emitted, _, err := followUp.Process(t.Context(), &replacement)
 			if err != nil {
 				t.Fatalf("m.Process() error = %v, want nil", err)
 			}
@@ -1284,6 +1287,34 @@ func TestManager_AppendMessage(t *testing.T) {
 			}
 			if diff := cmp.Diff(&want, store.MustGet(t, task.ID).Task); diff != "" {
 				t.Fatalf("store.Get() wrong task (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestManager_MidStreamTask(t *testing.T) {
+	testCases := []struct {
+		name    string
+		godebug string
+		first   bool
+		wantErr error
+	}{
+		{name: "first event", first: true},
+		{name: "after first event", wantErr: a2a.ErrInvalidAgentResponse},
+		{name: "after first event for midstreamtask=1", godebug: "midstreamtask=1"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("A2AGODEBUG", tc.godebug)
+			task := newSubmittedTask()
+			m, _ := newUpdaterWithStoredTask(t, task)
+			if !tc.first {
+				mustProcess(t, m, a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
+			}
+
+			_, _, err := m.Process(t.Context(), task)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("m.Process() error = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}

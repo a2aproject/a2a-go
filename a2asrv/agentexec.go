@@ -105,6 +105,10 @@ type AgentExecutor interface {
 	// Failures should generally be reported by writing events carrying the cancelation information
 	// and task state. An error should be returned in special cases or before a task was created.
 	//
+	// An [a2a.Task] is only accepted as the first event. Later task changes must be written as
+	// [a2a.TaskStatusUpdateEvent] or [a2a.TaskArtifactUpdateEvent]. A2AGODEBUG=midstreamtask=1 restores
+	// accepting an [a2a.Task] later in the stream. The setting will be removed in a future release.
+	//
 	// Events are only shallow-copied by the server stack: they are passed to the task store and delivered to subscribers
 	// concurrently, and parts of them can be shared with the tracked task state. An event and the data it references
 	// (messages, artifacts, parts, metadata) MUST NOT be modified after the event was emitted.
