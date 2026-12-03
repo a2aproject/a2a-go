@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1211,48 +1210,26 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 			if !createdTask.CreatedAt.After(agentTime.Time) || !createdTask.UpdatedAt.Equal(*createdTask.CreatedAt) || !createdTask.Status.Timestamp.Equal(createdTask.CreatedAt.Time) {
 				t.Fatalf("m.Process() CreatedAt = %v, UpdatedAt = %v, Status.Timestamp = %v, want server time", createdTask.CreatedAt, createdTask.UpdatedAt, createdTask.Status.Timestamp)
 			}
-			mustProcess(t, m, &a2a.TaskArtifactUpdateEvent{
-				TaskID: task.ID, ContextID: task.ContextID, Append: true,
-				Artifact: &a2a.Artifact{ID: "a", Parts: makeTextParts("y")},
-			})
+			wantArtifacts := []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), StartGeneration: 1, EndGeneration: 1}}
+			if diff := cmp.Diff(wantArtifacts, createdTask.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
+				t.Fatalf("m.Process() wrong Artifacts (-want +got) diff = %s", diff)
+			}
+
 			replacement := *task
-			replacement.Artifacts = []*a2a.Artifact{
-				{ID: "a", Parts: makeTextParts("x", "y")},
-				{ID: "b", Parts: makeTextParts("z"), StartGeneration: 9, EndGeneration: 9},
-			}
-			mustProcess(t, m, &replacement)
-
-			got := tc.store.MustGet(t, task.ID).Task
-			wantArtifacts := []*a2a.Artifact{
-				{ID: "a", Parts: makeTextParts("x", "y"), StartGeneration: 1, EndGeneration: 2},
-				{ID: "b", Parts: makeTextParts("z"), StartGeneration: 3, EndGeneration: 3},
-			}
-			if diff := cmp.Diff(wantArtifacts, got.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
-				t.Fatalf("store.Get() wrong Artifacts (-want +got) diff = %s", diff)
-			}
-			if diff := cmp.Diff(createdTask.Timeline, got.Timeline); diff != "" {
-				t.Fatalf("store.Get() wrong Timeline (-want +got) diff = %s", diff)
-			}
-			if diff := cmp.Diff(createdTask.Status, got.Status); diff != "" {
-				t.Fatalf("store.Get() wrong Status (-want +got) diff = %s", diff)
-			}
-			if got.Generation != 3 {
-				t.Fatalf("store.Get() Generation = %d, want 3", got.Generation)
-			}
-
-			final := replacement
-			final.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
-			emitted, _, err := m.Process(t.Context(), &final)
+			replacement.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
+			replacement.Timeline = nil
+			emitted, _, err := m.Process(t.Context(), &replacement)
 			if err != nil {
 				t.Fatalf("m.Process() error = %v, want nil", err)
 			}
-			got = tc.store.MustGet(t, task.ID).Task
+			got := tc.store.MustGet(t, task.ID).Task
 			if diff := cmp.Diff(got, emitted); diff != "" {
 				t.Fatalf("m.Process() emitted task differs from stored (-stored +emitted) diff = %s", diff)
 			}
-			wantStatus := a2a.TaskStatus{State: a2a.TaskStateCompleted, Timestamp: &got.UpdatedAt.Time}
-			wantTimeline := append(slices.Clone(createdTask.Timeline), &a2a.TimelineEntry{Status: &wantStatus, Generation: 4, Timestamp: got.UpdatedAt})
-			if diff := cmp.Diff(wantTimeline, got.Timeline); diff != "" {
+			if got.Generation != 2 {
+				t.Fatalf("store.Get() Generation = %d, want 2", got.Generation)
+			}
+			if diff := cmp.Diff(createdTask.Timeline, got.Timeline); diff != "" {
 				t.Fatalf("store.Get() wrong Timeline (-want +got) diff = %s", diff)
 			}
 			if diff := cmp.Diff(createdTask.CreatedAt, got.CreatedAt); diff != "" {

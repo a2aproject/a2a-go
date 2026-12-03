@@ -187,18 +187,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 
 	prevTask := mgr.tracked
 	gen := prevTask.Generation + 1
-	recordBase := prevTask
-	if _, ok := event.(*a2a.Task); ok && !mgr.materializer.ReturnsFullSnapshot() {
-		// A task replacement is built from the full previous task, which partial materializers don't track.
-		stored, err := mgr.store.Get(ctx, mgr.taskInfo.TaskID)
-		if err != nil {
-			return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load task: %w", err)
-		}
-		withStored := *stored.Task
-		withStored.UpdatedAt, withStored.CreatedAt = prevTask.UpdatedAt, prevTask.CreatedAt
-		recordBase = &withStored
-	}
-	event, updatedAt := recordMutation(event, gen, recordBase)
+	event, updatedAt := recordMutation(event, gen, prevTask)
 	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, event)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
