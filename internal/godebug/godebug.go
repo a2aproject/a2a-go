@@ -25,7 +25,7 @@ import (
 // the last value is used.
 func Value(name string) string {
 	var res string
-	for _, kv := range strings.Split(os.Getenv("A2AGODEBUG"), ",") {
+	for kv := range strings.SplitSeq(os.Getenv("A2AGODEBUG"), ",") {
 		if k, v, ok := strings.Cut(strings.TrimSpace(kv), "="); ok && k == name {
 			res = v
 		}
