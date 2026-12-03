@@ -20,6 +20,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/compat"
 )
 
 type callContextKeyType struct{}
@@ -71,7 +72,7 @@ func (cc *CallContext) ClientProtocolVersion() a2a.ProtocolVersion {
 	if len(versions) == 0 || versions[0] == "" {
 		return "0.3"
 	}
-	if mm := majorMinor(a2a.ProtocolVersion(versions[0])); mm != "" {
+	if mm := compat.MajorMinor(a2a.ProtocolVersion(versions[0])); mm != "" {
 		return a2a.ProtocolVersion(mm[1:])
 	}
 	return a2a.ProtocolVersion(versions[0])

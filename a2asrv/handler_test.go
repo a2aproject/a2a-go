@@ -2149,6 +2149,99 @@ func TestRequestHandler_CreateTaskPushConfig(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_CreateTaskPushConfig_ProtocolVersion(t *testing.T) {
+	t.Parallel()
+	taskID := a2a.TaskID("test-task")
+
+	tests := []struct {
+		name       string
+		header     []string
+		reqVersion a2a.ProtocolVersion
+		wantStored a2a.ProtocolVersion
+		wantResp   a2a.ProtocolVersion
+	}{
+		{name: "1.0 header ignores requested version", header: []string{"1.0"}, reqVersion: "1.1", wantStored: "1.0"},
+		{name: "1.1 header", header: []string{"1.1"}, wantStored: "1.1", wantResp: "1.1"},
+		{name: "1.1 header keeps requested version", header: []string{"1.1"}, reqVersion: "1.0", wantStored: "1.0", wantResp: "1.0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ps := testutil.NewTestPushConfigStore()
+			handler := newTestHandler(WithPushNotifications(ps, testutil.NewTestPushSender(t)), withTestTask(t, taskID))
+			meta := map[string][]string{}
+			if tc.header != nil {
+				meta[a2a.SvcParamVersion] = tc.header
+			}
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(meta))
+			req := &a2a.PushConfig{TaskID: taskID, ID: "config", URL: "https://example.com/push", ProtocolVersion: tc.reqVersion}
+
+			got, err := handler.CreateTaskPushConfig(ctx, req)
+			if err != nil {
+				t.Fatalf("handler.CreateTaskPushConfig() error = %v, want nil", err)
+			}
+			if got.ProtocolVersion != tc.wantResp {
+				t.Fatalf("handler.CreateTaskPushConfig() ProtocolVersion = %q, want %q", got.ProtocolVersion, tc.wantResp)
+			}
+			stored, err := ps.Get(ctx, taskID, req.ID)
+			if err != nil {
+				t.Fatalf("ps.Get() error = %v, want nil", err)
+			}
+			if stored.ProtocolVersion != tc.wantStored {
+				t.Fatalf("ps.Get() ProtocolVersion = %q, want %q", stored.ProtocolVersion, tc.wantStored)
+			}
+			if req.ProtocolVersion != tc.reqVersion {
+				t.Fatalf("handler.CreateTaskPushConfig() modified request ProtocolVersion = %q, want %q", req.ProtocolVersion, tc.reqVersion)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	event := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
+	event.Generation, event.Timestamp = 1, &a2a.Timestamp{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	hiddenEvent := *event
+	hiddenEvent.Generation, hiddenEvent.Timestamp = 0, nil
+
+	ps := testutil.NewTestPushConfigStore()
+	for id, version := range map[string]a2a.ProtocolVersion{"unset": "", "v11": "1.1"} {
+		if _, err := ps.Save(ctx, taskSeed.ID, &a2a.PushConfig{ID: id, URL: "https://example.com/" + id, ProtocolVersion: version}); err != nil {
+			t.Fatalf("ps.Save() error = %v, want nil", err)
+		}
+	}
+	pn := testutil.NewTestPushSender(t).SetSendPushError(nil)
+	pluginGot := map[string]a2a.Event{}
+	plugin := &mockPlugin{
+		wrapPushFn: func(next push.DeliveryHandler) push.DeliveryHandler {
+			return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
+				pluginGot[d.Config.ID] = d.Event
+				return next(ctx, d)
+			}
+		},
+	}
+	store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+	handler := NewHandler(newEventReplayAgent([]a2a.Event{event}, nil), WithTaskStore(store), WithPushNotifications(ps, pn), WithPlugins(plugin))
+
+	if _, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}); err != nil {
+		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+	}
+
+	got := map[string]a2a.Event{}
+	for i, config := range pn.PushedConfigs {
+		got[config.ID] = pn.PushedEvents[i]
+	}
+	want := map[string]a2a.Event{"unset": &hiddenEvent, "v11": event}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("pushed events wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(want, pluginGot); diff != "" {
+		t.Fatalf("plugin pushed events wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestRequestHandler_GetTaskPushConfig(t *testing.T) {
 	ctx := t.Context()
 	taskID := a2a.TaskID("test-task")

@@ -29,6 +29,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
+	"github.com/a2aproject/a2a-go/v2/internal/compat"
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 )
 
@@ -242,7 +243,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 
 	pushDelivery := push.NewDeliveryHandler(h.pushSender)
 	if pushDelivery != nil {
-		pushDelivery = wrapWithPlugins(pushDelivery, ih.plugins, Plugin.WrapPushDelivery)
+		pushDelivery = adaptToPushVersion(wrapWithPlugins(pushDelivery, ih.plugins, Plugin.WrapPushDelivery))
 	}
 
 	agent, cleaners := wrapExecutor(h.agentExecutor, ih.plugins)
@@ -497,12 +498,36 @@ func (h *defaultRequestHandler) CreateTaskPushConfig(ctx context.Context, req *a
 		return nil, fmt.Errorf("failed to create push config: %w", err)
 	}
 
-	saved, err := h.pushConfigStore.Save(ctx, req.TaskID, req)
+	saved, err := h.pushConfigStore.Save(ctx, req.TaskID, withCallerProtocolVersion(ctx, req))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create push config: %w", err)
 	}
 
 	return saved, nil
+}
+
+func adaptToPushVersion(next push.DeliveryHandler) push.DeliveryHandler {
+	return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
+		event, ok := compat.ToVersion(d.Event, d.Config.ProtocolVersion)
+		converted := *d
+		converted.Event, converted.Skip = event, d.Skip || !ok
+		return next(ctx, &converted)
+	}
+}
+
+// withCallerProtocolVersion defaults ProtocolVersion to the caller's version. Only 1.1+ callers can set it.
+func withCallerProtocolVersion(ctx context.Context, config *a2a.PushConfig) *a2a.PushConfig {
+	callCtx, ok := CallContextFrom(ctx)
+	if !ok {
+		return config
+	}
+	version := callCtx.ClientProtocolVersion()
+	if config.ProtocolVersion != "" && compat.Compare(version, a2a.Version11) >= 0 {
+		return config
+	}
+	res := *config
+	res.ProtocolVersion = version
+	return &res
 }
 
 // DeleteTaskPushConfig implements RequestHandler.
