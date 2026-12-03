@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
@@ -27,6 +28,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func newSubmittedTask() *a2a.Task {
@@ -52,7 +54,7 @@ func makeTextParts(texts ...string) a2a.ContentParts {
 func newUpdater(t *testing.T, task *a2a.Task) (*Manager, *testutil.TestTaskStore) {
 	t.Helper()
 	saver := testutil.NewTestTaskStore()
-	m, err := NewManager(saver, task.TaskInfo(), nil, taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate))
+	m, err := NewManager(saver, task.TaskInfo(), nil, nil, taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate))
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)
 	}
@@ -62,16 +64,33 @@ func newUpdater(t *testing.T, task *a2a.Task) (*Manager, *testutil.TestTaskStore
 func newUpdaterWithStoredTask(t *testing.T, task *a2a.Task) (*Manager, *testutil.TestTaskStore) {
 	t.Helper()
 	saver := testutil.NewTestTaskStore().WithTasks(t, task)
-	m, err := NewManager(saver, task.TaskInfo(), saver.MustGet(t, task.ID), taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate))
+	m, err := NewManager(saver, task.TaskInfo(), saver.MustGet(t, task.ID), nil, taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate))
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)
 	}
 	return m, saver
 }
 
+// withEventFolding makes the store build tasks from the events of update requests, like a store used with a partial
+// materializer.
+func withEventFolding(store *testutil.TestTaskStore) *testutil.TestTaskStore {
+	store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+		stored, err := store.InMemory.Get(ctx, req.Task.ID)
+		if err != nil {
+			return taskstore.TaskVersionMissing, err
+		}
+		folded, err := a2aevent.ApplyUpdate(stored.Task, req.Event)
+		if err != nil {
+			return taskstore.TaskVersionMissing, err
+		}
+		return store.InMemory.Update(ctx, &taskstore.UpdateRequest{Task: folded, Event: req.Event, PrevVersion: req.PrevVersion})
+	}
+	return store
+}
+
 func mustProcess(t *testing.T, m *Manager, e a2a.Event) taskstore.TaskVersion {
 	t.Helper()
-	version, err := m.Process(t.Context(), e)
+	_, version, err := m.Process(t.Context(), e)
 	if err != nil {
 		t.Fatalf("m.Process() failed to save task: %v", err)
 	}
@@ -90,7 +109,11 @@ func TestManager_TaskSaved(t *testing.T) {
 	version := mustProcess(t, m, task)
 
 	stored := saver.MustGet(t, task.ID)
-	if diff := cmp.Diff(stored.Task, task); diff != "" {
+	ignoreServerFields := []cmp.Option{
+		cmpopts.IgnoreFields(a2a.Task{}, "Generation", "UpdatedAt", "CreatedAt"),
+		cmpopts.IgnoreFields(a2a.TaskStatus{}, "Timestamp"),
+	}
+	if diff := cmp.Diff(stored.Task, task, ignoreServerFields...); diff != "" {
 		t.Fatalf("wrong saved task state (-want +got):\n%s", diff)
 	}
 	if stored.Version != version {
@@ -164,7 +187,7 @@ func TestManager_SaverError(t *testing.T) {
 	saver.CreateFunc = func(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
 		return taskstore.TaskVersionMissing, wantCreateErr
 	}
-	if _, err := m.Process(t.Context(), task); !errors.Is(err, wantCreateErr) {
+	if _, _, err := m.Process(t.Context(), task); !errors.Is(err, wantCreateErr) {
 		t.Fatalf("m.Process() = %v, want %v", err, wantCreateErr)
 	}
 
@@ -173,7 +196,7 @@ func TestManager_SaverError(t *testing.T) {
 	saver.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
 		return taskstore.TaskVersionMissing, wantUpdateErr
 	}
-	if _, err := m.Process(t.Context(), task); !errors.Is(err, wantUpdateErr) {
+	if _, _, err := m.Process(t.Context(), task); !errors.Is(err, wantUpdateErr) {
 		t.Fatalf("m.Process() = %v, want %v", err, wantUpdateErr)
 	}
 }
@@ -444,7 +467,7 @@ func TestManager_ArtifactUpdates(t *testing.T) {
 			var gotErr error
 			var lastVersion taskstore.TaskVersion
 			for _, ev := range tc.events {
-				version, err := m.Process(t.Context(), ev)
+				_, version, err := m.Process(t.Context(), ev)
 				if err != nil {
 					gotErr = err
 					break
@@ -462,7 +485,8 @@ func TestManager_ArtifactUpdates(t *testing.T) {
 			}
 
 			got := saver.MustGet(t, task.ID).Task.Artifacts
-			if diff := cmp.Diff(tc.want, got); diff != "" {
+			ignoreGeneration := cmpopts.IgnoreFields(a2a.Artifact{}, "StartGeneration", "EndGeneration", "UpdatedAt")
+			if diff := cmp.Diff(tc.want, got, ignoreGeneration); diff != "" {
 				t.Errorf("wrong artifacts saved (-want +got)\ngot = %v\nwant = %v\ndiff=%s", got, tc.want, diff)
 			}
 		})
@@ -491,7 +515,7 @@ func TestManager_IDValidationFailure(t *testing.T) {
 	}
 
 	for i, event := range testCases {
-		if _, err := m.Process(t.Context(), event); err == nil {
+		if _, _, err := m.Process(t.Context(), event); err == nil {
 			t.Fatalf("want ID validation to fail for %d-th event: %+v", i, event)
 		}
 	}
@@ -569,7 +593,7 @@ func TestManager_InvalidAgentResponse(t *testing.T) {
 			} else {
 				manager, _ = newUpdater(t, task)
 			}
-			_, err := manager.Process(t.Context(), tc.event)
+			_, _, err := manager.Process(t.Context(), tc.event)
 			if err == nil {
 				t.Fatal("manager.Process() error = nil, want non-nil")
 			}
@@ -628,7 +652,7 @@ func TestManager_SetTaskFailedAfterInvalidUpdate(t *testing.T) {
 
 			m, store := newUpdaterWithStoredTask(t, seedTask)
 
-			_, err := m.Process(ctx, tc.invalidUpdate)
+			_, _, err := m.Process(ctx, tc.invalidUpdate)
 			if err == nil {
 				t.Fatalf("m.Process() error = nil, expected serialization failure")
 			}
@@ -668,14 +692,14 @@ func TestManager_PartialMaterializer_TerminalStateUpdateNotAllowed(t *testing.T)
 			t.Parallel()
 			task := newSubmittedTask()
 			store := testutil.NewTestTaskStore()
-			m, err := NewManager(store, task.TaskInfo(), nil, taskstore.NewNoOpUpdateMaterializer())
+			m, err := NewManager(store, task.TaskInfo(), nil, nil, taskstore.NewNoOpUpdateMaterializer())
 			if err != nil {
 				t.Fatalf("NewManager() error = %v", err)
 			}
 			mustProcess(t, m, task)
 			mustProcess(t, m, tc.terminalEvent(task))
 
-			_, err = m.Process(t.Context(), a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
+			_, _, err = m.Process(t.Context(), a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
 			if !errors.Is(err, a2a.ErrInvalidAgentResponse) {
 				t.Fatalf("m.Process() error = %v, want %v", err, a2a.ErrInvalidAgentResponse)
 			}
@@ -693,7 +717,7 @@ func TestManager_PartialMaterializer_SetTaskFailedUsesTaskInfo(t *testing.T) {
 		return req.PrevVersion + 1, nil
 	}
 	emptyTask := func(*a2a.Task, a2a.Event) (*a2a.Task, error) { return &a2a.Task{}, nil }
-	m, err := NewManager(store, task.TaskInfo(), nil, taskstore.NewPartialUpdateMaterializer(emptyTask))
+	m, err := NewManager(store, task.TaskInfo(), nil, nil, taskstore.NewPartialUpdateMaterializer(emptyTask))
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)
 	}
@@ -835,7 +859,7 @@ func TestManager_CancelationStatusUpdate_RetryOnConcurrentModification(t *testin
 				}
 			}
 
-			_, err := m.Process(t.Context(), tc.statusUpdate)
+			emitted, _, err := m.Process(t.Context(), tc.statusUpdate)
 			if tc.wantErrContain != "" {
 				if err == nil {
 					t.Fatalf("m.Process() expected error, got nil")
@@ -857,6 +881,11 @@ func TestManager_CancelationStatusUpdate_RetryOnConcurrentModification(t *testin
 				if stored.Task.Status.State != tc.wantResult.Task.Status.State {
 					t.Errorf("got state %q, want %q", stored.Task.Status.State, tc.wantResult.Task.Status.State)
 				}
+				if tc.getResult != nil && tc.getResult.Status.State == a2a.TaskStateCanceled {
+					if diff := cmp.Diff(stored.Task, emitted); diff != "" {
+						t.Errorf("m.Process() wrong emitted event (-want +got) diff = %s", diff)
+					}
+				}
 			}
 		})
 	}
@@ -870,7 +899,7 @@ func TestManager_CancelationStatusUpdate_RetriesExhausted(t *testing.T) {
 		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 	}
 
-	_, err := m.Process(t.Context(), a2a.NewStatusUpdateEvent(task, a2a.TaskStateCanceled, nil))
+	_, _, err := m.Process(t.Context(), a2a.NewStatusUpdateEvent(task, a2a.TaskStateCanceled, nil))
 
 	if !errors.Is(err, taskstore.ErrConcurrentModification) {
 		t.Fatalf("m.Process() error = %v, want %v", err, taskstore.ErrConcurrentModification)
@@ -891,7 +920,7 @@ func TestManager_SetTaskFailedAfterTerminalState(t *testing.T) {
 			t.Parallel()
 			task := newSubmittedTask()
 			store := testutil.NewTestTaskStore().WithTasks(t, task)
-			m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), tc.materializer)
+			m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, tc.materializer)
 			if err != nil {
 				t.Fatalf("NewManager() error = %v", err)
 			}
@@ -922,7 +951,7 @@ func TestManager_UpdateRequestPrevTask(t *testing.T) {
 	idOnly := func(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 		return &a2a.Task{ID: task.ID, ContextID: task.ContextID}, nil
 	}
-	m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), taskstore.NewPartialUpdateMaterializer(idOnly))
+	m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, taskstore.NewPartialUpdateMaterializer(idOnly))
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)
 	}
@@ -953,15 +982,16 @@ func TestManager_PartialMaterializer_CancelationRetryUsesStoredTask(t *testing.T
 		inputs = append(inputs, task)
 		return &a2a.Task{ID: task.ID, ContextID: task.ContextID}, nil
 	}
-	m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), taskstore.NewPartialUpdateMaterializer(idOnly))
+	m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, taskstore.NewPartialUpdateMaterializer(idOnly))
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)
 	}
 	concurrentTask := &a2a.Task{
-		ID:        task.ID,
-		ContextID: task.ContextID,
-		Status:    a2a.TaskStatus{State: a2a.TaskStateWorking},
-		Metadata:  map[string]any{"foo": "bar"},
+		ID:         task.ID,
+		ContextID:  task.ContextID,
+		Status:     a2a.TaskStatus{State: a2a.TaskStateWorking},
+		Metadata:   map[string]any{"foo": "bar"},
+		Generation: 7,
 	}
 	conflicted := false
 	store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
@@ -980,5 +1010,231 @@ func TestManager_PartialMaterializer_CancelationRetryUsesStoredTask(t *testing.T
 	wantInputs := []*a2a.Task{task, concurrentTask}
 	if diff := cmp.Diff(wantInputs, inputs); diff != "" {
 		t.Fatalf("materializer.ApplyUpdate() wrong input tasks (-want +got) diff = %s", diff)
+	}
+	if got := store.MustGet(t, task.ID).Task.Generation; got != concurrentTask.Generation+1 {
+		t.Fatalf("store.Get() Generation = %d, want %d", got, concurrentTask.Generation+1)
+	}
+}
+
+func generationOf(event a2a.Event) a2a.TaskGeneration {
+	switch v := event.(type) {
+	case *a2a.Task:
+		return v.Generation
+	case *a2a.TaskStatusUpdateEvent:
+		return v.Generation
+	case *a2a.TaskArtifactUpdateEvent:
+		return v.Generation
+	}
+	return 0
+}
+
+func TestManager_AssignsGenerations(t *testing.T) {
+	t.Parallel()
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
+	task := newSubmittedTask()
+	task.History = []*a2a.Message{msg}
+	store := testutil.NewTestTaskStore()
+	m, err := NewManager(store, task.TaskInfo(), nil, msg, taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate))
+	if err != nil {
+		t.Fatalf("NewManager() error = %v", err)
+	}
+	artifact := a2a.NewArtifactEvent(task, a2a.NewTextPart("foo"))
+	chunk := a2a.NewArtifactUpdateEvent(task, artifact.Artifact.ID, a2a.NewTextPart("bar"))
+	chunk.LastChunk = true
+	events := []a2a.Event{
+		task,
+		a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
+		artifact,
+		chunk,
+		a2a.NewStatusUpdateEvent(task, a2a.TaskStateCompleted, nil),
+	}
+
+	var got []a2a.TaskGeneration
+	for _, event := range events {
+		emitted, _, err := m.Process(t.Context(), event)
+		if err != nil {
+			t.Fatalf("m.Process() error = %v, want nil", err)
+		}
+		got = append(got, generationOf(emitted))
+	}
+
+	if diff := cmp.Diff([]a2a.TaskGeneration{1, 2, 3, 4, 5}, got); diff != "" {
+		t.Fatalf("m.Process() wrong event generations (-want +got) diff = %s", diff)
+	}
+	for _, event := range events[1:] {
+		if generationOf(event) != 0 {
+			t.Fatalf("m.Process() modified the agent event %v", event)
+		}
+	}
+	want := &a2a.Task{
+		ID:        task.ID,
+		ContextID: task.ContextID,
+		Status:    a2a.TaskStatus{State: a2a.TaskStateCompleted},
+		History:   []*a2a.Message{msg},
+		Artifacts: []*a2a.Artifact{
+			{ID: artifact.Artifact.ID, Parts: makeTextParts("foo", "bar"), StartGeneration: 3, EndGeneration: 4},
+		},
+		Generation: 5,
+		Timeline: []*a2a.TimelineEntry{
+			{Message: msg, Generation: 1},
+			{Status: &a2a.TaskStatus{State: a2a.TaskStateWorking}, Generation: 2},
+			{Status: &a2a.TaskStatus{State: a2a.TaskStateCompleted}, Generation: 5},
+		},
+	}
+	ignoreTime := []cmp.Option{
+		cmpopts.IgnoreFields(a2a.Task{}, "UpdatedAt", "CreatedAt"),
+		cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt"),
+		cmpopts.IgnoreFields(a2a.TimelineEntry{}, "Timestamp"),
+		cmpopts.IgnoreFields(a2a.TaskStatus{}, "Timestamp"),
+	}
+	if diff := cmp.Diff(want, store.MustGet(t, task.ID).Task, ignoreTime...); diff != "" {
+		t.Fatalf("store.Get() wrong task (-want +got) diff = %s", diff)
+	}
+}
+
+func TestManager_Timestamps(t *testing.T) {
+	t.Parallel()
+	task := newSubmittedTask()
+	m, store := newUpdater(t, task)
+
+	created, _, err := m.Process(t.Context(), task)
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	createdAt := created.(*a2a.Task).CreatedAt
+	if createdAt == nil {
+		t.Fatal("m.Process() CreatedAt = nil, want set")
+	}
+
+	agentTime := createdAt.Add(-time.Hour)
+	emitted, _, err := m.Process(t.Context(), &a2a.TaskStatusUpdateEvent{
+		TaskID: task.ID, ContextID: task.ContextID,
+		Status: a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: &agentTime},
+	})
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	if diff := cmp.Diff(createdAt, emitted.(*a2a.TaskStatusUpdateEvent).Timestamp); diff != "" {
+		t.Fatalf("m.Process() event Timestamp earlier than task UpdatedAt (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(createdAt, store.MustGet(t, task.ID).Task.UpdatedAt); diff != "" {
+		t.Fatalf("store.Get() UpdatedAt decreased (-want +got) diff = %s", diff)
+	}
+
+	emitted, _, err = m.Process(t.Context(), &a2a.TaskStatusUpdateEvent{
+		TaskID: task.ID, ContextID: task.ContextID,
+		Status: a2a.TaskStatus{State: a2a.TaskStateWorking},
+	})
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	status := emitted.(*a2a.TaskStatusUpdateEvent)
+	if status.Timestamp == nil || status.Status.Timestamp == nil || !status.Status.Timestamp.Equal(status.Timestamp.Time) {
+		t.Fatalf("m.Process() Timestamp = %v, Status.Timestamp = %v, want set and equal", status.Timestamp, status.Status.Timestamp)
+	}
+	if diff := cmp.Diff(status.Timestamp, store.MustGet(t, task.ID).Task.UpdatedAt); diff != "" {
+		t.Fatalf("store.Get() wrong UpdatedAt (-want +got) diff = %s", diff)
+	}
+
+	eventTime := &a2a.Timestamp{Time: status.Timestamp.Add(time.Second)}
+	emitted, _, err = m.Process(t.Context(), &a2a.TaskStatusUpdateEvent{
+		TaskID: task.ID, ContextID: task.ContextID,
+		Status:    a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: &agentTime},
+		Timestamp: eventTime,
+	})
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	status = emitted.(*a2a.TaskStatusUpdateEvent)
+	if diff := cmp.Diff(eventTime, status.Timestamp); diff != "" {
+		t.Fatalf("m.Process() wrong event Timestamp (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(&eventTime.Time, status.Status.Timestamp); diff != "" {
+		t.Fatalf("m.Process() wrong Status.Timestamp (-want +got) diff = %s", diff)
+	}
+
+	emitted, _, err = m.Process(t.Context(), &a2a.TaskArtifactUpdateEvent{
+		TaskID: task.ID, ContextID: task.ContextID,
+		Artifact: &a2a.Artifact{ID: "a", Parts: makeTextParts("x"), UpdatedAt: &a2a.Timestamp{Time: agentTime}},
+	})
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	if diff := cmp.Diff(eventTime, emitted.(*a2a.TaskArtifactUpdateEvent).Artifact.UpdatedAt); diff != "" {
+		t.Fatalf("m.Process() artifact UpdatedAt earlier than task UpdatedAt (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(eventTime, store.MustGet(t, task.ID).Task.UpdatedAt); diff != "" {
+		t.Fatalf("store.Get() wrong UpdatedAt (-want +got) diff = %s", diff)
+	}
+}
+
+func TestManager_TaskSnapshotGenerations(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		store        *testutil.TestTaskStore
+		materializer taskstore.UpdateMaterializer
+	}{
+		{
+			name:         "full materializer",
+			store:        testutil.NewTestTaskStore(),
+			materializer: taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate),
+		},
+		{
+			name:         "partial materializer",
+			store:        withEventFolding(testutil.NewTestTaskStore()),
+			materializer: taskstore.NewNoOpUpdateMaterializer(),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			task := newSubmittedTask()
+			agentTime := &a2a.Timestamp{Time: time.Now().Add(-time.Hour)}
+			task.CreatedAt, task.UpdatedAt = agentTime, agentTime
+			task.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("on it"))
+			task.Artifacts = []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), StartGeneration: 7, EndGeneration: 7}}
+			request := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
+			m, err := NewManager(tc.store, task.TaskInfo(), nil, request, tc.materializer)
+			if err != nil {
+				t.Fatalf("NewManager() error = %v", err)
+			}
+
+			created, _, err := m.Process(t.Context(), task)
+			if err != nil {
+				t.Fatalf("m.Process() error = %v, want nil", err)
+			}
+			createdTask := created.(*a2a.Task)
+			if !createdTask.CreatedAt.After(agentTime.Time) || !createdTask.UpdatedAt.Equal(*createdTask.CreatedAt) || !createdTask.Status.Timestamp.Equal(createdTask.CreatedAt.Time) {
+				t.Fatalf("m.Process() CreatedAt = %v, UpdatedAt = %v, Status.Timestamp = %v, want server time", createdTask.CreatedAt, createdTask.UpdatedAt, createdTask.Status.Timestamp)
+			}
+			wantArtifacts := []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), StartGeneration: 1, EndGeneration: 1}}
+			if diff := cmp.Diff(wantArtifacts, createdTask.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
+				t.Fatalf("m.Process() wrong Artifacts (-want +got) diff = %s", diff)
+			}
+
+			replacement := *task
+			replacement.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
+			replacement.Timeline = nil
+			emitted, _, err := m.Process(t.Context(), &replacement)
+			if err != nil {
+				t.Fatalf("m.Process() error = %v, want nil", err)
+			}
+			got := tc.store.MustGet(t, task.ID).Task
+			if diff := cmp.Diff(got, emitted); diff != "" {
+				t.Fatalf("m.Process() emitted task differs from stored (-stored +emitted) diff = %s", diff)
+			}
+			if got.Generation != 2 {
+				t.Fatalf("store.Get() Generation = %d, want 2", got.Generation)
+			}
+			if diff := cmp.Diff(createdTask.Timeline, got.Timeline); diff != "" {
+				t.Fatalf("store.Get() wrong Timeline (-want +got) diff = %s", diff)
+			}
+			if diff := cmp.Diff(createdTask.CreatedAt, got.CreatedAt); diff != "" {
+				t.Fatalf("store.Get() CreatedAt changed (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }

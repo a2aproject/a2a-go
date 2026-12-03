@@ -313,6 +313,13 @@ func (h *defaultRequestHandler) ListTasks(ctx context.Context, req *a2a.ListTask
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tasks: %w", err)
 	}
+	if req.View == a2a.TaskViewUnspecified {
+		for i, task := range listResponse.Tasks {
+			withoutTimeline := *task
+			withoutTimeline.Timeline = nil
+			listResponse.Tasks[i] = &withoutTimeline
+		}
+	}
 	return listResponse, nil
 }
 

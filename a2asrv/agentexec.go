@@ -104,7 +104,7 @@ type AgentExecutor interface {
 	// Failures should generally be reported by writing events carrying the cancelation information
 	// and task state. An error should be returned in special cases or before a task was created.
 	//
-	// Events are not copied by the server stack: they are passed to the task store and delivered to subscribers
+	// Events are only shallow-copied by the server stack: they are passed to the task store and delivered to subscribers
 	// concurrently, and parts of them can be shared with the tracked task state. An event and the data it references
 	// (messages, artifacts, parts, metadata) MUST NOT be modified after the event was emitted.
 	// [ExecutorContext.StoredTask] MUST NOT be modified either.
@@ -187,7 +187,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		}
 	}
 
-	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, f.materializer)
+	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
 	}
@@ -287,6 +287,11 @@ func (f *factory) updateHistory(ctx context.Context, task *a2a.Task, version tas
 	if newTask == nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", message)
 	}
+	// The message doesn't advance the generation yet. Materializers are not required to track it,
+	// so it's kept on the result the update manager continues from.
+	withGen := *newTask
+	withGen.Generation, withGen.UpdatedAt, withGen.CreatedAt = task.Generation, task.UpdatedAt, task.CreatedAt
+	newTask = &withGen
 	newVersion, err := f.taskStore.Update(ctx, &taskstore.UpdateRequest{
 		Task:        newTask,
 		Event:       message,
@@ -341,7 +346,7 @@ func (f *factory) CreateCanceler(ctx context.Context, params *a2a.CancelTaskRequ
 
 	canceler := &canceler{agent: f.agent, execCtx: execCtx, task: task, interceptors: f.interceptors}
 	// if the task was already canceled the canceler emits it as is, which the manager accepts as an idempotent update
-	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.TaskInfo(), &taskstore.StoredTask{Task: task, Version: version}, f.materializer)
+	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.TaskInfo(), &taskstore.StoredTask{Task: task, Version: version}, nil, f.materializer)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
 	}
@@ -473,7 +478,7 @@ func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore,
 // A (nil, nil) result means the processing should continue.
 // A non-nill result becomes the result of the execution.
 func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.ProcessorResult, error) {
-	version, processingErr := p.updateManager.Process(ctx, event)
+	emitted, version, processingErr := p.updateManager.Process(ctx, event)
 
 	if processingErr != nil && errors.Is(processingErr, taskstore.ErrConcurrentModification) {
 		log.Debug(ctx, "occ conflict detected, reloading task")
@@ -512,17 +517,18 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 		return &taskexec.ProcessorResult{ExecutionResult: &withCtx, EventOverride: &withCtx}, nil
 	}
 
-	if err := p.sendPushNotifications(ctx, event); err != nil {
+	if err := p.sendPushNotifications(ctx, emitted); err != nil {
 		return p.setTaskFailed(ctx, err)
 	}
 
 	if !a2aevent.IsFinal(event) {
-		return &taskexec.ProcessorResult{TaskVersion: version}, nil
+		return &taskexec.ProcessorResult{TaskVersion: version, EventOverride: emitted}, nil
 	}
 	result, err := p.loadResult(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load result: %w", err)
 	}
+	result.EventOverride = emitted
 	return result, nil
 }
 
