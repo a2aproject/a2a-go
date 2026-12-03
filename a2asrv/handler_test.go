@@ -3674,106 +3674,81 @@ func withAgentCardEnforcer(t *testing.T, card *a2a.AgentCard) RequestHandlerOpti
 func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 	t.Parallel()
 
-	t.Run("local and cluster basic cases", func(t *testing.T) {
+	newTaskAtGen := func(gen a2a.TaskGeneration) *a2a.Task {
+		return &a2a.Task{
+			ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(),
+			Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}, Generation: gen,
+		}
+	}
+	assertMismatch := func(t *testing.T, err error, tid a2a.TaskID, want, got a2a.TaskGeneration) {
+		t.Helper()
+		if !errors.Is(err, a2a.ErrTaskGenerationMismatch) {
+			t.Fatalf("SendMessage() error = %v, want %v", err, a2a.ErrTaskGenerationMismatch)
+		}
+		var a2aErr *a2a.Error
+		if !errors.As(err, &a2aErr) {
+			t.Fatalf("SendMessage() error = %T, want *a2a.Error", err)
+		}
+		wantMeta := map[string]string{
+			"taskId": string(tid), "expectedGeneration": fmt.Sprint(want), "currentGeneration": fmt.Sprint(got),
+		}
+		if diff := cmp.Diff(wantMeta, a2aErr.ErrorInfo().Value["metadata"]); diff != "" {
+			t.Fatalf("ErrorInfo metadata wrong result (-want +got) diff = %s", diff)
+		}
+	}
+
+	t.Run("basic cases", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
-			name        string
-			newTask     bool
-			taskGen     a2a.TaskGeneration
-			ifGenMatch  *a2a.TaskGeneration
-			wantErr     error
-			wantErrMeta map[string]string
+			name       string
+			newTask    bool
+			taskGen    a2a.TaskGeneration
+			ifGenMatch *a2a.TaskGeneration
+			wantErr    error
 		}{
-			{
-				name:       "new task ignores ifGenerationMatch",
-				newTask:    true,
-				ifGenMatch: new(a2a.TaskGeneration(5)),
-			},
-			{
-				name:       "matching generation succeeds",
-				taskGen:    3,
-				ifGenMatch: new(a2a.TaskGeneration(3)),
-			},
-			{
-				name:       "mismatched generation rejected",
-				taskGen:    5,
-				ifGenMatch: new(a2a.TaskGeneration(3)),
-				wantErr:    a2a.ErrTaskGenerationMismatch,
-				wantErrMeta: map[string]string{
-					"expectedGeneration": "3",
-					"currentGeneration":  "5",
-				},
-			},
-			{
-				name:    "nil ifGenerationMatch succeeds",
-				taskGen: 5,
-			},
+			{name: "new task ignores ifGenerationMatch", newTask: true, ifGenMatch: new(a2a.TaskGeneration(5))},
+			{name: "matching generation succeeds", taskGen: 3, ifGenMatch: new(a2a.TaskGeneration(3))},
+			{name: "mismatched generation rejected", taskGen: 5, ifGenMatch: new(a2a.TaskGeneration(3)), wantErr: a2a.ErrTaskGenerationMismatch},
+			{name: "nil ifGenerationMatch succeeds", taskGen: 5},
 		}
 
 		for _, cluster := range []bool{false, true} {
 			for _, streaming := range []bool{false, true} {
 				for _, tc := range tests {
-					name := tc.name
-					if cluster {
-						name += "/cluster"
-					} else {
-						name += "/local"
-					}
-					if streaming {
-						name += "/streaming"
-					} else {
-						name += "/unary"
-					}
-					t.Run(name, func(t *testing.T) {
+					t.Run(fmt.Sprintf("%s/cluster=%t/stream=%t", tc.name, cluster, streaming), func(t *testing.T) {
 						t.Parallel()
 						ctx := t.Context()
 
-						taskSeed := &a2a.Task{
-							ID:         a2a.NewTaskID(),
-							ContextID:  a2a.NewContextID(),
-							Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-							Generation: tc.taskGen,
-						}
+						taskSeed := newTaskAtGen(tc.taskGen)
 						store := testutil.NewTestTaskStore()
 						if !tc.newTask {
 							store = store.WithTasks(t, taskSeed)
 						}
 
 						var execCalled atomic.Bool
-						executor := &mockAgentExecutor{
-							ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
-								execCalled.Store(true)
-								return func(yield func(a2a.Event, error) bool) {
-									if execCtx.StoredTask == nil {
-										if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
-											return
-										}
-									}
-									yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+						executor := AgentExecutorFunc(func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+							execCalled.Store(true)
+							return func(yield func(a2a.Event, error) bool) {
+								if execCtx.StoredTask == nil && !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+									return
 								}
-							},
-						}
+								yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+							}
+						})
 
-						opts := []RequestHandlerOption{WithTaskStore(store)}
+						opt := WithTaskStore(store)
 						if cluster {
-							opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{
-								TaskStore:    store,
-								QueueManager: eventqueue.NewInMemoryManager(),
-								WorkQueue:    workqueue.NewInMemory(nil),
-							})}
+							opt = WithClusterMode(ClusterConfig{
+								TaskStore: store, QueueManager: eventqueue.NewInMemoryManager(), WorkQueue: workqueue.NewInMemory(nil),
+							})
 						}
-						handler := NewHandler(executor, opts...)
+						handler := NewHandler(executor, opt)
 
-						var msg *a2a.Message
+						msg := newUserMessage(taskSeed, "follow-up")
 						if tc.newTask {
 							msg = a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
-						} else {
-							msg = newUserMessage(taskSeed, "follow-up")
 						}
-						req := &a2a.SendMessageRequest{
-							Message: msg,
-							Config:  &a2a.SendMessageConfig{IfGenerationMatch: tc.ifGenMatch},
-						}
+						req := &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{IfGenerationMatch: tc.ifGenMatch}}
 
 						var err error
 						var events []a2a.Event
@@ -3783,39 +3758,18 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 							_, err = handler.SendMessage(ctx, req)
 						}
 
-						if !errors.Is(err, tc.wantErr) {
-							t.Fatalf("SendMessage() error = %v, want %v", err, tc.wantErr)
-						}
 						if tc.wantErr != nil {
-							if execCalled.Load() {
-								t.Fatalf("SendMessage() executed agent on mismatch")
+							assertMismatch(t, err, taskSeed.ID, *tc.ifGenMatch, tc.taskGen)
+							if execCalled.Load() || len(events) != 0 {
+								t.Fatalf("mismatch ran agent=%t or yielded %d events", execCalled.Load(), len(events))
 							}
-							if len(events) != 0 {
-								t.Fatalf("SendStreamingMessage() yielded %d events before error, want 0", len(events))
-							}
-							var a2aErr *a2a.Error
-							if !errors.As(err, &a2aErr) {
-								t.Fatalf("SendMessage() error = %T, want *a2a.Error", err)
-							}
-							wantMeta := map[string]string{
-								"taskId":             string(taskSeed.ID),
-								"expectedGeneration": tc.wantErrMeta["expectedGeneration"],
-								"currentGeneration":  tc.wantErrMeta["currentGeneration"],
-							}
-							if diff := cmp.Diff(wantMeta, a2aErr.ErrorInfo().Value["metadata"]); diff != "" {
-								t.Fatalf("ErrorInfo metadata wrong result (-want +got) diff = %s", diff)
-							}
-							stored, getErr := store.Get(ctx, taskSeed.ID)
-							if getErr != nil {
-								t.Fatalf("store.Get() error = %v, want nil", getErr)
-							}
-							if stored.Task.Status.State != a2a.TaskStateInputRequired || stored.Task.Generation != tc.taskGen {
-								t.Fatalf("stored task modified on mismatch: state=%q gen=%d", stored.Task.Status.State, stored.Task.Generation)
+							if stored, getErr := store.Get(ctx, taskSeed.ID); getErr != nil || stored.Task.Status.State != a2a.TaskStateInputRequired || stored.Task.Generation != tc.taskGen {
+								t.Fatalf("stored task modified on mismatch: %v, err=%v", stored, getErr)
 							}
 							return
 						}
-						if !execCalled.Load() {
-							t.Fatalf("SendMessage() did not execute agent")
+						if err != nil || !execCalled.Load() {
+							t.Fatalf("SendMessage() error = %v, execCalled = %t", err, execCalled.Load())
 						}
 					})
 				}
@@ -3825,35 +3779,21 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 
 	t.Run("retry dedup skips generation check", func(t *testing.T) {
 		t.Parallel()
-		ctx := t.Context()
-
-		msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("retry-me"))
-		taskSeed := &a2a.Task{
-			ID:         a2a.NewTaskID(),
-			ContextID:  a2a.NewContextID(),
-			Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-			Generation: 4,
-			Timeline:   []*a2a.TimelineEntry{{Message: msg, Generation: 4}},
-		}
-		msg.TaskID = taskSeed.ID
-		msg.ContextID = taskSeed.ContextID
+		taskSeed := newTaskAtGen(4)
+		msg := newUserMessage(taskSeed, "retry-me")
+		taskSeed.Timeline = []*a2a.TimelineEntry{{Message: msg, Generation: 4}}
 
 		store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
-		executor := newEventReplayAgent([]a2a.Event{
-			newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done"),
-		}, nil)
+		executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done")}, nil)
 		handler := NewHandler(executor, WithTaskStore(store))
 
-		req := &a2a.SendMessageRequest{
-			Message: msg,
-			Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(3))},
-		}
-		res, err := handler.SendMessage(ctx, req)
+		res, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{
+			Message: msg, Config: &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(3))},
+		})
 		if err != nil {
 			t.Fatalf("SendMessage() error = %v, want nil", err)
 		}
-		task, ok := res.(*a2a.Task)
-		if !ok || task.Status.State != a2a.TaskStateCompleted {
+		if task, ok := res.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateCompleted {
 			t.Fatalf("SendMessage() = %v, want completed task", res)
 		}
 	})
@@ -3861,13 +3801,7 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 	t.Run("OCC race on AppendMessage returns ErrTaskGenerationMismatch", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-
-		taskSeed := &a2a.Task{
-			ID:         a2a.NewTaskID(),
-			ContextID:  a2a.NewContextID(),
-			Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-			Generation: 2,
-		}
+		taskSeed := newTaskAtGen(2)
 		store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
 		var raced bool
 		store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
@@ -3875,10 +3809,7 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 				raced = true
 				competing := *taskSeed
 				competing.Generation = 3
-				if _, err := store.InMemory.Update(ctx, &taskstore.UpdateRequest{
-					Task:        &competing,
-					PrevVersion: req.PrevVersion,
-				}); err != nil {
+				if _, err := store.InMemory.Update(ctx, &taskstore.UpdateRequest{Task: &competing, PrevVersion: req.PrevVersion}); err != nil {
 					return taskstore.TaskVersionMissing, err
 				}
 				return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
@@ -3886,53 +3817,23 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 			return store.InMemory.Update(ctx, req)
 		}
 
-		executor := newEventReplayAgent([]a2a.Event{
-			newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done"),
-		}, nil)
+		executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done")}, nil)
 		handler := NewHandler(executor, WithTaskStore(store))
 
-		req := &a2a.SendMessageRequest{
-			Message: newUserMessage(taskSeed, "hi"),
-			Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))},
-		}
-		_, err := handler.SendMessage(ctx, req)
-		if !errors.Is(err, a2a.ErrTaskGenerationMismatch) {
-			t.Fatalf("SendMessage() error = %v, want %v", err, a2a.ErrTaskGenerationMismatch)
-		}
-		var a2aErr *a2a.Error
-		if !errors.As(err, &a2aErr) {
-			t.Fatalf("SendMessage() error = %T, want *a2a.Error", err)
-		}
-		wantMeta := map[string]string{
-			"taskId":             string(taskSeed.ID),
-			"expectedGeneration": "2",
-			"currentGeneration":  "3",
-		}
-		if diff := cmp.Diff(wantMeta, a2aErr.ErrorInfo().Value["metadata"]); diff != "" {
-			t.Fatalf("ErrorInfo metadata wrong result (-want +got) diff = %s", diff)
-		}
-		stored, getErr := store.Get(ctx, taskSeed.ID)
-		if getErr != nil {
-			t.Fatalf("store.Get() error = %v, want nil", getErr)
-		}
-		if stored.Task.Status.State != a2a.TaskStateInputRequired {
-			t.Fatalf("stored task state = %q, want %q", stored.Task.Status.State, a2a.TaskStateInputRequired)
+		_, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{
+			Message: newUserMessage(taskSeed, "hi"), Config: &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))},
+		})
+		assertMismatch(t, err, taskSeed.ID, 2, 3)
+		if stored, getErr := store.Get(ctx, taskSeed.ID); getErr != nil || stored.Task.Status.State != a2a.TaskStateInputRequired {
+			t.Fatalf("stored task modified on OCC mismatch: %v, err=%v", stored, getErr)
 		}
 	})
 
 	t.Run("cluster mode concurrent race after enqueueing", func(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
-
-		taskSeed := &a2a.Task{
-			ID:         a2a.NewTaskID(),
-			ContextID:  a2a.NewContextID(),
-			Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-			Generation: 2,
-		}
+		taskSeed := newTaskAtGen(2)
 		store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
-		qm := eventqueue.NewInMemoryManager()
-
 		wq := testutil.NewTestWorkQueue()
 		queuedCh := make(chan *workqueue.Payload, 2)
 		wq.WriteFunc = func(ctx context.Context, p *workqueue.Payload) (a2a.TaskID, error) {
@@ -3940,69 +3841,48 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 			return p.TaskID, nil
 		}
 
-		executor := &mockAgentExecutor{
-			ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
-				return func(yield func(a2a.Event, error) bool) {
-					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
-				}
-			},
-		}
+		executor := AgentExecutorFunc(func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+			return func(yield func(a2a.Event, error) bool) {
+				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+			}
+		})
 		handler := NewHandler(executor, WithClusterMode(ClusterConfig{
-			TaskStore:    store,
-			QueueManager: qm,
-			WorkQueue:    wq,
+			TaskStore: store, QueueManager: eventqueue.NewInMemoryManager(), WorkQueue: wq,
 		}))
 
-		req1 := &a2a.SendMessageRequest{
-			Message: newUserMessage(taskSeed, "winner"),
-			Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))},
-		}
-		req2 := &a2a.SendMessageRequest{
-			Message: newUserMessage(taskSeed, "loser"),
-			Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))},
-		}
+		req1 := &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "winner"), Config: &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))}}
+		req2 := &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "loser"), Config: &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))}}
 
 		type result struct {
 			events []a2a.Event
 			err    error
 		}
-		res1Ch := make(chan result, 1)
-		res2Ch := make(chan result, 1)
-
-		go func() {
-			ev, err := collectEvents(handler.SendStreamingMessage(ctx, req1))
-			res1Ch <- result{events: ev, err: err}
-		}()
-		go func() {
-			ev, err := collectEvents(handler.SendStreamingMessage(ctx, req2))
-			res2Ch <- result{events: ev, err: err}
-		}()
+		run := func(req *a2a.SendMessageRequest) <-chan result {
+			ch := make(chan result, 1)
+			go func() {
+				ev, err := collectEvents(handler.SendStreamingMessage(ctx, req))
+				ch <- result{events: ev, err: err}
+			}()
+			return ch
+		}
+		res1Ch, res2Ch := run(req1), run(req2)
 
 		p1, p2 := <-queuedCh, <-queuedCh
 		if p1.ExecuteRequest.Message.ID != req1.Message.ID {
 			p1, p2 = p2, p1
 		}
-
 		if _, err := wq.HandlerFn(ctx, p1); err != nil {
 			t.Fatalf("worker(winner) error = %v, want nil", err)
 		}
 		if _, err := wq.HandlerFn(ctx, p2); err != nil {
-			t.Fatalf("worker(loser) error = %v, want nil (no retry)", err)
+			t.Fatalf("worker(loser) error = %v, want nil", err)
 		}
 
-		r1 := <-res1Ch
-		if r1.err != nil {
-			t.Fatalf("winner subscription error = %v, want nil", r1.err)
+		if r1 := <-res1Ch; r1.err != nil || len(r1.events) == 0 || !a2aevent.IsFinal(r1.events[len(r1.events)-1]) {
+			t.Fatalf("winner subscription = (%v, %v), want final event", r1.events, r1.err)
 		}
-		if len(r1.events) == 0 || !a2aevent.IsFinal(r1.events[len(r1.events)-1]) {
-			t.Fatalf("winner subscription events = %v, want final event", r1.events)
-		}
-		r2 := <-res2Ch
-		if !errors.Is(r2.err, a2a.ErrTaskGenerationMismatch) {
-			t.Fatalf("loser subscription error = %v, want %v", r2.err, a2a.ErrTaskGenerationMismatch)
-		}
-		if len(r2.events) != 0 {
-			t.Fatalf("loser subscription yielded %d events before mismatch, want 0", len(r2.events))
+		if r2 := <-res2Ch; !errors.Is(r2.err, a2a.ErrTaskGenerationMismatch) || len(r2.events) != 0 {
+			t.Fatalf("loser subscription = (%v, %v), want (nil, ErrTaskGenerationMismatch)", r2.events, r2.err)
 		}
 	})
 }
