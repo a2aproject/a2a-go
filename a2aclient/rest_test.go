@@ -799,7 +799,7 @@ func TestRESTTransport_BaseURLQueryParams(t *testing.T) {
 			if err != nil {
 				t.Fatalf("url.Parse() error = %v, want nil", err)
 			}
-			transport := NewRESTTransport(u, nil)
+			transport := NewRESTTransport(u, server.Client())
 			ctx := AttachHTTPQueryParams(t.Context(), tc.extraQuery)
 
 			for range 2 {
