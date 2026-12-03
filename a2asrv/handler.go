@@ -315,8 +315,11 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		return nil, fmt.Errorf("failed to get task: %w", err)
 	}
 
-	if cur := req.CurrentGeneration; h.longPollTimeout > 0 && cur != nil && storedTask.Task.Generation <= *cur && !storedTask.Task.Status.State.Terminal() {
+	if cur := req.CurrentGeneration; h.longPollTimeout > 0 && cur != nil && callerSupports11(ctx) && storedTask.Task.Generation <= *cur && !storedTask.Task.Status.State.Terminal() {
 		h.waitForGeneration(ctx, taskID, *cur)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if storedTask, err = h.taskStore.Get(ctx, taskID); err != nil {
 			return nil, fmt.Errorf("failed to load task after long-poll: %w", err)
 		}
@@ -336,7 +339,7 @@ func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2
 	}
 	for ev, err := range sub.Events(ctx) {
 		if err != nil {
-			log.Debug(ctx, "long-poll subscription ended", "error", err)
+			log.Debug(ctx, "long-poll subscription cancelled", "error", err)
 			return
 		}
 		if eventGeneration(ev) > after {
@@ -580,13 +583,18 @@ func withCallerProtocolVersion(ctx context.Context, config *a2a.PushConfig) *a2a
 	if !ok {
 		return config
 	}
-	version := callCtx.ClientProtocolVersion()
-	if config.ProtocolVersion != "" && compat.Compare(version, a2a.Version11) >= 0 {
+	if config.ProtocolVersion != "" && callerSupports11(ctx) {
 		return config
 	}
 	res := *config
-	res.ProtocolVersion = version
+	res.ProtocolVersion = callCtx.ClientProtocolVersion()
 	return &res
+}
+
+// callerSupports11 reports whether the caller requested A2A 1.1 or later. Calls without a CallContext are treated as 1.1+.
+func callerSupports11(ctx context.Context) bool {
+	callCtx, ok := CallContextFrom(ctx)
+	return !ok || compat.Compare(callCtx.ClientProtocolVersion(), a2a.Version11) >= 0
 }
 
 // DeleteTaskPushConfig implements RequestHandler.

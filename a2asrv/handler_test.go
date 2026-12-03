@@ -1568,10 +1568,12 @@ func TestRequestHandler_GetTask_LongPoll(t *testing.T) {
 	tests := []struct {
 		name    string
 		cluster bool
+		version string
 		timeout time.Duration
 		advance bool
 	}{
 		{name: "returns when generation advances", timeout: time.Minute, advance: true},
+		{name: "returns immediately for 1.0 callers", version: "1.0", timeout: time.Minute, advance: true},
 		{name: "returns current task on timeout", timeout: time.Millisecond},
 		{name: "cluster mode returns when generation advances", cluster: true, timeout: time.Minute, advance: true},
 		{name: "cluster mode returns current task on timeout", cluster: true, timeout: time.Millisecond},
@@ -1612,18 +1614,25 @@ func TestRequestHandler_GetTask_LongPoll(t *testing.T) {
 				t.Fatalf("handler.SendMessage() error = %v", err)
 			}
 			task := res.(*a2a.Task)
-			wantGeneration := task.Generation
-			if tt.advance {
+			getCtx, wantAdvanced, wantGeneration := ctx, tt.advance, task.Generation
+			if tt.version != "" {
+				getCtx, _ = NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tt.version}}))
+				wantAdvanced, wantGeneration = false, 0
+			}
+			if wantAdvanced {
 				wantGeneration++
+			}
+			if tt.advance {
 				time.AfterFunc(50*time.Millisecond, func() { close(progress) })
 			}
 
-			got, err := handler.GetTask(ctx, &a2a.GetTaskRequest{ID: task.ID, CurrentGeneration: &task.Generation, HistoryLength: new(0)})
+			got, err := handler.GetTask(getCtx, &a2a.GetTaskRequest{ID: task.ID, CurrentGeneration: &task.Generation, HistoryLength: new(0)})
 			if err != nil {
 				t.Fatalf("handler.GetTask() error = %v", err)
 			}
-			if got.Generation != wantGeneration || len(got.History) != 0 {
-				t.Fatalf("handler.GetTask() = %v, want generation %d and no history", got, wantGeneration)
+			gotAdvanced := got.Status.Message.ID != task.Status.Message.ID
+			if gotAdvanced != wantAdvanced || got.Generation != wantGeneration || len(got.History) != 0 {
+				t.Fatalf("handler.GetTask() = %v, want advanced %t, generation %d and no history", got, wantAdvanced, wantGeneration)
 			}
 		})
 	}
