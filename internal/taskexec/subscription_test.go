@@ -275,207 +275,85 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
 	otherMsg := &a2a.Message{ID: "msg-other", Role: a2a.MessageRoleUser}
 
+	taskAt := func(gen a2a.TaskGeneration, state a2a.TaskState, timeline ...*a2a.TimelineEntry) *a2a.Task {
+		return &a2a.Task{ID: tid, Generation: gen, Status: a2a.TaskStatus{State: state}, Timeline: timeline}
+	}
+	statusEv := func(gen a2a.TaskGeneration, state a2a.TaskState) a2a.Event {
+		return &a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: gen, Status: a2a.TaskStatus{State: state}}
+	}
+	msgEv := func(gen a2a.TaskGeneration, msg *a2a.Message) a2a.Event {
+		return &a2a.TaskMessageUpdateEvent{TaskID: tid, Generation: gen, Message: msg}
+	}
+
+	initSnap := taskAt(2, a2a.TaskStateInputRequired)
+	ownTargetSnap := taskAt(3, a2a.TaskStateWorking, &a2a.TimelineEntry{Message: ownMsg, Generation: 3})
+	ownDoneSnap := taskAt(4, a2a.TaskStateCompleted, &a2a.TimelineEntry{Message: ownMsg, Generation: 3})
+	otherDoneSnap := taskAt(4, a2a.TaskStateCompleted, &a2a.TimelineEntry{Message: otherMsg, Generation: 3})
+	doneEv := statusEv(4, a2a.TaskStateCompleted)
+
 	tests := []struct {
-		name       string
-		guard      *generationGuard
-		snapshots  []*a2a.Task
-		events     []a2a.Event
-		wantEvents []a2a.Event
-		wantErr    error
+		name      string
+		snapshots []*a2a.Task
+		events    []a2a.Event
+		wantErr   error
 	}{
 		{
-			name:  "snapshot at target with own message continues streaming",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 3,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateWorking},
-				Timeline:   []*a2a.TimelineEntry{{Message: ownMsg, Generation: 3}},
-			}},
-			events: []a2a.Event{
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-			wantEvents: []a2a.Event{
-				&a2a.Task{
-					ID:         tid,
-					Generation: 3,
-					Status:     a2a.TaskStatus{State: a2a.TaskStateWorking},
-					Timeline:   []*a2a.TimelineEntry{{Message: ownMsg, Generation: 3}},
-				},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
+			name:      "snapshot at target with own message continues",
+			snapshots: []*a2a.Task{ownTargetSnap},
+			events:    []a2a.Event{doneEv},
 		},
 		{
-			name:  "snapshot past target with own message and terminal state returns snapshot",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 4,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
-				Timeline: []*a2a.TimelineEntry{
-					{Message: ownMsg, Generation: 3},
-					{Status: &a2a.TaskStatus{State: a2a.TaskStateCompleted}, Generation: 4},
-				},
-			}},
-			wantEvents: []a2a.Event{
-				&a2a.Task{
-					ID:         tid,
-					Generation: 4,
-					Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
-					Timeline: []*a2a.TimelineEntry{
-						{Message: ownMsg, Generation: 3},
-						{Status: &a2a.TaskStatus{State: a2a.TaskStateCompleted}, Generation: 4},
-					},
-				},
-			},
+			name:      "snapshot past target with own message and terminal state",
+			snapshots: []*a2a.Task{ownDoneSnap},
 		},
 		{
-			name:  "snapshot at target with different message returns mismatch",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 3,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateWorking},
-				Timeline:   []*a2a.TimelineEntry{{Message: otherMsg, Generation: 3}},
-			}},
-			wantErr: a2a.ErrTaskGenerationMismatch,
+			name:      "snapshot at target with other message mismatches",
+			snapshots: []*a2a.Task{taskAt(3, a2a.TaskStateWorking, &a2a.TimelineEntry{Message: otherMsg, Generation: 3})},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
 		},
 		{
-			name:  "snapshot at target with status change returns mismatch",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 3,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateCanceled},
-				Timeline:   []*a2a.TimelineEntry{{Status: &a2a.TaskStatus{State: a2a.TaskStateCanceled}, Generation: 3}},
-			}},
-			wantErr: a2a.ErrTaskGenerationMismatch,
+			name:      "queue event at target with own message accepted",
+			snapshots: []*a2a.Task{initSnap},
+			events:    []a2a.Event{msgEv(3, ownMsg), doneEv},
 		},
 		{
-			name:  "queue event at target with own message yields snapshot and events",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 2,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-			}},
-			events: []a2a.Event{
-				&a2a.TaskMessageUpdateEvent{TaskID: tid, Generation: 3, Message: ownMsg},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-			wantEvents: []a2a.Event{
-				&a2a.Task{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				&a2a.TaskMessageUpdateEvent{TaskID: tid, Generation: 3, Message: ownMsg},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
+			name:      "queue event at target with other message mismatches",
+			snapshots: []*a2a.Task{initSnap},
+			events:    []a2a.Event{msgEv(3, otherMsg)},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
 		},
 		{
-			name:  "queue event at target with other message returns mismatch without snapshot",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 2,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-			}},
-			events: []a2a.Event{
-				&a2a.TaskMessageUpdateEvent{TaskID: tid, Generation: 3, Message: otherMsg},
-			},
-			wantErr: a2a.ErrTaskGenerationMismatch,
+			name:      "queue event at target with status update mismatches",
+			snapshots: []*a2a.Task{initSnap},
+			events:    []a2a.Event{statusEv(3, a2a.TaskStateCanceled)},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
 		},
 		{
-			name:  "queue event at target with status update returns mismatch",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 2,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-			}},
-			events: []a2a.Event{
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 3, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}},
-			},
-			wantErr: a2a.ErrTaskGenerationMismatch,
+			name:      "queue event past target checks store and accepts own message",
+			snapshots: []*a2a.Task{initSnap, ownDoneSnap},
+			events:    []a2a.Event{doneEv},
 		},
 		{
-			name:  "queue event past target checks store timeline and accepts own message",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{
-				{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				{
-					ID:         tid,
-					Generation: 4,
-					Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
-					Timeline: []*a2a.TimelineEntry{
-						{Message: ownMsg, Generation: 3},
-						{Status: &a2a.TaskStatus{State: a2a.TaskStateCompleted}, Generation: 4},
-					},
-				},
-			},
-			events: []a2a.Event{
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-			wantEvents: []a2a.Event{
-				&a2a.Task{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
+			name:      "queue event past target checks store and rejects other message",
+			snapshots: []*a2a.Task{initSnap, otherDoneSnap},
+			events:    []a2a.Event{doneEv},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
 		},
 		{
-			name:  "queue event past target checks store timeline and rejects other message",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{
-				{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				{
-					ID:         tid,
-					Generation: 4,
-					Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
-					Timeline: []*a2a.TimelineEntry{
-						{Message: otherMsg, Generation: 3},
-						{Status: &a2a.TaskStatus{State: a2a.TaskStateCompleted}, Generation: 4},
-					},
-				},
-			},
-			events: []a2a.Event{
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-			wantErr: a2a.ErrTaskGenerationMismatch,
+			name:      "queue event past target with stale store read mismatches",
+			snapshots: []*a2a.Task{initSnap, initSnap},
+			events:    []a2a.Event{doneEv},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
 		},
 		{
-			name:  "terminal snapshot below target fails without hanging",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{{
-				ID:         tid,
-				Generation: 2,
-				Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
-			}},
-			wantErr: a2a.ErrUnsupportedOperation,
+			name:      "terminal snapshot below target fails without hanging",
+			snapshots: []*a2a.Task{taskAt(2, a2a.TaskStateCompleted)},
+			wantErr:   a2a.ErrUnsupportedOperation,
 		},
 		{
-			name:  "zero-generation events release guard and stream normally",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{
-				{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
-			},
-			events: []a2a.Event{
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-			wantEvents: []a2a.Event{
-				&a2a.Task{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-		},
-		{
-			name:  "queue event past target with stale store read returns mismatch",
-			guard: &generationGuard{expected: 2, messageID: ownMsg.ID},
-			snapshots: []*a2a.Task{
-				{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-				{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-			},
-			events: []a2a.Event{
-				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-			},
-			wantErr: a2a.ErrTaskGenerationMismatch,
+			name:      "zero-generation events release guard and stream normally",
+			snapshots: []*a2a.Task{initSnap, taskAt(2, a2a.TaskStateWorking)},
+			events:    []a2a.Event{statusEv(0, a2a.TaskStateWorking), statusEv(0, a2a.TaskStateCompleted)},
 		},
 	}
 
@@ -506,7 +384,7 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 			}
 
 			sub := newRemoteSubscription(queue, store, tid)
-			sub.genGuard = tc.guard
+			sub.genGuard = &generationGuard{expected: 2, messageID: ownMsg.ID}
 
 			var gotEvents []a2a.Event
 			var gotErr error
@@ -521,7 +399,11 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 			if !errors.Is(gotErr, tc.wantErr) {
 				t.Fatalf("sub.Events() error = %v, want %v", gotErr, tc.wantErr)
 			}
-			if diff := cmp.Diff(tc.wantEvents, gotEvents); diff != "" {
+			var wantEvents []a2a.Event
+			if tc.wantErr == nil {
+				wantEvents = append([]a2a.Event{tc.snapshots[0]}, tc.events...)
+			}
+			if diff := cmp.Diff(wantEvents, gotEvents); diff != "" {
 				t.Fatalf("sub.Events() wrong result (-want +got) diff = %s", diff)
 			}
 		})
@@ -533,16 +415,9 @@ func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
 
 	tid := a2a.NewTaskID()
 	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
-	snap := &a2a.Task{
-		ID:         tid,
-		Generation: 4,
-		Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
-		History:    []*a2a.Message{ownMsg},
-	}
+	snap := &a2a.Task{ID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}, History: []*a2a.Message{ownMsg}}
 
-	store := testutil.NewTestTaskStore().WithTasks(t, snap)
-	queue := testutil.NewTestEventQueue()
-	sub := newRemoteSubscription(queue, store, tid)
+	sub := newRemoteSubscription(testutil.NewTestEventQueue(), testutil.NewTestTaskStore().WithTasks(t, snap), tid)
 	sub.genGuard = &generationGuard{expected: 2, messageID: ownMsg.ID}
 
 	var gotEvents []a2a.Event
