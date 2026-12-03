@@ -44,6 +44,8 @@ type Manager struct {
 	state a2a.TaskState
 	// version is the last known stored version.
 	version taskstore.TaskVersion
+	// processed is set once the first agent event was processed.
+	processed bool
 }
 
 // NewManager is a [Manager] constructor function. The request is the client message which started the execution,
@@ -95,6 +97,9 @@ func (mgr *Manager) AppendMessage(ctx context.Context, msg *a2a.Message) (a2a.Ev
 // It returns the event to deliver to subscribers. For task mutations it is a copy of the event carrying the
 // task generation and time of the mutation.
 func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (a2a.Event, taskstore.TaskVersion, error) {
+	first := !mgr.processed
+	mgr.processed = true
+
 	if _, ok := event.(*a2a.Message); ok {
 		if mgr.tracked != nil {
 			return nil, taskstore.TaskVersionMissing, fmt.Errorf("message not allowed after task was stored: %w", a2a.ErrInvalidAgentResponse)
@@ -117,6 +122,9 @@ func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (a2a.Event, ta
 		}
 		if mgr.tracked == nil {
 			return mgr.create(ctx, v)
+		}
+		if !first && godebug.Value("midstreamtask") != "1" {
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("task is only allowed as the first event: %w", a2a.ErrInvalidAgentResponse)
 		}
 		return mgr.apply(ctx, event)
 	}
