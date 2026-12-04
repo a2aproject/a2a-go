@@ -352,6 +352,13 @@ func TestRESTError_RoundTrip(t *testing.T) {
 			want:           errorWithErrorInfo(t, "task generation mismatch", a2a.ErrTaskGenerationMismatch, "TASK_GENERATION_MISMATCH"),
 		},
 		{
+			name:           "Unavailable",
+			inputError:     a2a.NewError(a2a.ErrUnavailable, "unavailable"),
+			wantHTTPStatus: http.StatusServiceUnavailable,
+			wantGRPCStatus: "UNAVAILABLE",
+			want:           errorWithErrorInfo(t, "unavailable", a2a.ErrUnavailable, "UNAVAILABLE"),
+		},
+		{
 			name:           "InternalError",
 			inputError:     a2a.NewError(a2a.ErrInternalError, "internal error"),
 			wantHTTPStatus: http.StatusInternalServerError,

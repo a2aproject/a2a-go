@@ -146,7 +146,7 @@ func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (a2a.Event, ta
 		return mgr.updateStatus(ctx, v)
 
 	default:
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("unexpected event type %T", v)
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("unexpected event type %T: %w", v, a2a.ErrInvalidAgentResponse)
 	}
 }
 

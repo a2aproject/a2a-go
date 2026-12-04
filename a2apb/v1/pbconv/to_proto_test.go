@@ -21,6 +21,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1446,6 +1447,13 @@ func TestToProto_toProtoStreamResponse(t *testing.T) {
 			want:  &a2apb.StreamResponse{Payload: pArtifactEvent},
 		},
 		{
+			name:  "stream error",
+			event: a2a.NewStreamError("task-1", "msg-1", a2a.ErrUnavailable),
+			want: &a2apb.StreamResponse{Payload: &a2apb.StreamResponse_Error{Error: &a2apb.StreamError{
+				TaskId: "task-1", Code: "UNAVAILABLE", Message: "unavailable", ReferenceId: "msg-1",
+			}}},
+		},
+		{
 			name:    "nil event",
 			event:   nil,
 			wantErr: true,
@@ -1504,7 +1512,7 @@ func roundTrip[T, P any](t *testing.T, in T, toProto func(T) (P, error), fromPro
 	if err != nil {
 		t.Fatalf("fromProto(%T) error = %v", p, err)
 	}
-	if diff := cmp.Diff(in, got); diff != "" {
+	if diff := cmp.Diff(in, got, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("fromProto(toProto(%T)) wrong result (-want +got) diff = %s", in, diff)
 	}
 }
@@ -1537,9 +1545,12 @@ func TestProtoRoundTrip_GenerationTimelineTimestampsAndView(t *testing.T) {
 		&a2a.TaskStatusUpdateEvent{TaskID: "t1", ContextID: "c1", Status: status, Generation: 5, Timestamp: ts},
 		&a2a.TaskArtifactUpdateEvent{TaskID: "t1", ContextID: "c1", Artifact: artifact, Generation: 6},
 		&a2a.TaskMessageUpdateEvent{TaskID: "t1", ContextID: "c1", Message: msg, Generation: 7, Timestamp: ts},
+		&a2a.StreamError{TaskID: "t1", Err: a2a.ErrUnavailable, Message: "busy", ReferenceID: "m1", Metadata: map[string]any{"k": "v"}},
 	} {
 		roundTrip(t, event, ToProtoStreamResponse, FromProtoStreamResponse)
 	}
+	roundTrip(t, &a2a.StreamRequest{Tenant: "tenant", Request: &a2a.SendMessageRequest{Message: msg}}, ToProtoStreamRequest, FromProtoStreamRequest)
+	roundTrip(t, &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: "t1", LastSeenGeneration: gen}}, ToProtoStreamRequest, FromProtoStreamRequest)
 	roundTrip(t, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{IfGenerationMatch: gen, TaskView: a2a.TaskViewSummary}}, ToProtoSendMessageRequest, FromProtoSendMessageRequest)
 	roundTrip(t, &a2a.GetTaskRequest{ID: "t1", CurrentGeneration: gen, View: a2a.TaskViewSummary}, ToProtoGetTaskRequest, FromProtoGetTaskRequest)
 	roundTrip(t, &a2a.ListTasksRequest{View: a2a.TaskViewFull}, ToProtoListTasksRequest, FromProtoListTasksRequest)

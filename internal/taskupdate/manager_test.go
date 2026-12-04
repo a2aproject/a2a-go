@@ -583,6 +583,12 @@ func TestManager_InvalidAgentResponse(t *testing.T) {
 			event:           a2a.NewArtifactEvent(taskInfo, a2a.NewTextPart("hi")),
 			wantErrContain:  fmt.Sprintf("%q task state updates are not allowed", a2a.TaskStateRejected),
 		},
+		{
+			name:           "stream error",
+			storedTask:     true,
+			event:          a2a.NewStreamError(taskID, "", a2a.ErrUnavailable),
+			wantErrContain: "unexpected event type",
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
