@@ -20,7 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/a2aproject/a2a-go/v2/internal/grpcutil"
-	"google.golang.org/genproto/googleapis/rpc/code"
+	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -276,7 +276,7 @@ func ToProtoStreamResponse(event a2a.Event) (*a2apb.StreamResponse, error) {
 		}
 		resp.Payload = &a2apb.StreamResponse_Error{Error: &a2apb.StreamError{
 			TaskId:      string(e.TaskID),
-			Code:        code.Code(grpcutil.CodeFromError(e.Err)).String(),
+			Code:        rpccode.Code(grpcutil.CodeFromError(e.Err)).String(),
 			Message:     e.Message,
 			ReferenceId: e.ReferenceID,
 			Metadata:    metadata,
