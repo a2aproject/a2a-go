@@ -33,7 +33,7 @@ var ErrAgentInactivityTimeout = errors.New("agent inactivity timeout")
 // Manager provides an API for executing and canceling tasks.
 type Manager interface {
 	// Resubscribe is used to resubscribe to events of an active execution.
-	Resubscribe(ctx context.Context, taskID a2a.TaskID) (Subscription, error)
+	Resubscribe(ctx context.Context, req *a2a.SubscribeToTaskRequest) (Subscription, error)
 	// Execute requests an execution for handling a received message.
 	Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error)
 	// Cancel requests a task cancelation.
