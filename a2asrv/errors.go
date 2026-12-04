@@ -39,6 +39,7 @@ var callerErrors = []error{
 	a2a.ErrUnauthenticated,
 	a2a.ErrUnauthorized,
 	a2a.ErrTaskGenerationMismatch,
+	a2a.ErrUnavailable,
 	context.Canceled,
 	context.DeadlineExceeded,
 }

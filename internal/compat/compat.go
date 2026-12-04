@@ -54,7 +54,7 @@ func ToVersion[T any](v T, version a2a.ProtocolVersion) (T, bool) {
 		event := *p
 		event.Generation, event.Artifact = 0, stripArtifact(p.Artifact)
 		res = &event
-	case *a2a.TaskMessageUpdateEvent:
+	case *a2a.TaskMessageUpdateEvent, *a2a.StreamError:
 		var zero T
 		return zero, false
 	case *a2a.PushConfig:
