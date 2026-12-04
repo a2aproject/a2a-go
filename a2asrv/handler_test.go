@@ -51,6 +51,7 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 	type testCase struct {
 		name        string
 		input       *a2a.SendMessageRequest
+		version     string
 		agentEvents []a2a.Event
 		wantResult  a2a.SendMessageResult
 		wantErr     error
@@ -285,6 +286,25 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 				},
 			},
 			{
+				name: "SUMMARY TaskView leaves out artifacts and history",
+				input: &a2a.SendMessageRequest{
+					Message: newUserMessage(taskSeed, "Syn"),
+					Config:  &a2a.SendMessageConfig{TaskView: a2a.TaskViewSummary},
+				},
+				version: "1.1",
+				agentEvents: []a2a.Event{
+					newArtifactEvent(taskSeed, artifactID, a2a.NewTextPart("Hello")),
+					newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!"),
+				},
+				wantResult: &a2a.Task{
+					ID:         taskSeed.ID,
+					ContextID:  taskSeed.ContextID,
+					Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted, Message: newAgentMessage("Done!"), Timestamp: &fixedTime},
+					Generation: 2,
+					UpdatedAt:  &a2a.Timestamp{Time: fixedTime},
+				},
+			},
+			{
 				name:    "fails if no message",
 				input:   &a2a.SendMessageRequest{},
 				wantErr: fmt.Errorf("message is required: %w", a2a.ErrInvalidParams),
@@ -351,6 +371,9 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := testlogger.AttachToContext(t)
+			if tt.version != "" {
+				ctx, _ = NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tt.version}}))
+			}
 			store := testutil.NewTestTaskStore().WithTasks(t, taskStoreSeed...)
 			executor := newEventReplayAgent(tt.agentEvents, nil)
 			handler := NewHandler(executor, WithTaskStore(store))
@@ -490,6 +513,7 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 	tests := []struct {
 		name        string
 		config      *a2a.SendMessageConfig
+		version     string
 		wantHistory func(taskSeed *a2a.Task) []*a2a.Message
 	}{
 		{
@@ -512,12 +536,21 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 				return []*a2a.Message{newUserMessage(taskSeed, "Work"), newAgentMessage("Ack")}
 			},
 		},
+		{
+			name:        "SUMMARY TaskView leaves out task event history",
+			config:      &a2a.SendMessageConfig{TaskView: a2a.TaskViewSummary},
+			version:     "1.1",
+			wantHistory: func(*a2a.Task) []*a2a.Message { return nil },
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
+			if tt.version != "" {
+				ctx, _ = NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tt.version}}))
+			}
 
 			taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
 			taskEvent := newTaskWithStatus(taskSeed, a2a.TaskStateWorking, "Working...")
@@ -537,7 +570,11 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 			wantTask := newTaskWithStatus(taskSeed, a2a.TaskStateWorking, "Working...")
 			wantTask.History = tt.wantHistory(taskSeed)
 			want := []a2a.Event{wantTask, finalEvent}
-			if diff := cmp.Diff(want, got); diff != "" {
+			ignoreServerFields := cmp.Options{
+				cmpopts.IgnoreFields(a2a.Task{}, "Generation", "UpdatedAt"),
+				cmpopts.IgnoreFields(a2a.TaskStatusUpdateEvent{}, "Generation", "Timestamp"),
+			}
+			if diff := cmp.Diff(want, got, ignoreServerFields); diff != "" {
 				t.Fatalf("SendStreamingMessage() wrong result (-want +got) diff = %s", diff)
 			}
 		})
@@ -1484,6 +1521,7 @@ func TestRequestHandler_GetTask(t *testing.T) {
 	tests := []struct {
 		name    string
 		query   *a2a.GetTaskRequest
+		version string
 		want    *a2a.Task
 		wantErr error
 	}{
@@ -1522,11 +1560,26 @@ func TestRequestHandler_GetTask(t *testing.T) {
 			query: &a2a.GetTaskRequest{ID: existingTaskID, HistoryLength: ptr(-1)},
 			want:  &a2a.Task{ID: existingTaskID, History: make([]*a2a.Message, 0)},
 		},
+		{
+			name:    "get task with SUMMARY view",
+			query:   &a2a.GetTaskRequest{ID: existingTaskID, View: a2a.TaskViewSummary},
+			version: "1.1",
+			want:    &a2a.Task{ID: existingTaskID},
+		},
+		{
+			name:    "SUMMARY view is ignored for 1.0 callers",
+			query:   &a2a.GetTaskRequest{ID: existingTaskID, View: a2a.TaskViewSummary},
+			version: "1.0",
+			want:    &a2a.Task{ID: existingTaskID, History: history},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
+			if tt.version != "" {
+				ctx, _ = NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tt.version}}))
+			}
 			ts := testutil.NewTestTaskStore().WithTasks(t, &a2a.Task{ID: existingTaskID, History: history})
 			handler := newTestHandler(WithTaskStore(ts))
 			result, err := handler.GetTask(ctx, tt.query)
@@ -1688,6 +1741,27 @@ func TestRequestHandler_ListTasks(t *testing.T) {
 			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
 		},
 		{
+			name:         "FULL view returns artifacts and timeline",
+			givenTasks:   []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{View: a2a.TaskViewFull},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
+			name:         "SUMMARY view leaves out artifacts, history and timeline",
+			givenTasks:   []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, History: []*a2a.Message{{ID: "test-message-1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{View: a2a.TaskViewSummary, IncludeArtifacts: true},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
+			name:         "unknown view keeps default behavior",
+			givenTasks:   []*a2a.Task{{ID: id1, Artifacts: []*a2a.Artifact{{Name: "artifact1"}}, Timeline: []*a2a.TimelineEntry{{Generation: 1}}}},
+			request:      &a2a.ListTasksRequest{View: "TASK_VIEW_UNSPECIFIED"},
+			wantResponse: &a2a.ListTasksResponse{Tasks: []*a2a.Task{{ID: id1}}, TotalSize: 1, PageSize: 50},
+			storeConfig:  &taskstore.InMemoryStoreConfig{Authenticator: testAuthenticator()},
+		},
+		{
 			name:        "invalid pageToken",
 			givenTasks:  []*a2a.Task{{ID: id1}, {ID: id2}, {ID: id3}},
 			request:     &a2a.ListTasksRequest{PageToken: "invalidPageToken"},
@@ -1725,6 +1799,83 @@ func TestRequestHandler_ListTasks(t *testing.T) {
 				if err.Error() != tt.wantErr.Error() {
 					t.Errorf("ListTasks() error = %v, wantErr %v", err, tt.wantErr)
 				}
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SummaryReads(t *testing.T) {
+	t.Parallel()
+	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	config := &a2a.PushConfig{ID: "config-1", URL: "https://example.com/push"}
+	summary := &a2a.SendMessageConfig{TaskView: a2a.TaskViewSummary}
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context, h RequestHandler) error
+	}{
+		{
+			name: "GetTask",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.GetTask(ctx, &a2a.GetTaskRequest{ID: taskSeed.ID, View: a2a.TaskViewSummary})
+				return err
+			},
+		},
+		{
+			name: "SendMessage",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work"), Config: summary})
+				return err
+			},
+		},
+		{
+			name: "GetTaskPushConfig",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.GetTaskPushConfig(ctx, &a2a.GetTaskPushConfigRequest{TaskID: taskSeed.ID, ID: config.ID})
+				return err
+			},
+		},
+		{
+			name: "ListTaskPushConfigs",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.ListTaskPushConfigs(ctx, &a2a.ListTaskPushConfigRequest{TaskID: taskSeed.ID})
+				return err
+			},
+		},
+		{
+			name: "CreateTaskPushConfig",
+			call: func(ctx context.Context, h RequestHandler) error {
+				_, err := h.CreateTaskPushConfig(ctx, &a2a.PushConfig{TaskID: taskSeed.ID, URL: config.URL})
+				return err
+			},
+		},
+		{
+			name: "DeleteTaskPushConfig",
+			call: func(ctx context.Context, h RequestHandler) error {
+				return h.DeleteTaskPushConfig(ctx, &a2a.DeleteTaskPushConfigRequest{TaskID: taskSeed.ID, ID: config.ID})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotViews []a2a.TaskView
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+			store.GetViewFunc = func(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error) {
+				gotViews = append(gotViews, view)
+				return store.InMemory.Get(ctx, taskID)
+			}
+			executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")}, nil)
+			ps := testutil.NewTestPushConfigStore().WithConfigs(t, taskSeed.ID, config)
+			handler := NewHandler(executor, WithTaskStore(store), WithPushNotifications(ps, testutil.NewTestPushSender(t)))
+
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+			if err := tc.call(ctx, handler); err != nil {
+				t.Fatalf("handler.%s() error = %v, want nil", tc.name, err)
+			}
+			if diff := cmp.Diff([]a2a.TaskView{a2a.TaskViewSummary}, gotViews); diff != "" {
+				t.Fatalf("store.GetView() wrong views (-want +got) diff = %s", diff)
 			}
 		})
 	}

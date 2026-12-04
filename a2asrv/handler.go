@@ -310,7 +310,8 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		return nil, fmt.Errorf("missing TaskID: %w", a2a.ErrInvalidParams)
 	}
 
-	storedTask, err := h.taskStore.Get(ctx, taskID)
+	view := taskViewFor(ctx, req.View)
+	storedTask, err := taskstore.GetView(ctx, h.taskStore, taskID, view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get task: %w", err)
 	}
@@ -325,7 +326,7 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		}
 	}
 
-	return trimTaskHistory(storedTask.Task, req.HistoryLength), nil
+	return applyTaskView(trimTaskHistory(storedTask.Task, req.HistoryLength), view), nil
 }
 
 func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) {
@@ -364,16 +365,24 @@ func eventGeneration(event a2a.Event) a2a.TaskGeneration {
 
 // ListTasks implements RequestHandler.
 func (h *defaultRequestHandler) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	listResponse, err := h.taskStore.List(ctx, req)
+	storeReq := *req
+	storeReq.View = taskViewFor(ctx, req.View)
+	hasView := storeReq.View == a2a.TaskViewFull || storeReq.View == a2a.TaskViewSummary
+	if hasView {
+		storeReq.IncludeArtifacts = storeReq.View == a2a.TaskViewFull
+	}
+	listResponse, err := h.taskStore.List(ctx, &storeReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tasks: %w", err)
 	}
-	if req.View == a2a.TaskViewUnspecified {
-		for i, task := range listResponse.Tasks {
-			withoutTimeline := *task
-			withoutTimeline.Timeline = nil
-			listResponse.Tasks[i] = &withoutTimeline
+	for i, task := range listResponse.Tasks {
+		if hasView {
+			listResponse.Tasks[i] = applyTaskView(task, storeReq.View)
+			continue
 		}
+		withoutTimeline := *task
+		withoutTimeline.Timeline = nil
+		listResponse.Tasks[i] = &withoutTimeline
 	}
 	return listResponse, nil
 }
@@ -398,7 +407,7 @@ func (h *defaultRequestHandler) SendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, err
 	}
 	if task, ok := result.(*a2a.Task); ok && req.Config != nil {
-		return trimTaskHistory(task, req.Config.HistoryLength), nil
+		return applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), taskViewFor(ctx, req.Config.TaskView)), nil
 	}
 	return result, nil
 }
@@ -414,7 +423,7 @@ func (h *defaultRequestHandler) SendStreamingMessage(ctx context.Context, req *a
 
 		for ev, err := range subscription.Events(ctx) {
 			if task, ok := ev.(*a2a.Task); ok && req.Config != nil {
-				ev = trimTaskHistory(task, req.Config.HistoryLength)
+				ev = applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), taskViewFor(ctx, req.Config.TaskView))
 			}
 			if !yield(ev, err) {
 				return
@@ -460,6 +469,10 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, err
 	}
 
+	var view a2a.TaskView
+	if req.Config != nil {
+		view = req.Config.TaskView
+	}
 	var lastEvent a2a.Event
 	for event, err := range subscription.Events(ctx) {
 		if err != nil {
@@ -467,7 +480,7 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 		}
 
 		if taskID, interrupt := shouldInterruptNonStreaming(req, event); interrupt {
-			storedTask, err := h.taskStore.Get(ctx, taskID)
+			storedTask, err := taskstore.GetView(ctx, h.taskStore, taskID, view)
 			if err != nil {
 				return nil, fmt.Errorf("failed to load task on event processing interrupt: %w", err)
 			}
@@ -484,7 +497,7 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, fmt.Errorf("execution finished without producing any events: %w", a2a.ErrInvalidAgentResponse)
 	}
 
-	task, err := h.taskStore.Get(ctx, lastEvent.TaskInfo().TaskID)
+	task, err := taskstore.GetView(ctx, h.taskStore, lastEvent.TaskInfo().TaskID, view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load result after execution finished: %w", err)
 	}
@@ -514,7 +527,7 @@ func (h *defaultRequestHandler) GetTaskPushConfig(ctx context.Context, req *a2a.
 		return nil, err
 	}
 	// Authorize: only the task owner can read its push configs.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return nil, fmt.Errorf("failed to get push config: %w", err)
 	}
 	config, err := h.pushConfigStore.Get(ctx, req.TaskID, req.ID)
@@ -536,7 +549,7 @@ func (h *defaultRequestHandler) ListTaskPushConfigs(ctx context.Context, req *a2
 		return nil, err
 	}
 	// Authorize: only the task owner can list its push configs.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return nil, fmt.Errorf("failed to list push configs: %w", err)
 	}
 	configs, err := h.pushConfigStore.List(ctx, req.TaskID)
@@ -556,7 +569,7 @@ func (h *defaultRequestHandler) CreateTaskPushConfig(ctx context.Context, req *a
 	}
 
 	// Authorize: only the task owner can create push configs for it.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return nil, fmt.Errorf("failed to create push config: %w", err)
 	}
 
@@ -603,7 +616,7 @@ func (h *defaultRequestHandler) DeleteTaskPushConfig(ctx context.Context, req *a
 		return err
 	}
 	// Authorize: only the task owner can delete its push configs.
-	if _, err := h.taskStore.Get(ctx, req.TaskID); err != nil {
+	if _, err := taskstore.GetView(ctx, h.taskStore, req.TaskID, a2a.TaskViewSummary); err != nil {
 		return fmt.Errorf("failed to delete push config: %w", err)
 	}
 	return h.pushConfigStore.Delete(ctx, req.TaskID, req.ID)
@@ -660,4 +673,21 @@ func trimTaskHistory(task *a2a.Task, historyLength *int) *a2a.Task {
 		trimmed.History = task.History[len(task.History)-hl:]
 	}
 	return &trimmed
+}
+
+// taskViewFor ignores the 1.1-only view for callers below 1.1.
+func taskViewFor(ctx context.Context, view a2a.TaskView) a2a.TaskView {
+	if !callerSupports11(ctx) {
+		return a2a.TaskViewUnspecified
+	}
+	return view
+}
+
+func applyTaskView(task *a2a.Task, view a2a.TaskView) *a2a.Task {
+	if task == nil || view != a2a.TaskViewSummary {
+		return task
+	}
+	summary := *task
+	summary.Artifacts, summary.History, summary.Timeline = nil, nil, nil
+	return &summary
 }

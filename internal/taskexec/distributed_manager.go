@@ -71,7 +71,7 @@ func NewDistributedManager(cfg DistributedManagerConfig) Manager {
 }
 
 func (m *distributedManager) Resubscribe(ctx context.Context, taskID a2a.TaskID) (Subscription, error) {
-	if _, err := m.taskStore.Get(ctx, taskID); err != nil {
+	if _, err := taskstore.GetView(ctx, m.taskStore, taskID, a2a.TaskViewSummary); err != nil {
 		return nil, a2a.ErrTaskNotFound
 	}
 	queue, err := m.queueManager.CreateReader(ctx, taskID)
@@ -96,7 +96,7 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 
 	msg := req.Message
 	if !isNewTask {
-		taskStoreTask, err := m.taskStore.Get(ctx, msg.TaskID)
+		taskStoreTask, err := taskstore.GetView(ctx, m.taskStore, msg.TaskID, a2a.TaskViewSummary)
 		if err != nil {
 			return nil, fmt.Errorf("task loading failed: %w", err)
 		}

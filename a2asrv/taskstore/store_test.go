@@ -130,6 +130,43 @@ func TestInMemoryTaskStore_TaskNotFound(t *testing.T) {
 	}
 }
 
+type summaryStore struct{ *InMemory }
+
+func (s summaryStore) GetView(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*StoredTask, error) {
+	return &StoredTask{Task: &a2a.Task{ID: taskID}}, nil
+}
+
+func TestGetView(t *testing.T) {
+	t.Parallel()
+	full := &a2a.Task{ID: a2a.NewTaskID(), Artifacts: []*a2a.Artifact{{ID: "a1"}}}
+	summary := &a2a.Task{ID: full.ID}
+	inMemory := NewInMemory(nil)
+	mustCreate(t, inMemory, full)
+
+	tests := []struct {
+		name  string
+		store Store
+		view  a2a.TaskView
+		want  *a2a.Task
+	}{
+		{name: "summary uses ViewGetter", store: summaryStore{inMemory}, view: a2a.TaskViewSummary, want: summary},
+		{name: "full uses Get", store: summaryStore{inMemory}, view: a2a.TaskViewFull, want: full},
+		{name: "summary without ViewGetter uses Get", store: inMemory, view: a2a.TaskViewSummary, want: full},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := GetView(t.Context(), tc.store, full.ID, tc.view)
+			if err != nil {
+				t.Fatalf("GetView() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(tc.want, got.Task); diff != "" {
+				t.Fatalf("GetView() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
 func getAuthInfo(ctx context.Context) (string, error) {
 	return "testName", nil
 }

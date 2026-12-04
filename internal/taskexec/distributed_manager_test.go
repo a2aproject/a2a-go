@@ -236,6 +236,55 @@ func TestClusterFrontend_Execute(t *testing.T) {
 	}
 }
 
+func TestClusterFrontend_SummaryReads(t *testing.T) {
+	t.Parallel()
+	taskSeed := &a2a.Task{ID: a2a.NewTaskID()}
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context, m Manager) error
+	}{
+		{
+			name: "Resubscribe",
+			call: func(ctx context.Context, m Manager) error {
+				_, err := m.Resubscribe(ctx, taskSeed.ID)
+				return err
+			},
+		},
+		{
+			name: "Execute existing task",
+			call: func(ctx context.Context, m Manager) error {
+				_, err := m.Execute(ctx, &a2a.SendMessageRequest{Message: &a2a.Message{TaskID: taskSeed.ID, Role: a2a.MessageRoleUser}})
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotViews []a2a.TaskView
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+			store.GetViewFunc = func(ctx context.Context, tid a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error) {
+				gotViews = append(gotViews, view)
+				return store.InMemory.Get(ctx, tid)
+			}
+			frontend := NewDistributedManager(DistributedManagerConfig{
+				TaskStore:    store,
+				QueueManager: testutil.NewTestQueueManager(),
+				WorkQueue:    testutil.NewTestWorkQueue(),
+			})
+
+			if err := tc.call(t.Context(), frontend); err != nil {
+				t.Fatalf("%s() error = %v, want nil", tc.name, err)
+			}
+			if diff := cmp.Diff([]a2a.TaskView{a2a.TaskViewSummary}, gotViews); diff != "" {
+				t.Fatalf("store.GetView() wrong views (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
 func TestClusterFrontend_EncodeContextError(t *testing.T) {
 	t.Parallel()
 

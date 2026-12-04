@@ -29,6 +29,8 @@ type TestTaskStore struct {
 	CreateFunc func(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error)
 	UpdateFunc func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error)
 	GetFunc    func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error)
+	// GetViewFunc overrides GetView. If it is nil and GetFunc is set, GetView uses GetFunc.
+	GetViewFunc func(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error)
 }
 
 // Create implements [taskstore.TaskStore] interface.
@@ -49,6 +51,17 @@ func (m *TestTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 
 // Get implements [taskstore.TaskStore] interface.
 func (m *TestTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+	if m.GetFunc != nil {
+		return m.GetFunc(ctx, taskID)
+	}
+	return m.InMemory.Get(ctx, taskID)
+}
+
+// GetView implements [taskstore.ViewGetter] interface.
+func (m *TestTaskStore) GetView(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error) {
+	if m.GetViewFunc != nil {
+		return m.GetViewFunc(ctx, taskID, view)
+	}
 	if m.GetFunc != nil {
 		return m.GetFunc(ctx, taskID)
 	}

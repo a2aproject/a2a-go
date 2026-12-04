@@ -31,7 +31,7 @@ var ErrPushConfigNotFound = errors.New("push config not found")
 
 // InMemoryPushConfigStore implements a2asrv.PushConfigStore.
 // Authorization (cross-tenant isolation) is enforced at the handler level
-// via taskStore.Get; this store is a plain in-memory CRUD store.
+// via taskstore.GetView; this store is a plain in-memory CRUD store.
 type InMemoryPushConfigStore struct {
 	mu      sync.RWMutex
 	configs map[a2a.TaskID]map[string]*a2a.PushConfig

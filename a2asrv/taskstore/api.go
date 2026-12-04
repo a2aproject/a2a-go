@@ -93,5 +93,27 @@ type Store interface {
 	Get(ctx context.Context, taskID a2a.TaskID) (*StoredTask, error)
 
 	// List retrieves a list of tasks based on the provided request.
+	// When [a2a.ListTasksRequest.View] is [a2a.TaskViewSummary] the store can skip loading the fields the view leaves out.
 	List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error)
+}
+
+// ViewGetter is an optional interface for a [Store] which can load a task without the fields left out by a view,
+// for example without rebuilding artifacts and history from stored events.
+// The SDK uses it for [a2a.TaskViewSummary] reads: client requests with this view and internal reads
+// which only check task existence, ownership, context or state.
+// Store wrappers should implement it by calling [GetView] on the wrapped store. A type which embeds a ViewGetter
+// and overrides [Store.Get] must also override GetView.
+type ViewGetter interface {
+	// GetView retrieves a task by ID like [Store.Get]. The returned task can leave out the fields not selected by view.
+	// It MUST apply the same access checks as [Store.Get], because the SDK uses it to authorize task access.
+	GetView(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*StoredTask, error)
+}
+
+// GetView retrieves a task for a view. It uses [ViewGetter] if the store implements it and the view is
+// [a2a.TaskViewSummary], otherwise it calls [Store.Get].
+func GetView(ctx context.Context, store Store, taskID a2a.TaskID, view a2a.TaskView) (*StoredTask, error) {
+	if vg, ok := store.(ViewGetter); ok && view == a2a.TaskViewSummary {
+		return vg.GetView(ctx, taskID, view)
+	}
+	return store.Get(ctx, taskID)
 }
