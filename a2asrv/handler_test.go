@@ -86,29 +86,6 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 				wantResult:  newTaskWithStatus(taskSeed, a2a.TaskStateInputRequired, "need more input"),
 			},
 			{
-				name: "final task overwrites intermediate task events",
-				input: &a2a.SendMessageRequest{
-					Message: newUserMessage(taskSeed, "Work"),
-				},
-				agentEvents: []a2a.Event{
-					newTaskWithMeta(taskSeed, map[string]any{"foo": "bar"}),
-					newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "meta lost"),
-				},
-				wantResult: newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "meta lost"),
-			},
-			{
-				name: "final task overwrites intermediate status updates",
-				input: &a2a.SendMessageRequest{
-					Message: newUserMessage(taskSeed, "Work"),
-				},
-				agentEvents: []a2a.Event{
-					newTaskStatusUpdate(taskSeed, a2a.TaskStateSubmitted, "Ack"),
-					newTaskStatusUpdate(taskSeed, a2a.TaskStateWorking, "Working..."),
-					newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "no status change history"),
-				},
-				wantResult: newTaskWithStatus(taskSeed, a2a.TaskStateCompleted, "no status change history"),
-			},
-			{
 				name:  "task status update accumulation",
 				input: &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Syn")},
 				agentEvents: []a2a.Event{
@@ -300,7 +277,7 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 					ID:         taskSeed.ID,
 					ContextID:  taskSeed.ContextID,
 					Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted, Message: newAgentMessage("Done!"), Timestamp: &fixedTime},
-					Generation: 2,
+					Generation: 3,
 					UpdatedAt:  &a2a.Timestamp{Time: fixedTime},
 				},
 			},
@@ -573,6 +550,7 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 			ignoreServerFields := cmp.Options{
 				cmpopts.IgnoreFields(a2a.Task{}, "Generation", "UpdatedAt"),
 				cmpopts.IgnoreFields(a2a.TaskStatusUpdateEvent{}, "Generation", "Timestamp"),
+				cmpopts.IgnoreSliceElements(func(e a2a.Event) bool { _, ok := e.(*a2a.TaskMessageUpdateEvent); return ok }),
 			}
 			if diff := cmp.Diff(want, got, ignoreServerFields); diff != "" {
 				t.Fatalf("SendStreamingMessage() wrong result (-want +got) diff = %s", diff)
@@ -625,7 +603,7 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 				agentEvents: func(execCtx *ExecutorContext) []a2a.Event {
 					return []a2a.Event{
 						newTaskWithStatus(execCtx, a2a.TaskStateWorking, "Working..."),
-						newTaskWithStatus(execCtx, a2a.TaskStateCompleted, "Done"),
+						newFinalTaskStatusUpdate(execCtx, a2a.TaskStateCompleted, "Done"),
 					}
 				},
 				wantState:  a2a.TaskStateCompleted,
@@ -637,7 +615,7 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 				agentEvents: func(execCtx *ExecutorContext) []a2a.Event {
 					return []a2a.Event{
 						newTaskWithStatus(execCtx, a2a.TaskStateWorking, "Working..."),
-						newTaskWithStatus(execCtx, a2a.TaskStateCompleted, "Done"),
+						newFinalTaskStatusUpdate(execCtx, a2a.TaskStateCompleted, "Done"),
 					}
 				},
 				wantState:  a2a.TaskStateWorking,
@@ -2259,7 +2237,7 @@ func TestRequestHandler_ExecuteRequestContextLoading(t *testing.T) {
 			if err != nil {
 				t.Fatalf("handler.SendMessage() error = %v, want nil", err)
 			}
-			opts := []cmp.Option{cmpopts.IgnoreFields(a2a.Task{}, "History")}
+			opts := []cmp.Option{cmpopts.IgnoreFields(a2a.Task{}, "History", "Timeline", "Generation", "UpdatedAt")}
 			if diff := cmp.Diff(tc.wantStoredTask, gotExecCtx.StoredTask, opts...); diff != "" {
 				t.Fatalf("wrong request context stored task (-want +got): diff = %s", diff)
 			}
@@ -2438,7 +2416,7 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
 	event := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
 	withGeneration := *event
-	withGeneration.Generation, withGeneration.Timestamp = 1, &a2a.Timestamp{Time: *event.Status.Timestamp}
+	withGeneration.Generation, withGeneration.Timestamp = 2, &a2a.Timestamp{Time: *event.Status.Timestamp}
 
 	ps := testutil.NewTestPushConfigStore()
 	for id, version := range map[string]a2a.ProtocolVersion{"unset": "", "v11": "1.1"} {
@@ -2930,39 +2908,53 @@ func TestRequestHandler_SendMessage_WithMaterializer(t *testing.T) {
 	}
 }
 
-func TestRequestHandler_SendMessage_PartialMaterializerFullStoredTask(t *testing.T) {
+func TestRequestHandler_SendMessage_StoredTaskIncludesMessage(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	prevMsg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
-	taskSeed := &a2a.Task{
-		ID:        a2a.NewTaskID(),
-		ContextID: a2a.NewContextID(),
-		Status:    a2a.TaskStatus{State: a2a.TaskStateInputRequired},
-		History:   []*a2a.Message{prevMsg},
-		Artifacts: []*a2a.Artifact{{ID: a2a.NewArtifactID(), Parts: a2a.ContentParts{a2a.NewTextPart("foo")}}},
-		Metadata:  map[string]any{"key": "value"},
+	testCases := []struct {
+		name string
+		opts []RequestHandlerOption
+	}{
+		{name: "default materializer"},
+		{name: "partial materializer", opts: []RequestHandlerOption{WithUpdateMaterializer(taskstore.NewNoOpUpdateMaterializer())}},
 	}
-	var gotStoredTask *a2a.Task
-	executor := &mockAgentExecutor{
-		ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
-			gotStoredTask = execCtx.StoredTask
-			return newEventReplayAgent([]a2a.Event{
-				a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil),
-			}, nil).Execute(ctx, execCtx)
-		},
-	}
-	store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
-	handler := NewHandler(executor, WithTaskStore(store), WithUpdateMaterializer(taskstore.NewNoOpUpdateMaterializer()))
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			prevMsg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
+			taskSeed := &a2a.Task{
+				ID:        a2a.NewTaskID(),
+				ContextID: a2a.NewContextID(),
+				Status:    a2a.TaskStatus{State: a2a.TaskStateInputRequired},
+				History:   []*a2a.Message{prevMsg},
+				Artifacts: []*a2a.Artifact{{ID: a2a.NewArtifactID(), Parts: a2a.ContentParts{a2a.NewTextPart("foo")}}},
+				Metadata:  map[string]any{"key": "value"},
+			}
+			var gotStoredTask *a2a.Task
+			executor := &mockAgentExecutor{
+				ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					gotStoredTask = execCtx.StoredTask
+					return newEventReplayAgent([]a2a.Event{
+						a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil),
+					}, nil).Execute(ctx, execCtx)
+				},
+			}
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+			handler := NewHandler(executor, append(tc.opts, WithTaskStore(store))...)
 
-	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, taskSeed, a2a.NewTextPart("work"))
-	if _, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg}); err != nil {
-		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
-	}
+			msg := a2a.NewMessageForTask(a2a.MessageRoleUser, taskSeed, a2a.NewTextPart("work"))
+			if _, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: msg}); err != nil {
+				t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+			}
 
-	wantStoredTask := *taskSeed
-	wantStoredTask.History = []*a2a.Message{prevMsg, msg}
-	if diff := cmp.Diff(&wantStoredTask, gotStoredTask); diff != "" {
-		t.Fatalf("ExecutorContext.StoredTask wrong result (-want +got) diff = %s", diff)
+			wantStoredTask := *taskSeed
+			wantStoredTask.History = []*a2a.Message{prevMsg, msg}
+			wantStoredTask.Generation = 1
+			wantStoredTask.Timeline = []*a2a.TimelineEntry{{Message: msg, Generation: 1}}
+			ignoreTime := []cmp.Option{cmpopts.IgnoreFields(a2a.Task{}, "UpdatedAt"), cmpopts.IgnoreFields(a2a.TimelineEntry{}, "Timestamp")}
+			if diff := cmp.Diff(&wantStoredTask, gotStoredTask, ignoreTime...); diff != "" {
+				t.Fatalf("ExecutorContext.StoredTask wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }
 
@@ -2984,8 +2976,8 @@ func TestRequestHandler_SendMessage_NoOpMaterializerKeepsGeneration(t *testing.T
 		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
 	}
 
-	if got := store.MustGet(t, taskSeed.ID).Task.Generation; got != 4 {
-		t.Fatalf("store.Get() Generation = %d, want 4", got)
+	if got := store.MustGet(t, taskSeed.ID).Task.Generation; got != 5 {
+		t.Fatalf("store.Get() Generation = %d, want 5", got)
 	}
 }
 
@@ -3013,30 +3005,122 @@ func TestRequestHandler_SendMessage_NewTaskTimeline(t *testing.T) {
 
 func TestRequestHandler_SendStreamingMessage_EventGenerations(t *testing.T) {
 	t.Parallel()
+	for _, clusterMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", clusterMode), func(t *testing.T) {
+			t.Parallel()
+			taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			executor := newEventReplayAgent([]a2a.Event{
+				newTaskStatusUpdate(taskSeed, a2a.TaskStateWorking, "Working..."),
+				a2a.NewArtifactEvent(taskSeed, a2a.NewTextPart("result")),
+				newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!"),
+			}, nil)
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+			opts := []RequestHandlerOption{WithTaskStore(store)}
+			if clusterMode {
+				// The message is stored after the frontend loads the task snapshot, otherwise its event is skipped
+				// as already included in the snapshot.
+				var gets atomic.Int32
+				snapshotLoaded := make(chan struct{})
+				store.GetFunc = func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+					res, err := store.InMemory.Get(ctx, taskID)
+					if gets.Add(1) == 3 {
+						close(snapshotLoaded)
+					}
+					return res, err
+				}
+				store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+					select {
+					case <-snapshotLoaded:
+						return store.InMemory.Update(ctx, req)
+					case <-time.After(5 * time.Second):
+						return taskstore.TaskVersionMissing, errors.New("task snapshot was not loaded")
+					}
+				}
+				opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{
+					QueueManager: testutil.NewTestQueueManager(),
+					WorkQueue:    testutil.NewInMemoryWorkQueue(),
+					TaskStore:    store,
+				})}
+			}
+			handler := NewHandler(executor, opts...)
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+
+			var got []a2a.TaskGeneration
+			msg := newUserMessage(taskSeed, "Work")
+			for event, err := range handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: msg}) {
+				if err != nil {
+					t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
+				}
+				switch v := event.(type) {
+				case *a2a.TaskMessageUpdateEvent:
+					if v.Message.ID != msg.ID || v.Timestamp == nil {
+						t.Fatalf("handler.SendStreamingMessage() = %v, want the request message with a timestamp", v)
+					}
+					got = append(got, v.Generation)
+				case *a2a.TaskStatusUpdateEvent:
+					got = append(got, v.Generation)
+				case *a2a.TaskArtifactUpdateEvent:
+					got = append(got, v.Generation)
+				}
+			}
+
+			if diff := cmp.Diff([]a2a.TaskGeneration{1, 2, 3, 4}, got); diff != "" {
+				t.Fatalf("handler.SendStreamingMessage() wrong event generations (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendStreamingMessage_RetriedMessageNotAppended(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name   string
+		record func(task *a2a.Task, msg *a2a.Message)
+	}{
+		{name: "in history", record: func(task *a2a.Task, msg *a2a.Message) { task.History = []*a2a.Message{msg} }},
+		{name: "in timeline", record: func(task *a2a.Task, msg *a2a.Message) { task.Timeline = []*a2a.TimelineEntry{{Message: msg}} }},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			msg := newUserMessage(taskSeed, "Work")
+			tc.record(taskSeed, msg)
+			completed := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+			handler := NewHandler(newEventReplayAgent([]a2a.Event{completed}, nil), WithTaskStore(store))
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+
+			events, err := collectEvents(handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: msg}))
+			if err != nil {
+				t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
+			}
+
+			wantEvent := *completed
+			wantEvent.Generation, wantEvent.Timestamp = 1, &a2a.Timestamp{Time: *completed.Status.Timestamp}
+			if diff := cmp.Diff([]a2a.Event{&wantEvent}, events); diff != "" {
+				t.Fatalf("handler.SendStreamingMessage() wrong events (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendStreamingMessage_LegacyMessageUpdate(t *testing.T) {
+	t.Setenv("A2AGODEBUG", "messageupdateevent=0")
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
-	executor := newEventReplayAgent([]a2a.Event{
-		newTaskStatusUpdate(taskSeed, a2a.TaskStateWorking, "Working..."),
-		a2a.NewArtifactEvent(taskSeed, a2a.NewTextPart("result")),
-		newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!"),
-	}, nil)
-	handler := NewHandler(executor, WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, taskSeed)))
+	completed := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
+	handler := NewHandler(newEventReplayAgent([]a2a.Event{completed}, nil), WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, taskSeed)))
 	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
 
-	var got []a2a.TaskGeneration
-	for event, err := range handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}) {
-		if err != nil {
-			t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
-		}
-		switch v := event.(type) {
-		case *a2a.TaskStatusUpdateEvent:
-			got = append(got, v.Generation)
-		case *a2a.TaskArtifactUpdateEvent:
-			got = append(got, v.Generation)
-		}
+	events, err := collectEvents(handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}))
+	if err != nil {
+		t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
 	}
 
-	if diff := cmp.Diff([]a2a.TaskGeneration{1, 2, 3}, got); diff != "" {
-		t.Fatalf("handler.SendStreamingMessage() wrong event generations (-want +got) diff = %s", diff)
+	wantEvent := *completed
+	wantEvent.Generation, wantEvent.Timestamp = 2, &a2a.Timestamp{Time: *completed.Status.Timestamp}
+	if diff := cmp.Diff([]a2a.Event{&wantEvent}, events); diff != "" {
+		t.Fatalf("handler.SendStreamingMessage() wrong events (-want +got) diff = %s", diff)
 	}
 }
 
@@ -3164,10 +3248,6 @@ func newTaskWithStatus(task a2a.TaskInfoProvider, state a2a.TaskState, msg strin
 	return &a2a.Task{ID: info.TaskID, ContextID: info.ContextID, Status: status}
 }
 
-func newTaskWithMeta(task a2a.TaskInfoProvider, meta map[string]any) *a2a.Task {
-	return &a2a.Task{ID: task.TaskInfo().TaskID, ContextID: task.TaskInfo().ContextID, Metadata: meta}
-}
-
 func newArtifactEvent(task a2a.TaskInfoProvider, aid a2a.ArtifactID, parts ...*a2a.Part) *a2a.TaskArtifactUpdateEvent {
 	ev := a2a.NewArtifactEvent(task, parts...)
 	ev.Artifact.ID = aid
@@ -3227,7 +3307,7 @@ func TestLoadExecutionContext_EmptyTaskIDWithRetry(t *testing.T) {
 	}
 }
 
-func TestLoadExecutionContext_HistoryUpdateConcurrentModification(t *testing.T) {
+func TestCreateExecutor_HistoryUpdateConcurrentModification(t *testing.T) {
 	t.Parallel()
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
 	store := testutil.NewTestTaskStore().WithTasks(t, task)
@@ -3237,9 +3317,9 @@ func TestLoadExecutionContext_HistoryUpdateConcurrentModification(t *testing.T) 
 	f := &factory{taskStore: store, materializer: defaultMaterializer}
 
 	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("work"))
-	_, err := f.loadExecutionContext(t.Context(), task.ID, &a2a.SendMessageRequest{Message: msg})
+	_, _, _, err := f.CreateExecutor(t.Context(), task.ID, &a2a.SendMessageRequest{Message: msg})
 	if !errors.Is(err, taskstore.ErrConcurrentModification) {
-		t.Fatalf("loadExecutionContext() error = %v, want %v", err, taskstore.ErrConcurrentModification)
+		t.Fatalf("CreateExecutor() error = %v, want %v", err, taskstore.ErrConcurrentModification)
 	}
 }
 

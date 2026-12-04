@@ -26,7 +26,8 @@ import (
 
 // ApplyUpdate returns a new [a2a.Task] produced by applying the event to the provided task.
 // An [a2a.Message] is appended to the task history and must have [a2a.MessageRoleUser] role.
-// Status updates which carry a generation are recorded on the task timeline. Status and artifact updates which carry
+// The message of an [a2a.TaskMessageUpdateEvent] is appended to the history the same way.
+// Status and message updates which carry a generation are recorded on the task timeline. Updates which carry
 // a generation set the task generation and updatedAt.
 // The input task is never modified, the output task does not share any mutable structs with inputs.
 func ApplyUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
@@ -35,7 +36,8 @@ func ApplyUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 
 // ApplyShallowUpdate returns a new [a2a.Task] produced by applying the event to the provided task.
 // An [a2a.Message] is appended to the task history and must have [a2a.MessageRoleUser] role.
-// Status updates which carry a generation are recorded on the task timeline. Status and artifact updates which carry
+// The message of an [a2a.TaskMessageUpdateEvent] is appended to the history the same way.
+// Status and message updates which carry a generation are recorded on the task timeline. Updates which carry
 // a generation set the task generation and updatedAt.
 // The input task is never modified. The output task shares mutable structs with inputs.
 func ApplyShallowUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
@@ -50,6 +52,10 @@ func ApplyShallowUpdate(task *a2a.Task, event a2a.Event) (*a2a.Task, error) {
 		return &shallow, nil
 	case *a2a.Message:
 		return applyShallowHistoryUpdate(task, v), nil
+	case *a2a.TaskMessageUpdateEvent:
+		res := applyShallowHistoryUpdate(task, v.Message)
+		recordTimelineEntry(res, &a2a.TimelineEntry{Message: v.Message, Generation: v.Generation, Timestamp: v.Timestamp})
+		return res, nil
 	case *a2a.TaskArtifactUpdateEvent:
 		return applyShallowArtifactUpdate(task, v)
 	case *a2a.TaskStatusUpdateEvent:
@@ -149,16 +155,22 @@ func applyShallowStatusUpdate(src *a2a.Task, event *a2a.TaskStatusUpdateEvent) *
 		maps.Copy(task.Metadata, event.Metadata)
 	}
 	task.Status = event.Status
-	// Events without a generation were not assigned one by the server, so they don't produce timeline entries.
-	if event.Generation != 0 {
-		task.Generation = event.Generation
-		if event.Timestamp != nil {
-			task.UpdatedAt = event.Timestamp
-		}
-		status := event.Status
-		task.Timeline = append(slices.Clone(src.Timeline), &a2a.TimelineEntry{Status: &status, Generation: event.Generation, Timestamp: event.Timestamp})
-	}
+	status := event.Status
+	recordTimelineEntry(&task, &a2a.TimelineEntry{Status: &status, Generation: event.Generation, Timestamp: event.Timestamp})
 	return &task
+}
+
+// recordTimelineEntry appends the entry to the task timeline and sets the task generation and updatedAt from it.
+// Events without a generation were not assigned one by the server, so they don't produce timeline entries.
+func recordTimelineEntry(task *a2a.Task, entry *a2a.TimelineEntry) {
+	if entry.Generation == 0 {
+		return
+	}
+	task.Generation = entry.Generation
+	if entry.Timestamp != nil {
+		task.UpdatedAt = entry.Timestamp
+	}
+	task.Timeline = append(slices.Clone(task.Timeline), entry)
 }
 
 func applyShallowHistoryUpdate(src *a2a.Task, msg *a2a.Message) *a2a.Task {
@@ -184,6 +196,9 @@ func validateUpdate(task *a2a.Task, event a2a.Event) error {
 	msg, isMsg := event.(*a2a.Message)
 	if isMsg && msg.Role != a2a.MessageRoleUser {
 		return fmt.Errorf("only user messages can be applied to the task state, got %q", msg.Role)
+	}
+	if v, ok := event.(*a2a.TaskMessageUpdateEvent); ok && (v.Message == nil || v.Message.Role != a2a.MessageRoleUser) {
+		return fmt.Errorf("only user messages can be applied to the task state")
 	}
 	if task.Status.State.Terminal() {
 		return fmt.Errorf("%q task state updates are not allowed", task.Status.State)

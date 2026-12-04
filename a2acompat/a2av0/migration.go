@@ -85,6 +85,9 @@ func (s *srvInterceptorAdapter) Before(ctx context.Context, callCtx *a2asrv.Call
 }
 
 func (s *srvInterceptorAdapter) After(ctx context.Context, callCtx *a2asrv.CallContext, resp *a2asrv.Response) error {
+	if _, ok := resp.Payload.(*a2a.TaskMessageUpdateEvent); ok {
+		return nil // no legacy equivalent
+	}
 	_, legacyCallCtx := toLegacyCallContext(ctx, callCtx)
 	legacyResp, err := toLegacyResponse(resp)
 	if err != nil {
@@ -143,6 +146,9 @@ func (s *clientInterceptorAdapter) Before(ctx context.Context, req *a2aclient.Re
 }
 
 func (s *clientInterceptorAdapter) After(ctx context.Context, resp *a2aclient.Response) error {
+	if _, ok := resp.Payload.(*a2a.TaskMessageUpdateEvent); ok {
+		return nil // no legacy equivalent
+	}
 	legacyResp, err := toLegacyClientResponse(resp)
 	if err != nil {
 		return err
@@ -232,7 +238,11 @@ func (s *taskStoreAdapter) Create(ctx context.Context, task *a2a.Task) (taskstor
 
 func (s *taskStoreAdapter) Update(ctx context.Context, update *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
 	legacyTask := FromV1Task(update.Task)
-	legacyEvent, err := FromV1Event(update.Event)
+	event := update.Event
+	if v, ok := event.(*a2a.TaskMessageUpdateEvent); ok {
+		event = v.Message // legacy stores receive the appended message
+	}
+	legacyEvent, err := FromV1Event(event)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}

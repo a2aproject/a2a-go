@@ -21,6 +21,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/godebug"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 )
 
@@ -43,6 +44,8 @@ type Manager struct {
 	state a2a.TaskState
 	// version is the last known stored version.
 	version taskstore.TaskVersion
+	// processed is set once the first agent event was processed.
+	processed bool
 }
 
 // NewManager is a [Manager] constructor function. The request is the client message which started the execution,
@@ -84,10 +87,19 @@ func (mgr *Manager) SetTaskFailed(ctx context.Context) error {
 	return err
 }
 
+// AppendMessage records a client message on the task. It returns the [a2a.TaskMessageUpdateEvent] to deliver
+// to subscribers.
+func (mgr *Manager) AppendMessage(ctx context.Context, msg *a2a.Message) (a2a.Event, taskstore.TaskVersion, error) {
+	return mgr.apply(ctx, a2a.NewMessageUpdateEvent(mgr.taskInfo, msg))
+}
+
 // Process validates the event associated with the managed [a2a.Task] and integrates the new state into it.
 // It returns the event to deliver to subscribers. For task mutations it is a copy of the event carrying the
 // task generation and time of the mutation.
 func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (a2a.Event, taskstore.TaskVersion, error) {
+	first := !mgr.processed
+	mgr.processed = true
+
 	if _, ok := event.(*a2a.Message); ok {
 		if mgr.tracked != nil {
 			return nil, taskstore.TaskVersionMissing, fmt.Errorf("message not allowed after task was stored: %w", a2a.ErrInvalidAgentResponse)
@@ -110,6 +122,9 @@ func (mgr *Manager) Process(ctx context.Context, event a2a.Event) (a2a.Event, ta
 		}
 		if mgr.tracked == nil {
 			return mgr.create(ctx, v)
+		}
+		if !first && godebug.Value("midstreamtask") != "1" {
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("task is only allowed as the first event: %w", a2a.ErrInvalidAgentResponse)
 		}
 		return mgr.apply(ctx, event)
 	}
@@ -188,7 +203,11 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	prevTask := mgr.tracked
 	gen := prevTask.Generation + 1
 	event, updatedAt := recordMutation(event, gen, prevTask)
-	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, event)
+	update := event
+	if v, ok := event.(*a2a.TaskMessageUpdateEvent); ok && LegacyMessageUpdate() {
+		update = v.Message
+	}
+	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, update)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
 	}
@@ -202,7 +221,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 
 	version, err := mgr.store.Update(ctx, &taskstore.UpdateRequest{
 		Task:        task,
-		Event:       event,
+		Event:       update,
 		PrevTask:    prevTask,
 		PrevVersion: mgr.version,
 	})
@@ -220,6 +239,12 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	mgr.track(task, version, state)
 
 	return event, version, nil
+}
+
+// LegacyMessageUpdate reports whether A2AGODEBUG=messageupdateevent=0 restores the behavior of earlier SDK versions,
+// where a client message appended to a task is stored as an [a2a.Message] and is not sent to subscribers.
+func LegacyMessageUpdate() bool {
+	return godebug.Value("messageupdateevent") == "0"
 }
 
 func (mgr *Manager) track(t *a2a.Task, v taskstore.TaskVersion, state a2a.TaskState) {
