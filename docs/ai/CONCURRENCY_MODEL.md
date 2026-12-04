@@ -71,6 +71,8 @@ There are two subscription types:
 
 **`remoteSubscription`** (used by `distributedManager`): similar but always starts with a task snapshot from the store and has **no promise fallback** since the execution may be on a different node. On queue read errors, it returns the error directly.
 
+`GetTask` with `CurrentGeneration` long-polls through `Resubscribe`: it stops at the first event with a newer generation (or on timeout) and reloads the task from the store. In local mode a task without an active execution returns immediately.
+
 ## Local Mode
 
 Default mode when `WithClusterMode` is not passed. The `localManager` (internal/taskexec/local_manager.go) coordinates execution and cancellation within a single process. It tracks active executions and cancelations in mutex-protected maps and enforces rules like rejecting concurrent executions for the same TaskID and coalescing duplicate cancel calls.
