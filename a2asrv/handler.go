@@ -310,7 +310,8 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		return nil, fmt.Errorf("missing TaskID: %w", a2a.ErrInvalidParams)
 	}
 
-	storedTask, err := taskstore.GetView(ctx, h.taskStore, taskID, req.View)
+	view := taskViewFor(ctx, req.View)
+	storedTask, err := taskstore.GetView(ctx, h.taskStore, taskID, view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get task: %w", err)
 	}
@@ -325,7 +326,7 @@ func (h *defaultRequestHandler) GetTask(ctx context.Context, req *a2a.GetTaskReq
 		}
 	}
 
-	return applyTaskView(trimTaskHistory(storedTask.Task, req.HistoryLength), req.View), nil
+	return applyTaskView(trimTaskHistory(storedTask.Task, req.HistoryLength), view), nil
 }
 
 func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) {
@@ -364,10 +365,11 @@ func eventGeneration(event a2a.Event) a2a.TaskGeneration {
 
 // ListTasks implements RequestHandler.
 func (h *defaultRequestHandler) ListTasks(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	hasView := req.View == a2a.TaskViewFull || req.View == a2a.TaskViewSummary
 	storeReq := *req
+	storeReq.View = taskViewFor(ctx, req.View)
+	hasView := storeReq.View == a2a.TaskViewFull || storeReq.View == a2a.TaskViewSummary
 	if hasView {
-		storeReq.IncludeArtifacts = req.View == a2a.TaskViewFull
+		storeReq.IncludeArtifacts = storeReq.View == a2a.TaskViewFull
 	}
 	listResponse, err := h.taskStore.List(ctx, &storeReq)
 	if err != nil {
@@ -375,7 +377,7 @@ func (h *defaultRequestHandler) ListTasks(ctx context.Context, req *a2a.ListTask
 	}
 	for i, task := range listResponse.Tasks {
 		if hasView {
-			listResponse.Tasks[i] = applyTaskView(task, req.View)
+			listResponse.Tasks[i] = applyTaskView(task, storeReq.View)
 			continue
 		}
 		withoutTimeline := *task
@@ -405,7 +407,7 @@ func (h *defaultRequestHandler) SendMessage(ctx context.Context, req *a2a.SendMe
 		return nil, err
 	}
 	if task, ok := result.(*a2a.Task); ok && req.Config != nil {
-		return applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), req.Config.TaskView), nil
+		return applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), taskViewFor(ctx, req.Config.TaskView)), nil
 	}
 	return result, nil
 }
@@ -421,7 +423,7 @@ func (h *defaultRequestHandler) SendStreamingMessage(ctx context.Context, req *a
 
 		for ev, err := range subscription.Events(ctx) {
 			if task, ok := ev.(*a2a.Task); ok && req.Config != nil {
-				ev = applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), req.Config.TaskView)
+				ev = applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), taskViewFor(ctx, req.Config.TaskView))
 			}
 			if !yield(ev, err) {
 				return
@@ -671,6 +673,14 @@ func trimTaskHistory(task *a2a.Task, historyLength *int) *a2a.Task {
 		trimmed.History = task.History[len(task.History)-hl:]
 	}
 	return &trimmed
+}
+
+// taskViewFor ignores the 1.1-only view for callers below 1.1.
+func taskViewFor(ctx context.Context, view a2a.TaskView) a2a.TaskView {
+	if !callerSupports11(ctx) {
+		return a2a.TaskViewUnspecified
+	}
+	return view
 }
 
 func applyTaskView(task *a2a.Task, view a2a.TaskView) *a2a.Task {
