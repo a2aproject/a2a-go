@@ -19,6 +19,8 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
+	"github.com/a2aproject/a2a-go/v2/internal/grpcutil"
+	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -267,10 +269,47 @@ func ToProtoStreamResponse(event a2a.Event) (*a2apb.StreamResponse, error) {
 				Generation: int64(e.Generation),
 				Timestamp:  toProtoTimestamp(e.Timestamp),
 			}}
+	case *a2a.StreamError:
+		metadata, err := toProtoMap(e.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		resp.Payload = &a2apb.StreamResponse_Error{Error: &a2apb.StreamError{
+			TaskId:      string(e.TaskID),
+			Code:        rpccode.Code(grpcutil.CodeFromError(e.Err)).String(),
+			Message:     e.Message,
+			ReferenceId: e.ReferenceID,
+			Metadata:    metadata,
+		}}
 	default:
 		return nil, fmt.Errorf("unsupported Event type: %T", event)
 	}
 	return resp, nil
+}
+
+// ToProtoStreamRequest converts a [a2a.StreamRequest] to a [a2apb.StreamRequest].
+func ToProtoStreamRequest(req *a2a.StreamRequest) (*a2apb.StreamRequest, error) {
+	if req == nil {
+		return nil, nil
+	}
+	result := &a2apb.StreamRequest{Tenant: req.Tenant}
+	switch {
+	case req.Request != nil && req.Subscribe != nil:
+		return nil, fmt.Errorf("stream request must have exactly one payload")
+	case req.Request != nil:
+		pReq, err := ToProtoSendMessageRequest(req.Request)
+		if err != nil {
+			return nil, err
+		}
+		result.Payload = &a2apb.StreamRequest_Request{Request: pReq}
+	case req.Subscribe != nil:
+		pReq, err := ToProtoSubscribeToTaskRequest(req.Subscribe)
+		if err != nil {
+			return nil, err
+		}
+		result.Payload = &a2apb.StreamRequest_Subscribe{Subscribe: pReq}
+	}
+	return result, nil
 }
 
 func toProtoMessage(msg *a2a.Message) (*a2apb.Message, error) {

@@ -82,6 +82,9 @@ var (
 	// ErrTaskGenerationMismatch indicates that a conditional write failed because the task's
 	// current generation did not match the expected value.
 	ErrTaskGenerationMismatch = errors.New("task generation mismatch")
+
+	// ErrUnavailable indicates that the agent can't accept the request at the moment and the caller may retry.
+	ErrUnavailable = errors.New("unavailable")
 )
 
 // ErrorReason returns the reason string for an error.
@@ -113,6 +116,7 @@ var errorReason = map[error]string{
 	ErrUnauthenticated:              "UNAUTHENTICATED",
 	ErrUnauthorized:                 "UNAUTHORIZED",
 	ErrTaskGenerationMismatch:       "TASK_GENERATION_MISMATCH",
+	ErrUnavailable:                  "UNAVAILABLE",
 }
 
 // Error provides control over the message and details returned to clients.
