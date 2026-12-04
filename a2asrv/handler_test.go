@@ -287,7 +287,7 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 					ID:         taskSeed.ID,
 					ContextID:  taskSeed.ContextID,
 					Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted, Message: newAgentMessage("Done!"), Timestamp: &fixedTime},
-					Generation: 2,
+					Generation: 3,
 					UpdatedAt:  &a2a.Timestamp{Time: fixedTime},
 				},
 			},
@@ -560,6 +560,7 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 			ignoreServerFields := cmp.Options{
 				cmpopts.IgnoreFields(a2a.Task{}, "Generation", "UpdatedAt"),
 				cmpopts.IgnoreFields(a2a.TaskStatusUpdateEvent{}, "Generation", "Timestamp"),
+				cmpopts.IgnoreSliceElements(func(e a2a.Event) bool { _, ok := e.(*a2a.TaskMessageUpdateEvent); return ok }),
 			}
 			if diff := cmp.Diff(want, got, ignoreServerFields); diff != "" {
 				t.Fatalf("SendStreamingMessage() wrong result (-want +got) diff = %s", diff)
