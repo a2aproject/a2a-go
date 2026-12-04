@@ -22,7 +22,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/a2aproject/a2a-go/v2/internal/grpcutil"
-	"google.golang.org/genproto/googleapis/rpc/code"
+	rpccode "google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/grpc/codes"
 	structpb "google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -427,7 +427,7 @@ func FromProtoStreamResponse(resp *a2apb.StreamResponse) (a2a.Event, error) {
 	case *a2apb.StreamResponse_Error:
 		return &a2a.StreamError{
 			TaskID:      a2a.TaskID(p.Error.GetTaskId()),
-			Err:         grpcutil.ErrorFromCode(codes.Code(code.Code_value[p.Error.GetCode()])),
+			Err:         grpcutil.ErrorFromCode(codes.Code(rpccode.Code_value[p.Error.GetCode()])),
 			Message:     p.Error.GetMessage(),
 			ReferenceID: p.Error.GetReferenceId(),
 			Metadata:    fromProtoMap(p.Error.GetMetadata()),
