@@ -38,7 +38,7 @@ import (
 // The provided [ExecutorContext] should be used as a [a2a.TaskInfoProvider] argument
 // for [a2a.Event]-s constructor functions, for example:
 //
-//	a2a.NewSubmittedTask(execCtx, a2a.TaskStateSubmitted, nil)
+//	a2a.NewSubmittedTask(execCtx, nil)
 //	a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil)
 //	a2a.NewArtifactEvent(execCtx, parts...)
 //	a2a.NewArtifactUpdateEvent(execCtx, artifactID, parts...)
@@ -47,7 +47,8 @@ import (
 // A2A server stops processing events after one of these events:
 //   - An [a2a.Message] with any payload.
 //   - An [a2a.Task] or [a2a.TaskStatusUpdateEvent] with a [a2a.TaskState.Terminal] equal to true.
-//   - An [a2a.Task] or [a2a.TaskStatusUpdateEvent] in [a2a.TaskStateInputRequired] state.
+//
+// Execution also ends when Execute returns, which is expected after an [a2a.TaskStateInputRequired] event.
 //
 // In general, the executor should not emit an error after the first event was emitted,
 // but an [a2a.TaskStatusUpdateEvent] with a failed state.
@@ -57,7 +58,7 @@ import (
 //	func Execute(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
 //		return func(yield func(a2a.Event, error) bool) {
 //			if execCtx.StoredTask == nil {
-//				if !yield(a2a.NewSubmittedTask(execCtx, a2a.TaskStateSubmitted, nil), nil) {
+//				if !yield(a2a.NewSubmittedTask(execCtx, nil), nil) {
 //					return
 //				}
 //			}
@@ -521,7 +522,7 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 		return p.setTaskFailed(ctx, err)
 	}
 
-	if !a2aevent.IsFinal(event) {
+	if !a2aevent.IsTerminal(event) {
 		return &taskexec.ProcessorResult{TaskVersion: version, EventOverride: emitted}, nil
 	}
 	result, err := p.loadResult(ctx)
@@ -535,6 +536,14 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 // ProcessError implements taskexec.ProcessError interface method.
 // Here we can try handling producer or queue error by moving the task to failed state and making it the execution result.
 func (p *processor) ProcessError(ctx context.Context, cause error) (a2a.SendMessageResult, error) {
+	if errors.Is(cause, eventpipe.ErrPipeClosed) {
+		result, err := p.loadResult(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("load result: %w: %w", err, cause)
+		}
+		return result.ExecutionResult, nil
+	}
+
 	if err := p.updateManager.SetTaskFailed(ctx); err != nil {
 		return nil, fmt.Errorf("set failed: %w: %w", err, cause)
 	}

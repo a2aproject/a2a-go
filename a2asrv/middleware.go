@@ -17,6 +17,7 @@ package a2asrv
 import (
 	"context"
 	"iter"
+	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
@@ -45,6 +46,7 @@ type CallContext struct {
 	method              string
 	svcParams           *ServiceParams
 	activatedExtensions []string
+	extensionsMu        sync.RWMutex
 
 	// User can be set by authentication middleware to provide information about
 	// the user who initiated the request.

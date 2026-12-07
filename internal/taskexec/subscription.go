@@ -104,7 +104,7 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 			if !yield(event, nil) {
 				return
 			}
-			if a2aevent.IsFinal(event) {
+			if a2aevent.IsTerminal(event) {
 				return
 			}
 		}
@@ -112,7 +112,9 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 		// execution might not report the terminal event in case execution context.Context was canceled which
 		// might happen if event producer panics.
 		log.Debug(ctx, "subscription waiting for execution promise")
-		yield(s.execution.result.wait(ctx))
+		if result, err := s.execution.result.wait(ctx); err != nil || a2aevent.IsTerminal(result) {
+			yield(result, err)
+		}
 	}
 }
 
@@ -122,8 +124,11 @@ type remoteSubscription struct {
 	queue    eventqueue.Reader
 	consumed bool
 
-	cancel            bool
-	cancelFromVersion taskstore.TaskVersion
+	// skipActiveSnapshot is set for subscriptions to a request on an existing task. A non-terminal task snapshot is not
+	// emitted, because it can be the task state from before the request, and events up to fromVersion are skipped.
+	skipActiveSnapshot bool
+	fromVersion        taskstore.TaskVersion
+	followUp           bool
 }
 
 var _ Subscription = (*remoteSubscription)(nil)
@@ -137,7 +142,22 @@ func newRemoteSubscription(queue eventqueue.Reader, store taskstore.Store, tid a
 // fromVersion must be loaded before the cancel request is written, so that a refusal persisted by a fast worker
 // before the snapshot is loaded is not skipped.
 func newRemoteCancelSubscription(queue eventqueue.Reader, store taskstore.Store, tid a2a.TaskID, fromVersion taskstore.TaskVersion) *remoteSubscription {
-	return &remoteSubscription{tid: tid, queue: queue, store: store, cancel: true, cancelFromVersion: fromVersion}
+	return &remoteSubscription{tid: tid, queue: queue, store: store, skipActiveSnapshot: true, fromVersion: fromVersion}
+}
+
+// newRemoteFollowUpSubscription creates a subscription to the events of a follow-up message. fromVersion must be loaded
+// before the message is written, so that events persisted by a fast worker are not skipped if [SkipActiveSnapshot] is used.
+func newRemoteFollowUpSubscription(queue eventqueue.Reader, store taskstore.Store, tid a2a.TaskID, fromVersion taskstore.TaskVersion) *remoteSubscription {
+	return &remoteSubscription{tid: tid, queue: queue, store: store, fromVersion: fromVersion, followUp: true}
+}
+
+// SkipActiveSnapshot makes a subscription to a follow-up message in cluster mode skip a non-terminal task snapshot,
+// which is the task state from before the message. Callers which wait for the result of the message use it, so that
+// they don't take that state for the result.
+func SkipActiveSnapshot(sub Subscription) {
+	if s, ok := sub.(*remoteSubscription); ok && s.followUp {
+		s.skipActiveSnapshot = true
+	}
 }
 
 func (s *remoteSubscription) TaskID() a2a.TaskID {
@@ -172,15 +192,15 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 		if storedTask != nil {
 			task := storedTask.Task
 			terminal := task.Status.State.Terminal()
-			if !s.cancel || terminal {
+			if !s.skipActiveSnapshot || terminal {
 				if !yield(task, nil) || terminal {
 					return
 				}
 			}
 			snapshotVersion = storedTask.Version
 		}
-		if s.cancel {
-			snapshotVersion = s.cancelFromVersion
+		if s.skipActiveSnapshot {
+			snapshotVersion = s.fromVersion
 		}
 
 		for {

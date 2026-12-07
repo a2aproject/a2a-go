@@ -132,6 +132,17 @@ func TestRequestHandler_SendMessage(t *testing.T) {
 				},
 			},
 			{
+				name:        "agent returns in a non-terminal state",
+				input:       &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Syn")},
+				agentEvents: []a2a.Event{newTaskStatusUpdate(taskSeed, a2a.TaskStateWorking, "Working...")},
+				wantResult: &a2a.Task{
+					ID:        taskSeed.ID,
+					ContextID: taskSeed.ContextID,
+					Status:    a2a.TaskStatus{State: a2a.TaskStateWorking, Message: newAgentMessage("Working..."), Timestamp: &fixedTime},
+					History:   []*a2a.Message{newUserMessage(taskSeed, "Syn")},
+				},
+			},
+			{
 				name:  "input-required task status update",
 				input: &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Syn")},
 				agentEvents: []a2a.Event{
@@ -702,6 +713,10 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 			ctx := t.Context()
 			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
 			executor, waitingChan := createExecutor(tt.agentEvents)
+			cleanedUp := make(chan struct{})
+			executor.CleanupFn = func(context.Context, a2a.SendMessageResult, error) {
+				close(cleanedUp)
+			}
 			if tt.blocking {
 				close(waitingChan)
 			}
@@ -711,6 +726,7 @@ func TestRequestHandler_SendMessage_NonBlocking(t *testing.T) {
 			if !tt.blocking {
 				close(waitingChan)
 			}
+			<-cleanedUp
 			if gotErr != nil {
 				t.Errorf("SendMessage() error = %v, wantErr nil", gotErr)
 				return
@@ -793,6 +809,28 @@ func TestRequestHandler_SendMessageStreaming_AuthRequired(t *testing.T) {
 		}
 	} else {
 		t.Fatalf("SendStreamingMessage() = %v, want a2a.TaskStatusUpdateEvent", lastEvent)
+	}
+}
+
+func TestRequestHandler_SendMessageStreaming_InputRequiredKeepsStreamOpen(t *testing.T) {
+	t.Parallel()
+	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+	events := []a2a.Event{
+		newTaskStatusUpdate(taskSeed, a2a.TaskStateInputRequired, "need input"),
+		newTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "done"),
+	}
+	handler := NewHandler(newEventReplayAgent(events, nil), WithTaskStore(store))
+
+	var got []a2a.Event
+	for event, err := range handler.SendStreamingMessage(t.Context(), &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "work")}) {
+		if err != nil {
+			t.Fatalf("SendStreamingMessage() error = %v, want nil", err)
+		}
+		got = append(got, event)
+	}
+	if diff := cmp.Diff(events, got); diff != "" {
+		t.Fatalf("SendStreamingMessage() wrong result (-want +got) diff = %s", diff)
 	}
 }
 
@@ -1371,11 +1409,17 @@ func TestRequestHandler_SendMessage_QueueReadFails(t *testing.T) {
 	wantErr := errors.New("Read() failed")
 	queue := testutil.NewTestEventQueue().SetReadOverride(nil, wantErr)
 	qm := testutil.NewTestQueueManager().SetQueue(queue)
-	handler := newTestHandler(WithEventQueueManager(qm))
+	cleanedUp := make(chan struct{})
+	executor := newEventReplayAgent([]a2a.Event{newAgentMessage("ok")}, nil)
+	executor.CleanupFn = func(context.Context, a2a.SendMessageResult, error) {
+		close(cleanedUp)
+	}
+	handler := NewHandler(executor, WithEventQueueManager(qm))
 
 	result, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{
 		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Work")),
 	})
+	<-cleanedUp
 	if result != nil || !errors.Is(err, wantErr) {
 		t.Fatalf("handler.SendMessage() = (%v, %v), want error %v", result, err, wantErr)
 	}
@@ -1445,7 +1489,7 @@ func TestRequestHandler_OnSendMessage_NoTaskCreated(t *testing.T) {
 			var opts []RequestHandlerOption
 			if clusterMode {
 				opts = append(opts, WithClusterMode(ClusterConfig{
-					QueueManager: testutil.NewTestQueueManager(),
+					QueueManager: newCleanableQueueManager(t),
 					WorkQueue:    testutil.NewInMemoryWorkQueue(),
 					TaskStore:    mockStore,
 				}))
@@ -1479,6 +1523,37 @@ func TestRequestHandler_OnSendMessage_NoTaskCreated(t *testing.T) {
 				t.Fatalf("OnSendMessage() TaskStore.Save called %d times, want 0", savedCalled)
 			}
 		})
+	}
+}
+
+func TestRequestHandler_SendMessage_FollowUpToInterruptedTask(t *testing.T) {
+	t.Parallel()
+	for _, state := range []a2a.TaskState{a2a.TaskStateInputRequired, a2a.TaskStateAuthRequired} {
+		for _, clusterMode := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cluster=%v", state, clusterMode), func(t *testing.T) {
+				t.Parallel()
+				taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: state}}
+				store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+				executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")}, nil)
+				opts := []RequestHandlerOption{WithTaskStore(store)}
+				if clusterMode {
+					opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{
+						QueueManager: newCleanableQueueManager(t),
+						WorkQueue:    testutil.NewInMemoryWorkQueue(),
+						TaskStore:    store,
+					})}
+				}
+				handler := NewHandler(executor, opts...)
+
+				result, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "follow-up")})
+				if err != nil {
+					t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+				}
+				if task, ok := result.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateCompleted {
+					t.Fatalf("handler.SendMessage() = %v, want a completed task", result)
+				}
+			})
+		}
 	}
 }
 
@@ -2028,13 +2103,16 @@ func TestRequestHandler_ResubscribeToTask_Success(t *testing.T) {
 		}
 	}
 
+	sendDone := make(chan struct{})
 	go func() {
+		defer close(sendDone)
 		var once sync.Once
 		for range handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: userMsg}) {
 			once.Do(func() { close(firstEventConsumed) })
 			// Events have to be consumed to prevent a deadlock.
 		}
 	}()
+	t.Cleanup(func() { <-sendDone })
 
 	<-firstEventConsumed
 
@@ -2097,6 +2175,49 @@ func TestRequestHandler_CancelTask_AgentCancelFails(t *testing.T) {
 	result, err := handler.CancelTask(ctx, &a2a.CancelTaskRequest{ID: taskToCancel.ID})
 	if result != nil || err.Error() != wantErr.Error() {
 		t.Fatalf("CancelTask() error = %v, wantErr %v", err, wantErr)
+	}
+}
+
+func TestRequestHandler_CancelTask_AgentReturnsInNonTerminalState(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name   string
+		events func(execCtx *ExecutorContext) []a2a.Event
+	}{
+		{
+			name: "input-required",
+			events: func(execCtx *ExecutorContext) []a2a.Event {
+				return []a2a.Event{a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil)}
+			},
+		},
+		{
+			name:   "no events",
+			events: func(*ExecutorContext) []a2a.Event { return nil },
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			taskToCancel := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+			store := testutil.NewTestTaskStore().WithTasks(t, taskToCancel)
+			executor := &mockAgentExecutor{
+				CancelFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					return func(yield func(a2a.Event, error) bool) {
+						for _, event := range tc.events(execCtx) {
+							if !yield(event, nil) {
+								return
+							}
+						}
+					}
+				},
+			}
+			handler := NewHandler(executor, WithTaskStore(store))
+
+			_, err := handler.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: taskToCancel.ID})
+			if !errors.Is(err, a2a.ErrTaskNotCancelable) {
+				t.Fatalf("CancelTask() error = %v, want %v", err, a2a.ErrTaskNotCancelable)
+			}
+		})
 	}
 }
 

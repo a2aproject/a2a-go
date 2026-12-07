@@ -62,6 +62,38 @@ func mustGet(t *testing.T, store *InMemory, id a2a.TaskID) *a2a.Task {
 	return got.Task
 }
 
+func TestInMemoryTaskStore_SubmittedTask(t *testing.T) {
+	t.Parallel()
+	initialMessage := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))
+	for _, tc := range []struct {
+		name    string
+		message *a2a.Message
+		history []*a2a.Message
+	}{
+		{name: "without initial message"},
+		{name: "with initial message", message: initialMessage, history: []*a2a.Message{initialMessage}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := NewInMemory(nil)
+			task := a2a.NewSubmittedTask(a2a.TaskInfo{TaskID: "task-1", ContextID: "context-1"}, tc.message)
+			if _, err := store.Create(t.Context(), task); err != nil {
+				t.Fatalf("InMemory.Create() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(tc.history, task.History); diff != "" {
+				t.Fatalf("NewSubmittedTask() history wrong result (-want +got) diff = %s", diff)
+			}
+			got, err := store.Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatalf("InMemory.Get() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(task, got.Task); diff != "" {
+				t.Fatalf("InMemory.Get() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
 func TestInMemoryTaskStore_GetSaved(t *testing.T) {
 	store := NewInMemory(nil)
 
@@ -485,6 +517,63 @@ func TestInMemoryTaskStore_List_Pagination(t *testing.T) {
 				t.Fatalf("Unexpected number of calls: got = %v, want %v", actualCalls, tc.wantCalls)
 			}
 		})
+	}
+}
+
+func TestInMemoryTaskStore_List_PaginationTaskIDs(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		ids           []a2a.TaskID
+		sameTimestamp bool
+	}{
+		{name: "UUIDs", ids: []a2a.TaskID{a2a.NewTaskID(), a2a.NewTaskID(), a2a.NewTaskID()}},
+		{name: "prefixed IDs", ids: []a2a.TaskID{"job_alpha_01", "job_alpha_02", "job_alpha_03"}},
+		{name: "prefixed IDs at the same time", ids: []a2a.TaskID{"job_alpha_01", "job_alpha_02", "job_alpha_03"}, sameTimestamp: true},
+	}
+	for _, tc := range testCases {
+		for _, pageSize := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/page size %d", tc.name, pageSize), func(t *testing.T) {
+				t.Parallel()
+				timeProvider := newIncreasingTimeProvider(startTime)
+				if tc.sameTimestamp {
+					timeProvider = func() time.Time { return startTime }
+				}
+				store := NewInMemory(&InMemoryStoreConfig{Authenticator: getAuthInfo, TimeProvider: timeProvider})
+				for _, id := range tc.ids {
+					task := a2a.NewSubmittedTask(a2a.TaskInfo{TaskID: id, ContextID: "ctx"}, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("work")))
+					mustCreate(t, store, task)
+					if got := mustGet(t, store, id); got.ID != id {
+						t.Fatalf("store.Get() = %v, want %v", got.ID, id)
+					}
+				}
+
+				var got []a2a.TaskID
+				var token string
+				for range len(tc.ids) {
+					page, err := store.List(t.Context(), &a2a.ListTasksRequest{PageSize: pageSize, PageToken: token})
+					if err != nil {
+						t.Fatalf("store.List() error = %v, want nil", err)
+					}
+					for _, task := range page.Tasks {
+						got = append(got, task.ID)
+					}
+					token = page.NextPageToken
+					if token == "" {
+						break
+					}
+				}
+				if token != "" {
+					t.Fatalf("store.List() next token = %q, want empty after all tasks", token)
+				}
+				want := slices.Clone(tc.ids)
+				slices.Reverse(want)
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Fatalf("store.List() wrong result (-want +got) diff = %s", diff)
+				}
+			})
+		}
 	}
 }
 

@@ -481,6 +481,7 @@ type Task struct {
 
 // NewSubmittedTask is a utility for creating a Task in submitted state from the initial Message.
 // New values are generated for task and context id when they are missing.
+// A nil initialMessage leaves the task history empty.
 func NewSubmittedTask(infoProvider TaskInfoProvider, initialMessage *Message) *Task {
 	taskInfo := infoProvider.TaskInfo()
 	taskID := taskInfo.TaskID
@@ -491,12 +492,15 @@ func NewSubmittedTask(infoProvider TaskInfoProvider, initialMessage *Message) *T
 	if contextID == "" {
 		contextID = NewContextID()
 	}
-	return &Task{
+	task := &Task{
 		ID:        taskID,
 		ContextID: contextID,
 		Status:    TaskStatus{State: TaskStateSubmitted},
-		History:   []*Message{initialMessage},
 	}
+	if initialMessage != nil {
+		task.History = []*Message{initialMessage}
+	}
+	return task
 }
 
 // TaskStatus represents the status of a task at a specific point in time.

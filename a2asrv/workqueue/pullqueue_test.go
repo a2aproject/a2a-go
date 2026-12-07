@@ -53,6 +53,73 @@ func TestPullQueue_HandlerErrorReturnsMessage(t *testing.T) {
 	}
 }
 
+func TestPullQueue_ExecutionCancellationDoesNotPreventSettlement(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want msgResolution
+	}{
+		{name: "completed", want: msgResultCompleted},
+		{name: "malformed", err: ErrMalformedPayload, want: msgResultCompleted},
+		{name: "returned", err: context.Canceled, want: msgResultReturned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			msg := &contextAwareTestMessage{testMessage: newTestMsg(&Payload{Type: PayloadTypeExecute, TaskID: a2a.NewTaskID()})}
+			queue, shutdown := newTestQueue([]Message{msg})
+			var finishExecution context.CancelFunc
+			queue.config.BeforeExecutionCallback = func(ctx context.Context, _ Message) (context.Context, error) {
+				ctx = context.WithValue(ctx, settlementTestKey{}, tc.name)
+				ctx, finishExecution = context.WithCancel(ctx)
+				return ctx, nil
+			}
+			queue.RegisterHandler(HandlerConfig{}, func(context.Context, *Payload) (a2a.SendMessageResult, error) {
+				finishExecution()
+				return &a2a.Task{}, tc.err
+			})
+			<-shutdown
+			if msg.value != tc.name || !msg.hasDeadline {
+				t.Errorf("settlement context value = %v, has deadline = %t, want %q, true", msg.value, msg.hasDeadline, tc.name)
+			}
+			select {
+			case got := <-msg.resChan:
+				if got != tc.want {
+					t.Fatalf("message resolution = %q, want %q", got, tc.want)
+				}
+			default:
+				t.Fatalf("message was left unresolved, want %q", tc.want)
+			}
+		})
+	}
+}
+
+type settlementTestKey struct{}
+
+type contextAwareTestMessage struct {
+	*testMessage
+	value       any
+	hasDeadline bool
+}
+
+func (m *contextAwareTestMessage) Complete(ctx context.Context) error {
+	m.value = ctx.Value(settlementTestKey{})
+	_, m.hasDeadline = ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.testMessage.Complete(ctx)
+}
+
+func (m *contextAwareTestMessage) Return(ctx context.Context, cause error) error {
+	m.value = ctx.Value(settlementTestKey{})
+	_, m.hasDeadline = ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.testMessage.Return(ctx, cause)
+}
+
 func TestPullQueue_ErrQueueClosedStopsLoop(t *testing.T) {
 	t.Parallel()
 	queueShutdown := make(chan struct{})
