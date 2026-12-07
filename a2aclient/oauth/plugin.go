@@ -59,9 +59,10 @@ import (
 //     grant has its token refreshed and is repeated once with the new one, or
 //     fails with a [*SignInRequiredError] when the grant can't be refreshed; a
 //     call sent without a grant follows the challenge to the agent's Protected
-//     Resource Metadata (see [Manager.Discover]) and is repeated once with a
-//     stored grant for the requirement found, or fails with a
-//     [*SignInRequiredError] for it, or with the [*NoClientError] or
+//     Resource Metadata (see [Manager.Discover]), falling back to the agent
+//     card's oauth2 or openIdConnect scheme when the challenge yields none, and
+//     is repeated once with a stored grant for the requirement found, or fails
+//     with a [*SignInRequiredError] for it, or with the [*NoClientError] or
 //     [*AmbiguousClientError] discovery returned;
 //   - any other answer, a 401 without a Bearer challenge included, is returned
 //     as it is, since nothing says OAuth would help.
@@ -249,17 +250,34 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 	switch {
 	case errors.As(derr, &nc), errors.As(derr, &ac):
 		return nil, fmt.Errorf("%w: %w", derr, err)
-	case derr != nil:
-		log.Debug(ctx, "not using OAuth for an unauthenticated call", "url", redactURL(req.BaseURL), "error", derr)
-		return nil, err
-	case r == nil:
-		return nil, err
+	case derr != nil || r == nil:
+		if req.Card != nil {
+			cardReq, cerr := p.m.requirementForCard(ctx, req.Card, req.BaseURL)
+			switch {
+			case errors.As(cerr, &nc), errors.As(cerr, &ac):
+				return nil, fmt.Errorf("%w: %w", cerr, err)
+			case cerr == nil && cardReq != nil:
+				rc := *cardReq
+				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
+					rc.Scopes = normalizeScopes(slices.Concat(rc.Scopes, scopes))
+				}
+				r = &rc
+			}
+		}
+		if r == nil {
+			if derr != nil {
+				log.Debug(ctx, "not using OAuth for an unauthenticated call", "url", redactURL(req.BaseURL), "error", derr)
+			}
+			return nil, err
+		}
 	}
 	stored, gerr := p.m.grantForRequirement(ctx, r)
-	if gerr != nil {
+	switch {
+	case errors.As(gerr, &nc), errors.As(gerr, &ac):
+		return nil, fmt.Errorf("%w: %w", gerr, err)
+	case gerr != nil:
 		log.Info(ctx, "not using a stored OAuth grant for an unauthenticated call", "url", redactURL(req.BaseURL), "error", gerr)
-	}
-	if stored != nil {
+	case stored != nil:
 		return stored, nil
 	}
 	return nil, &SignInRequiredError{Requirement: r, Err: err}
