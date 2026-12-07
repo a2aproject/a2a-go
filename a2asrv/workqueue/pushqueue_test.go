@@ -105,3 +105,35 @@ func newStaticResultHandler(res a2a.SendMessageResult, err error) HandlerFn {
 		return res, err
 	}
 }
+
+func TestPushQueue_CancelAllowedWhenQuotaFull(t *testing.T) {
+	queue, pushMsg := NewPushQueue(nil)
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+
+	queue.RegisterHandler(
+		HandlerConfig{Limiter: limiter.ConcurrencyConfig{MaxExecutions: 1}},
+		func(ctx context.Context, p *Payload) (a2a.SendMessageResult, error) {
+			if p.Type == PayloadTypeExecute {
+				close(execStarted)
+				<-releaseExec
+			}
+			return nil, nil
+		},
+	)
+
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := pushMsg(t.Context(), &Payload{Type: PayloadTypeExecute, TaskID: "t1"})
+		execDone <- err
+	}()
+	<-execStarted
+
+	if _, err := pushMsg(t.Context(), &Payload{Type: PayloadTypeCancel, TaskID: "t1"}); err != nil {
+		t.Fatalf("cancel pushMsg() error = %v, want nil", err)
+	}
+	close(releaseExec)
+	if err := <-execDone; err != nil {
+		t.Fatalf("execute pushMsg() error = %v", err)
+	}
+}
