@@ -1,0 +1,279 @@
+// Copyright 2026 The A2A Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package oauth
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2aclient/oauth/oauthtest"
+	"github.com/google/go-cmp/cmp"
+)
+
+func TestRegistrationAuthParamsValidation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		params  map[string]string
+		wantErr string
+	}{
+		{name: "valid provider params", params: map[string]string{"access_type": "offline", "prompt": "select_account"}},
+		{name: "empty key rejected", params: map[string]string{"": "v"}, wantErr: "empty parameter name"},
+		{name: "reserved client_id rejected", params: map[string]string{"client_id": "x"}, wantErr: "reserved parameter"},
+		{name: "reserved nonce rejected case-insensitively", params: map[string]string{"NONCE": "x"}, wantErr: "reserved parameter"},
+		{name: "reserved state rejected", params: map[string]string{"state": "x"}, wantErr: "reserved parameter"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := Registration{
+				Authority:  "https://accounts.example.com",
+				ClientID:   "cli",
+				AuthParams: tc.params,
+			}
+			err := r.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Registration.Validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Registration.Validate() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestClientSecretAndOIDCIDTokenFlow(t *testing.T) {
+	t.Parallel()
+	const secret = "test-desktop-secret"
+	as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
+		OIDCOnly:     true,
+		ClientSecret: secret,
+		IDTokens:     true,
+	})
+	const resource = "https://agent.example.com"
+	now := time.Now()
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:    as.URL,
+			ClientID:     "test-client",
+			ClientSecret: secret,
+			Scopes:       []string{"openid", "email"},
+			OmitResource: true,
+			UseIDToken:   true,
+			AuthParams: map[string]string{
+				"access_type": "offline",
+				"prompt":      "consent select_account",
+			},
+		}},
+		Store: NewMemoryStore(),
+		now:   func() time.Time { return now },
+	}
+
+	req := &Requirement{Endpoints: testEndpoints(as), Resource: resource}
+	g, err := m.SignIn(t.Context(), req, SignInOptions{ShowURL: oauthtest.Browser(t)})
+	if err != nil {
+		t.Fatalf("Manager.SignIn() error = %v, want nil", err)
+	}
+	if !g.UseIDToken || strings.Count(g.AccessToken, ".") != 2 {
+		t.Fatalf("Manager.SignIn() grant = (UseIDToken=%v, token=%q), want UseIDToken=true with JWT", g.UseIDToken, g.AccessToken)
+	}
+
+	rawGrant, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("json.Marshal(Grant) error = %v", err)
+	}
+	if strings.Contains(string(rawGrant), secret) {
+		t.Fatalf("marshaled Grant leaked client_secret: %s", rawGrant)
+	}
+
+	authQ := as.LastAuthorizeQuery()
+	if got, want := authQ.Get("access_type"), "offline"; got != want {
+		t.Fatalf("authorization query access_type = %q, want %q", got, want)
+	}
+	if got, want := authQ.Get("prompt"), "consent select_account"; got != want {
+		t.Fatalf("authorization query prompt = %q, want %q", got, want)
+	}
+	if authQ.Get("nonce") == "" {
+		t.Fatalf("authorization query nonce = empty, want non-empty")
+	}
+	if authQ.Get("resource") != "" {
+		t.Fatalf("authorization query resource = %q, want empty", authQ.Get("resource"))
+	}
+
+	now = g.ExpiresAt.Add(-30 * time.Second)
+	refreshedTok, err := m.Token(t.Context(), resource)
+	if err != nil {
+		t.Fatalf("Manager.Token() refresh error = %v, want nil", err)
+	}
+	if refreshedTok == g.AccessToken || strings.Count(refreshedTok, ".") != 2 {
+		t.Fatalf("Manager.Token() refreshed = %q, want new JWT id_token", refreshedTok)
+	}
+
+	if err := m.Revoke(t.Context(), *g); err != nil {
+		t.Fatalf("Manager.Revoke() error = %v, want nil", err)
+	}
+	if got := as.Revoked(); len(got) != 1 || got[0] != g.RefreshToken {
+		t.Fatalf("AuthServer.Revoked() = %v, want [%q]", got, g.RefreshToken)
+	}
+}
+
+func TestDeviceFlowWithClientSecretAndIDToken(t *testing.T) {
+	t.Parallel()
+	const secret = "device-client-secret"
+	as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
+		ClientSecret: secret,
+		IDTokens:     true,
+	})
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:    as.URL,
+			ClientID:     "device-client",
+			ClientSecret: secret,
+			UseIDToken:   true,
+		}},
+		Store: NewMemoryStore(),
+		sleep: func(context.Context, time.Duration) error { return nil },
+	}
+	req := &Requirement{Endpoints: testEndpoints(as), Resource: "https://agent.example.com"}
+	g, err := m.SignIn(t.Context(), req, SignInOptions{
+		ShowCode: func(dc DeviceCode) { oauthtest.Browser(t)(dc.VerificationURIComplete) },
+	})
+	if err != nil {
+		t.Fatalf("Manager.SignIn(device) error = %v, want nil", err)
+	}
+	if !g.UseIDToken || strings.Count(g.AccessToken, ".") != 2 {
+		t.Fatalf("Manager.SignIn(device) grant = (UseIDToken=%v, token=%q), want JWT id_token", g.UseIDToken, g.AccessToken)
+	}
+	if got := as.LastForm("/device").Get("client_secret"); got != secret {
+		t.Fatalf("/device client_secret = %q, want %q", got, secret)
+	}
+}
+
+func TestExchangeCodeRejectsBadIDToken(t *testing.T) {
+	t.Parallel()
+	makeJWT := func(claims map[string]any) string {
+		h, _ := json.Marshal(map[string]string{"alg": "RS256"})
+		p, _ := json.Marshal(claims)
+		return base64.RawURLEncoding.EncodeToString(h) + "." +
+			base64.RawURLEncoding.EncodeToString(p) + "." +
+			base64.RawURLEncoding.EncodeToString([]byte("sig"))
+	}
+
+	tests := []struct {
+		name     string
+		response map[string]any
+		wantErr  string
+	}{
+		{
+			name:     "missing id_token",
+			response: map[string]any{"access_token": "at", "token_type": "Bearer"},
+			wantErr:  "returned no id_token",
+		},
+		{
+			name:     "non-JWT id_token",
+			response: map[string]any{"id_token": "not-a-jwt"},
+			wantErr:  "not a JWT",
+		},
+		{
+			name:     "nonce mismatch",
+			response: map[string]any{"id_token": makeJWT(map[string]any{"nonce": "wrong", "exp": time.Now().Add(time.Hour).Unix()})},
+			wantErr:  "nonce does not match",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(tc.response); err != nil {
+					t.Errorf("encoding response: %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			e := Endpoints{Issuer: srv.URL, Authorization: srv.URL + "/auth", Token: srv.URL + "/token"}
+			ar, err := newAuthorizationRequestWithOptions(e, newGrantKey(srv.URL, "c", "https://agent.example.com", nil), testRedirectURI, authRequestOptions{
+				UseIDToken: true,
+			})
+			if err != nil {
+				t.Fatalf("newAuthorizationRequestWithOptions() error = %v", err)
+			}
+			_, err = (tokenClient{httpClient: srv.Client()}).ExchangeCode(t.Context(), ar, "code")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("tokenClient.ExchangeCode() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestGrantUseIDTokenJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+	want := Grant{
+		Issuer:       "https://accounts.example.com",
+		ClientID:     "cli",
+		Resource:     "https://agent.example.com",
+		AccessToken:  "hdr.pay.sig",
+		RefreshToken: "rt",
+		Refreshable:  true,
+		UseIDToken:   true,
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	var got Grant
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("Grant JSON round-trip wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestAuthParamsDeterministicAndNonOverriding(t *testing.T) {
+	t.Parallel()
+	e := Endpoints{Issuer: "https://as.example.com", Authorization: "https://as.example.com/auth", Token: "https://as.example.com/token"}
+	ar, err := newAuthorizationRequestWithOptions(e, newGrantKey(e.Issuer, "cli", "https://agent.example.com", []string{"openid"}), testRedirectURI, authRequestOptions{
+		OmitResource: true,
+		AuthParams:   map[string]string{"prompt": "select_account", "access_type": "offline", "client_id": "hijack"},
+	})
+	if err != nil {
+		t.Fatalf("newAuthorizationRequestWithOptions() error = %v", err)
+	}
+	u, err := url.Parse(ar.URL)
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	if got := u.Query().Get("client_id"); got != "cli" {
+		t.Fatalf("auth URL client_id = %q, want %q", got, "cli")
+	}
+	if got := u.Query().Get("prompt"); got != "select_account" {
+		t.Fatalf("auth URL prompt = %q, want %q", got, "select_account")
+	}
+	if got := u.Query().Get("access_type"); got != "offline" {
+		t.Fatalf("auth URL access_type = %q, want %q", got, "offline")
+	}
+}

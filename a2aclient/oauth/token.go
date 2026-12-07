@@ -17,9 +17,12 @@ package oauth
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -39,6 +42,7 @@ const (
 
 type tokenResponse struct {
 	AccessToken  string  `json:"access_token"`
+	IDToken      string  `json:"id_token"`
 	TokenType    string  `json:"token_type"`
 	ExpiresIn    flexInt `json:"expires_in"`
 	RefreshToken string  `json:"refresh_token"`
@@ -143,10 +147,57 @@ func (f fetcher) token(ctx context.Context, endpoint string, form url.Values) (*
 	return &t, nil
 }
 
+// idToken calls the token endpoint, requires an id_token, and parses its JWT
+// nonce and expiry claims.
+func (f fetcher) idToken(ctx context.Context, endpoint string, form url.Values) (*tokenResponse, string, time.Time, error) {
+	var t tokenResponse
+	if err := f.postForm(ctx, endpoint, form, &t); err != nil {
+		return nil, "", time.Time{}, err
+	}
+	if t.IDToken == "" {
+		return nil, "", time.Time{}, fmt.Errorf("token endpoint %s returned no id_token", endpoint)
+	}
+	nonce, expiry, err := parseIDTokenClaims(t.IDToken)
+	if err != nil {
+		return nil, "", time.Time{}, fmt.Errorf("parsing id_token from %s: %w", endpoint, err)
+	}
+	return &t, nonce, expiry, nil
+}
+
+func parseIDTokenClaims(raw string) (string, time.Time, error) {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return "", time.Time{}, errors.New("not a JWT")
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("decoding JWT payload: %w", err)
+	}
+	var payload struct {
+		Nonce string  `json:"nonce"`
+		Exp   float64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
+		return "", time.Time{}, fmt.Errorf("unmarshaling JWT payload: %w", err)
+	}
+	var expiry time.Time
+	if payload.Exp > 0 && !math.IsNaN(payload.Exp) && !math.IsInf(payload.Exp, 0) {
+		expiry = time.Unix(int64(payload.Exp), 0).UTC()
+	}
+	return payload.Nonce, expiry, nil
+}
+
 func tokenForm(grantType, clientID, resource string) url.Values {
 	form := url.Values{"grant_type": {grantType}, "client_id": {clientID}}
 	if resource != "" {
 		form.Set("resource", resource)
+	}
+	return form
+}
+
+func withClientSecret(form url.Values, secret string) url.Values {
+	if secret != "" {
+		form.Set("client_secret", secret)
 	}
 	return form
 }
