@@ -1942,7 +1942,7 @@ func TestRequestHandler_SummaryReads(t *testing.T) {
 			}
 			executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")}, nil)
 			ps := testutil.NewTestPushConfigStore().WithConfigs(t, taskSeed.ID, config)
-			handler := NewHandler(executor, WithTaskStore(store), WithPushNotifications(ps, testutil.NewTestPushSender(t)))
+			handler := NewHandler(executor, WithTaskStore(store), WithPushNotifications(ps, testutil.NewTestPushSender(t).SetSendPushError(nil)))
 
 			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
 			if err := tc.call(ctx, handler); err != nil {
