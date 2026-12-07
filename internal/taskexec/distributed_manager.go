@@ -95,6 +95,7 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	}
 
 	msg := req.Message
+	var fromVersion taskstore.TaskVersion
 	if !isNewTask {
 		taskStoreTask, err := m.taskStore.Get(ctx, msg.TaskID)
 		if err != nil {
@@ -112,6 +113,7 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 		if storedTask.Status.State.Terminal() {
 			return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
 		}
+		fromVersion = taskStoreTask.Version
 	}
 
 	encodedCtx, err := m.encodeContext(ctx)
@@ -151,7 +153,10 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 		}
 	}
 
-	return newRemoteSubscription(queue, m.taskStore, taskID), nil
+	if isNewTask {
+		return newRemoteSubscription(queue, m.taskStore, taskID), nil
+	}
+	return newRemoteFollowUpSubscription(queue, m.taskStore, taskID, fromVersion), nil
 }
 
 func (m *distributedManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {
