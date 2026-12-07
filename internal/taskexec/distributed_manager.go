@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"time"
 
@@ -57,6 +58,9 @@ type distributedManager struct {
 }
 
 var _ Manager = (*distributedManager)(nil)
+
+// watchReopenDelay is the delay before a watch replaces a reader which was closed without delivering new events.
+const watchReopenDelay = time.Second
 
 // NewDistributedManager creates a new [Manager] instance which uses WorkQueue for work distribution across A2A cluster.
 func NewDistributedManager(cfg DistributedManagerConfig) Manager {
@@ -167,6 +171,38 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 		sub.genGuard = newGenerationGuard(m.taskStore, taskID, *req.Config.IfGenerationMatch, msg.ID)
 	}
 	return sub, nil
+}
+
+// Watch implements [Manager.Watch]. Event queues are not destroyed in cluster mode, so the reader created when Watch
+// is called can receive the events of all executions. A reader can still be closed, for example after an interrupted
+// state or an inactivity timeout, and is then replaced. The returned sequence must be iterated to close the reader.
+func (m *distributedManager) Watch(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) iter.Seq2[a2a.Event, error] {
+	queue, err := m.queueManager.CreateReader(ctx, taskID)
+	return func(yield func(a2a.Event, error) bool) {
+		w := &taskWatcher{store: m.taskStore, tid: taskID, last: after, yield: yield}
+		for {
+			if err != nil {
+				yield(nil, fmt.Errorf("failed to get event queue: %w", err))
+				return
+			}
+			last := w.last
+			ok := w.yieldQueue(ctx, queue, true)
+			safeCloseReader(ctx, queue)
+			if !ok {
+				return
+			}
+			// The pull reader closes right after the snapshot of an interrupted task, so a reader which delivered
+			// nothing new is replaced after a delay.
+			if w.last == last {
+				select {
+				case <-time.After(watchReopenDelay):
+				case <-ctx.Done():
+					return
+				}
+			}
+			queue, err = m.queueManager.CreateReader(ctx, taskID)
+		}
+	}
 }
 
 func (m *distributedManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {

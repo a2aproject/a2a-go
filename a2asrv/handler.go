@@ -64,6 +64,11 @@ type RequestHandler interface {
 	// SendStreamingMessage handles the 'SendStreamingMessage' protocol method (streaming).
 	SendStreamingMessage(context.Context, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error]
 
+	// SendLiveMessage handles the 'SendLiveMessage' protocol method. The first uplink request opens the stream
+	// and binds it to a task. The downlink can contain [a2a.StreamError] rejections of single requests.
+	// A returned error ends the stream. The uplink must stop when the context is done.
+	SendLiveMessage(context.Context, iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error]
+
 	// GetTaskPushConfig handles the `GetTaskPushNotificationConfig` protocol method.
 	GetTaskPushConfig(context.Context, *a2a.GetTaskPushConfigRequest) (*a2a.PushConfig, error)
 

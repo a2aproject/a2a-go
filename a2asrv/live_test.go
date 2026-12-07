@@ -1,0 +1,587 @@
+// Copyright 2026 The A2A Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package a2asrv
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aevent"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/testutil"
+	"github.com/google/go-cmp/cmp"
+)
+
+// newLiveAgent replies to "done" with a completed state and to any other message with an input-required state.
+func newLiveAgent() *mockAgentExecutor {
+	return &mockAgentExecutor{CancelFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+		}
+	}, ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			if execCtx.StoredTask == nil && !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+				return
+			}
+			state := a2a.TaskStateInputRequired
+			if execCtx.Message.Parts[0].Text() == "done" {
+				state = a2a.TaskStateCompleted
+			}
+			yield(a2a.NewStatusUpdateEvent(execCtx, state, nil), nil)
+		}
+	}}
+}
+
+func newLiveHandler(t *testing.T, executor AgentExecutor, cluster bool, store *testutil.TestTaskStore, opts ...RequestHandlerOption) RequestHandler {
+	t.Helper()
+	if cluster {
+		opts = append(opts, WithClusterMode(ClusterConfig{
+			QueueManager: finalClosingQueueManager{newCleanableQueueManager(t)},
+			WorkQueue:    testutil.NewInMemoryWorkQueue(),
+			TaskStore:    store,
+		}))
+	} else {
+		opts = append(opts, WithTaskStore(store))
+	}
+	return NewHandler(executor, opts...)
+}
+
+// finalClosingQueueManager closes readers after a final event, like the pull queue manager does.
+type finalClosingQueueManager struct{ eventqueue.Manager }
+
+func (m finalClosingQueueManager) CreateReader(ctx context.Context, taskID a2a.TaskID) (eventqueue.Reader, error) {
+	reader, err := m.Manager.CreateReader(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return &finalClosingReader{Reader: reader}, nil
+}
+
+type finalClosingReader struct {
+	eventqueue.Reader
+	closed bool
+}
+
+func (r *finalClosingReader) Read(ctx context.Context) (*eventqueue.Message, error) {
+	if r.closed {
+		return nil, eventqueue.ErrQueueClosed
+	}
+	msg, err := r.Reader.Read(ctx)
+	r.closed = err == nil && a2aevent.IsFinal(msg.Event)
+	return msg, err
+}
+
+// liveStream sends requests to SendLiveMessage and reads its events one at a time.
+type liveStream struct {
+	t        *testing.T
+	requests chan *a2a.StreamRequest
+	next     func() (a2a.Event, error, bool)
+}
+
+func openLiveStream(t *testing.T, handler RequestHandler, first *a2a.StreamRequest) *liveStream {
+	t.Helper()
+	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+	requests := make(chan *a2a.StreamRequest, 8)
+	requests <- first
+	uplink := func(yield func(*a2a.StreamRequest, error) bool) {
+		for {
+			select {
+			case req, ok := <-requests:
+				if !ok || !yield(req, nil) {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	next, stop := iter.Pull2(handler.SendLiveMessage(ctx, uplink))
+	t.Cleanup(stop)
+	return &liveStream{t: t, requests: requests, next: next}
+}
+
+// read returns the descriptions of the next n events.
+func (s *liveStream) read(n int) []string {
+	s.t.Helper()
+	var got []string
+	for range n {
+		event, err, ok := s.next()
+		if err != nil || !ok {
+			s.t.Fatalf("SendLiveMessage() = (%v, %v, %v), want an event", event, err, ok)
+		}
+		got = append(got, describeLiveEvent(event))
+	}
+	return got
+}
+
+// end checks that the stream ends without an error.
+func (s *liveStream) end() {
+	s.t.Helper()
+	if event, err, ok := s.next(); ok {
+		s.t.Fatalf("SendLiveMessage() = (%v, %v), want the stream to end", event, err)
+	}
+}
+
+func describeLiveEvent(event a2a.Event) string {
+	switch v := event.(type) {
+	case *a2a.Task:
+		return "task " + string(v.Status.State)
+	case *a2a.TaskStatusUpdateEvent:
+		return "status " + string(v.Status.State)
+	case *a2a.TaskMessageUpdateEvent:
+		return "message " + v.Message.Parts[0].Text()
+	case *a2a.StreamError:
+		return "error " + a2a.ErrorReason(v.Err)
+	case *a2a.Message:
+		return "reply " + v.Parts[0].Text()
+	default:
+		return fmt.Sprintf("%T", event)
+	}
+}
+
+func liveRequest(task *a2a.Task, text string) *a2a.StreamRequest {
+	if task == nil {
+		return a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)))
+	}
+	return a2a.NewLiveMessage(newUserMessage(task, text))
+}
+
+func TestRequestHandler_SendLiveMessage(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("new task keeps the stream open across executions", func(t *testing.T) {
+				t.Parallel()
+				handler := newLiveHandler(t, newLiveAgent(), cluster, testutil.NewTestTaskStore())
+				stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+
+				want := []string{"task TASK_STATE_SUBMITTED", "status TASK_STATE_INPUT_REQUIRED"}
+				if diff := cmp.Diff(want, stream.read(2)); diff != "" {
+					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+				}
+				stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("again")))
+				want = []string{"message again", "status TASK_STATE_INPUT_REQUIRED"}
+				if diff := cmp.Diff(want, stream.read(2)); diff != "" {
+					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+				}
+				stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("done")))
+				close(stream.requests)
+				want = []string{"message done", "status TASK_STATE_COMPLETED"}
+				if diff := cmp.Diff(want, stream.read(2)); diff != "" {
+					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+				}
+				stream.end()
+			})
+
+			t.Run("existing task opens with a snapshot which includes the request", func(t *testing.T) {
+				t.Parallel()
+				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+				task.History = []*a2a.Message{newUserMessage(task, "hi")}
+				store := testutil.NewTestTaskStore().WithTasks(t, task)
+				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
+				req := liveRequest(task, "done")
+				req.Request.Config = &a2a.SendMessageConfig{HistoryLength: new(int)}
+				stream := openLiveStream(t, handler, req)
+				close(stream.requests)
+
+				event, err, _ := stream.next()
+				snapshot, ok := event.(*a2a.Task)
+				if err != nil || !ok {
+					t.Fatalf("SendLiveMessage() = (%v, %v), want a task snapshot", event, err)
+				}
+				if last := snapshot.Timeline[len(snapshot.Timeline)-1]; last.Message == nil || last.Message.ID != req.Request.Message.ID {
+					t.Fatalf("SendLiveMessage() snapshot timeline = %v, want the request message last", snapshot.Timeline)
+				}
+				if len(snapshot.History) != 0 {
+					t.Fatalf("SendLiveMessage() snapshot history = %v, want trimmed to 0", snapshot.History)
+				}
+				if diff := cmp.Diff([]string{"status TASK_STATE_COMPLETED"}, stream.read(1)); diff != "" {
+					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+				}
+				stream.end()
+			})
+
+			t.Run("uplink closed while the task waits for input ends the stream", func(t *testing.T) {
+				t.Parallel()
+				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+				store := testutil.NewTestTaskStore().WithTasks(t, task)
+				store.GetFunc = func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+					time.Sleep(30 * time.Millisecond)
+					return store.InMemory.Get(ctx, taskID)
+				}
+				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
+				stream := openLiveStream(t, handler, liveRequest(task, "again"))
+				close(stream.requests)
+
+				for _, err, ok := stream.next(); ok; _, err, ok = stream.next() {
+					if err != nil {
+						t.Fatalf("SendLiveMessage() error = %v, want nil", err)
+					}
+				}
+				if got := store.MustGet(t, task.ID).Task.Status.State; got != a2a.TaskStateInputRequired {
+					t.Fatalf("store.Get() state = %v, want %v", got, a2a.TaskStateInputRequired)
+				}
+			})
+
+			t.Run("subscribe delivers executions started by other callers", func(t *testing.T) {
+				t.Parallel()
+				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+				store := testutil.NewTestTaskStore().WithTasks(t, task)
+				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
+				stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
+
+				if diff := cmp.Diff([]string{"task TASK_STATE_INPUT_REQUIRED"}, stream.read(1)); diff != "" {
+					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+				}
+				if _, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: newUserMessage(task, "done")}); err != nil {
+					t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+				}
+				want := []string{"message done", "status TASK_STATE_COMPLETED"}
+				if diff := cmp.Diff(want, stream.read(2)); diff != "" {
+					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+				}
+				stream.end()
+			})
+
+			t.Run("subscribe ends when the task is canceled", func(t *testing.T) {
+				t.Parallel()
+				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+				store := testutil.NewTestTaskStore().WithTasks(t, task)
+				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
+				stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
+				stream.read(1)
+
+				if _, err := handler.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task.ID}); err != nil {
+					t.Fatalf("handler.CancelTask() error = %v, want nil", err)
+				}
+				if got := stream.read(1)[0]; !strings.HasSuffix(got, string(a2a.TaskStateCanceled)) {
+					t.Fatalf("SendLiveMessage() = %q, want a canceled state", got)
+				}
+				stream.end()
+			})
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_Rejections(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			if yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+				<-release
+			}
+		}
+	}}
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+	other := &a2a.Task{ID: a2a.NewTaskID(), ContextID: task.ContextID}
+	handler := newLiveHandler(t, executor, false, testutil.NewTestTaskStore().WithTasks(t, task))
+	stream := openLiveStream(t, handler, liveRequest(task, "work"))
+	if diff := cmp.Diff([]string{"task TASK_STATE_INPUT_REQUIRED", "status TASK_STATE_WORKING"}, stream.read(2)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+
+	tests := []struct {
+		name string
+		req  *a2a.StreamRequest
+		want string
+	}{
+		{name: "input while an execution is running", req: liveRequest(task, "more"), want: "error UNAVAILABLE"},
+		{name: "subscribe after the first request", req: a2a.NewLiveSubscribe(task.ID), want: "error INVALID_PARAMS"},
+		{name: "request for another task", req: liveRequest(other, "hi"), want: "error INVALID_PARAMS"},
+		{name: "no payload", req: &a2a.StreamRequest{}, want: "error INVALID_PARAMS"},
+	}
+	for _, tc := range tests {
+		stream.requests <- tc.req
+		if diff := cmp.Diff([]string{tc.want}, stream.read(1)); diff != "" {
+			t.Fatalf("%s: SendLiveMessage() wrong result (-want +got) diff = %s", tc.name, diff)
+		}
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_Interceptors(t *testing.T) {
+	t.Parallel()
+	var befores, afters atomic.Int32
+	interceptor := &mockInterceptor{
+		beforeFn: func(ctx context.Context, callCtx *CallContext, req *Request) (context.Context, any, error) {
+			befores.Add(1)
+			callCtx.User = NewAuthenticatedUser("user", nil)
+			if r, ok := req.Payload.(*a2a.StreamRequest); ok && r.Request != nil && r.Request.Message.Parts[0].Text() == "forbidden" {
+				return ctx, nil, a2a.ErrUnauthorized
+			}
+			return ctx, nil, nil
+		},
+		afterFn: func(ctx context.Context, callCtx *CallContext, resp *Response) error {
+			if callCtx.User.Name == "user" {
+				afters.Add(1)
+			}
+			return nil
+		},
+	}
+	store := testutil.NewTestTaskStoreWithConfig(&taskstore.InMemoryStoreConfig{Authenticator: NewTaskStoreAuthenticator()})
+	handler := newLiveHandler(t, newLiveAgent(), false, store, WithCallInterceptors(interceptor))
+	stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+	stream.read(2)
+
+	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("again")))
+	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("forbidden")))
+	got := stream.read(3)
+	slices.Sort(got)
+	want := []string{"error UNAUTHORIZED", "message again", "status TASK_STATE_INPUT_REQUIRED"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("done")))
+	want = []string{"message done", "status TASK_STATE_COMPLETED"}
+	if diff := cmp.Diff(want, stream.read(2)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+	stream.end()
+
+	if got := befores.Load(); got != 4 {
+		t.Fatalf("interceptor.Before() calls = %d, want 4", got)
+	}
+	if got := afters.Load(); got != 8 {
+		t.Fatalf("interceptor.After() calls = %d, want 8", got)
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_Errors(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		version string
+		first   *a2a.StreamRequest
+		opts    []RequestHandlerOption
+		wantErr error
+	}{
+		{name: "caller below 1.1", version: "1.0", first: liveRequest(nil, "hi"), wantErr: a2a.ErrVersionNotSupported},
+		{name: "both payloads", version: "1.1", first: &a2a.StreamRequest{Request: liveRequest(nil, "hi").Request, Subscribe: &a2a.SubscribeToTaskRequest{ID: "t"}}, wantErr: a2a.ErrInvalidParams},
+		{name: "unknown task", version: "1.1", first: a2a.NewLiveSubscribe(a2a.NewTaskID()), wantErr: a2a.ErrTaskNotFound},
+		{
+			name:    "streaming not supported",
+			version: "1.1",
+			first:   liveRequest(nil, "hi"),
+			opts:    []RequestHandlerOption{withAgentCardEnforcer(t, &a2a.AgentCard{})},
+			wantErr: a2a.ErrUnsupportedOperation,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			handler := newLiveHandler(t, newLiveAgent(), false, testutil.NewTestTaskStore(), tc.opts...)
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tc.version}}))
+			uplink := func(yield func(*a2a.StreamRequest, error) bool) { yield(tc.first, nil) }
+			for event, err := range handler.SendLiveMessage(ctx, uplink) {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("handler.SendLiveMessage() = (%v, %v), want error %v", event, err, tc.wantErr)
+				}
+				return
+			}
+			t.Fatalf("handler.SendLiveMessage() ended without an error, want %v", tc.wantErr)
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_ClusterReaderClosedAfterSnapshot(t *testing.T) {
+	t.Parallel()
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+	store := testutil.NewTestTaskStore().WithTasks(t, task)
+	var readers atomic.Int32
+	qm := testutil.NewTestQueueManager()
+	qm.CreateReaderFunc = func(ctx context.Context, taskID a2a.TaskID) (eventqueue.Reader, error) {
+		readers.Add(1)
+		read := false
+		queue := testutil.NewTestEventQueue()
+		queue.ReadFunc = func(ctx context.Context) (*eventqueue.Message, error) {
+			if read {
+				return nil, eventqueue.ErrQueueClosed
+			}
+			read = true
+			return &eventqueue.Message{Event: task}, nil
+		}
+		return queue, nil
+	}
+	handler := NewHandler(newLiveAgent(), WithClusterMode(ClusterConfig{QueueManager: qm, WorkQueue: testutil.NewInMemoryWorkQueue(), TaskStore: store}))
+	stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
+	stream.read(1)
+
+	time.Sleep(200 * time.Millisecond)
+	if got := readers.Load(); got > 3 {
+		t.Fatalf("queueManager.CreateReader() calls = %d, want at most 3", got)
+	}
+}
+
+// inactivityTimeoutQueueManager creates readers which fail a read without events within 100ms, like the pull queue reader.
+type inactivityTimeoutQueueManager struct{ eventqueue.Manager }
+
+func (m inactivityTimeoutQueueManager) CreateReader(ctx context.Context, taskID a2a.TaskID) (eventqueue.Reader, error) {
+	reader, err := m.Manager.CreateReader(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return inactivityTimeoutReader{Reader: reader}, nil
+}
+
+type inactivityTimeoutReader struct{ eventqueue.Reader }
+
+func (r inactivityTimeoutReader) Read(ctx context.Context) (*eventqueue.Message, error) {
+	readCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	msg, err := r.Reader.Read(readCtx)
+	if err != nil && ctx.Err() == nil && readCtx.Err() != nil {
+		return nil, eventqueue.ErrInactivityTimeout
+	}
+	return msg, err
+}
+
+func TestRequestHandler_SendLiveMessage_ClusterReaderTimesOutWhileAgentWorks(t *testing.T) {
+	t.Parallel()
+	agent := newLiveAgent()
+	execute := agent.ExecuteFunc
+	agent.ExecuteFunc = func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		if execCtx.Message.Parts[0].Text() == "slow" {
+			time.Sleep(400 * time.Millisecond)
+		}
+		return execute(ctx, execCtx)
+	}
+	handler := NewHandler(agent, WithClusterMode(ClusterConfig{
+		QueueManager: inactivityTimeoutQueueManager{finalClosingQueueManager{newCleanableQueueManager(t)}},
+		WorkQueue:    testutil.NewInMemoryWorkQueue(),
+		TaskStore:    testutil.NewTestTaskStore(),
+	}))
+	stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+	stream.read(2)
+
+	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("slow")))
+	close(stream.requests)
+	got := stream.read(2)
+	if got[0] != "message slow" || !strings.HasSuffix(got[1], string(a2a.TaskStateInputRequired)) {
+		t.Fatalf("SendLiveMessage() = %q, want the message and an input-required state", got)
+	}
+	stream.end()
+}
+
+func TestRequestHandler_SendLiveMessage_SubscribeAfterInterruptedExecutionContinues(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) || !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil) {
+				return
+			}
+			<-release
+			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+		}
+	}}
+	handler := newLiveHandler(t, executor, false, testutil.NewTestTaskStore())
+	var taskID a2a.TaskID
+	for event, err := range handler.SendStreamingMessage(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))}) {
+		if err != nil {
+			t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
+		}
+		if taskID = event.TaskInfo().TaskID; a2aevent.IsFinal(event) {
+			break
+		}
+	}
+	stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(taskID))
+	stream.read(1)
+
+	close(release)
+	if diff := cmp.Diff([]string{"status TASK_STATE_COMPLETED"}, stream.read(1)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+	stream.end()
+}
+
+func TestRequestHandler_SendLiveMessage_InputWhileInterruptedExecutionContinues(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	agent := newLiveAgent()
+	execute := agent.ExecuteFunc
+	agent.ExecuteFunc = func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		if execCtx.Message.Parts[0].Text() != "again" {
+			return execute(ctx, execCtx)
+		}
+		return func(yield func(a2a.Event, error) bool) {
+			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil) {
+				return
+			}
+			<-release
+			for range 100 {
+				if !yield(a2a.NewArtifactEvent(execCtx, a2a.NewTextPart("chunk")), nil) {
+					return
+				}
+			}
+		}
+	}
+	handler := newLiveHandler(t, agent, false, testutil.NewTestTaskStore())
+	stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+	stream.read(2)
+	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("again")))
+	stream.read(2)
+
+	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("done")))
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	want := []string{"message done", "status TASK_STATE_COMPLETED"}
+	if diff := cmp.Diff(want, stream.read(102)[100:]); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+	stream.end()
+}
+
+func TestRequestHandler_SendLiveMessage_ReplyToAuthRequired(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			agent := newLiveAgent()
+			execute := agent.ExecuteFunc
+			agent.ExecuteFunc = func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				if execCtx.StoredTask != nil {
+					return execute(ctx, execCtx)
+				}
+				return func(yield func(a2a.Event, error) bool) {
+					if yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateAuthRequired, nil), nil)
+					}
+				}
+			}
+			handler := newLiveHandler(t, agent, cluster, testutil.NewTestTaskStore())
+			stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+			stream.read(2)
+
+			stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("done")))
+			want := []string{"message done", "status TASK_STATE_COMPLETED"}
+			if diff := cmp.Diff(want, stream.read(2)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			stream.end()
+		})
+	}
+}
