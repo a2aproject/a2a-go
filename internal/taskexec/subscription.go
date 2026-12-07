@@ -207,7 +207,7 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			task := storedTask.Task
 			target := genGuard.expected + 1
 			if task.Generation >= target {
-				if !taskHasMessageAt(task, target, genGuard.messageID) {
+				if !taskHasMessageAt(ctx, task, target, genGuard.messageID) {
 					yield(nil, generationMismatchError(s.tid, genGuard.expected, task.Generation))
 					return
 				}
@@ -308,19 +308,19 @@ func (s *remoteSubscription) verifyEventGeneration(ctx context.Context, guard *g
 	if current == nil || current.Task == nil {
 		return false, fmt.Errorf("task snapshot loading failed: %w", a2a.ErrTaskNotFound)
 	}
-	if (evGen > target || current.Task.Generation >= target) && !taskHasMessageAt(current.Task, target, guard.messageID) {
+	if (evGen > target || current.Task.Generation >= target) && !taskHasMessageAt(ctx, current.Task, target, guard.messageID) {
 		return false, generationMismatchError(s.tid, guard.expected, max(current.Task.Generation, evGen))
 	}
 	return true, nil
 }
 
-func taskHasMessageAt(task *a2a.Task, gen a2a.TaskGeneration, msgID string) bool {
+func taskHasMessageAt(ctx context.Context, task *a2a.Task, gen a2a.TaskGeneration, msgID string) bool {
 	if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool {
 		return e != nil && e.Generation == gen && e.Message != nil && e.Message.ID == msgID
 	}) {
 		return true
 	}
-	return taskupdate.LegacyMessageUpdate() && slices.ContainsFunc(task.History, func(m *a2a.Message) bool {
+	return taskupdate.LegacyMessageUpdate(ctx) && slices.ContainsFunc(task.History, func(m *a2a.Message) bool {
 		return m != nil && m.ID == msgID
 	})
 }
