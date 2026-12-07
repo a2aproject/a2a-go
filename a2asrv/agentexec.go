@@ -455,7 +455,7 @@ type processor struct {
 	pushDelivery    push.DeliveryHandler
 	execCtx         *ExecutorContext
 	store           taskstore.Store
-	// appended is the stored client message event which the processor only broadcasts.
+	// appended is the stored client message event which the processor broadcasts and pushes.
 	appended        a2a.Event
 	appendedVersion taskstore.TaskVersion
 }
@@ -477,6 +477,9 @@ func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore,
 // A non-nill result becomes the result of the execution.
 func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.ProcessorResult, error) {
 	if p.appended != nil && event == p.appended {
+		if err := p.sendPushNotifications(ctx, p.appended); err != nil {
+			return p.setTaskFailed(ctx, err)
+		}
 		return &taskexec.ProcessorResult{TaskVersion: p.appendedVersion}, nil
 	}
 	emitted, version, processingErr := p.updateManager.Process(ctx, event)

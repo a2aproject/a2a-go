@@ -588,8 +588,11 @@ func (h *defaultRequestHandler) CreateTaskPushConfig(ctx context.Context, req *a
 func adaptToPushVersion(next push.DeliveryHandler) push.DeliveryHandler {
 	return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
 		event, ok := compat.ToVersion(d.Event, d.Config.ProtocolVersion)
+		if !ok {
+			return &push.DeliveryResult{}, nil
+		}
 		converted := *d
-		converted.Event, converted.Skip = event, d.Skip || !ok
+		converted.Event = event
 		return next(ctx, &converted)
 	}
 }

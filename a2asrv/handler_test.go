@@ -2534,9 +2534,11 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	msg := newUserMessage(taskSeed, "Work")
 	event := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
 	withGeneration := *event
 	withGeneration.Generation, withGeneration.Timestamp = 2, &a2a.Timestamp{Time: *event.Status.Timestamp}
+	msgEvent := &a2a.TaskMessageUpdateEvent{TaskID: taskSeed.ID, ContextID: taskSeed.ContextID, Message: msg, Generation: 1}
 
 	ps := testutil.NewTestPushConfigStore()
 	for id, version := range map[string]a2a.ProtocolVersion{"unset": "", "v11": "1.1"} {
@@ -2545,11 +2547,11 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 		}
 	}
 	pn := testutil.NewTestPushSender(t).SetSendPushError(nil)
-	pluginGot := map[string]a2a.Event{}
+	pluginGot := map[string][]a2a.Event{}
 	plugin := &mockPlugin{
 		wrapPushFn: func(next push.DeliveryHandler) push.DeliveryHandler {
 			return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
-				pluginGot[d.Config.ID] = d.Event
+				pluginGot[d.Config.ID] = append(pluginGot[d.Config.ID], d.Event)
 				return next(ctx, d)
 			}
 		},
@@ -2557,19 +2559,20 @@ func TestRequestHandler_PushNotifications_ProtocolVersion(t *testing.T) {
 	store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
 	handler := NewHandler(newEventReplayAgent([]a2a.Event{event}, nil), WithTaskStore(store), WithPushNotifications(ps, pn), WithPlugins(plugin))
 
-	if _, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}); err != nil {
+	if _, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg}); err != nil {
 		t.Fatalf("handler.SendMessage() error = %v, want nil", err)
 	}
 
-	got := map[string]a2a.Event{}
+	got := map[string][]a2a.Event{}
 	for i, config := range pn.PushedConfigs {
-		got[config.ID] = pn.PushedEvents[i]
+		got[config.ID] = append(got[config.ID], pn.PushedEvents[i])
 	}
-	want := map[string]a2a.Event{"unset": event, "v11": &withGeneration}
-	if diff := cmp.Diff(want, got); diff != "" {
+	want := map[string][]a2a.Event{"unset": {event}, "v11": {msgEvent, &withGeneration}}
+	ignoreMsgTS := cmpopts.IgnoreFields(a2a.TaskMessageUpdateEvent{}, "Timestamp")
+	if diff := cmp.Diff(want, got, ignoreMsgTS); diff != "" {
 		t.Fatalf("pushed events wrong result (-want +got) diff = %s", diff)
 	}
-	if diff := cmp.Diff(want, pluginGot); diff != "" {
+	if diff := cmp.Diff(want, pluginGot, ignoreMsgTS); diff != "" {
 		t.Fatalf("plugin pushed events wrong result (-want +got) diff = %s", diff)
 	}
 }
