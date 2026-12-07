@@ -1297,10 +1297,12 @@ func TestManager_MidStreamTask(t *testing.T) {
 		name    string
 		godebug string
 		first   bool
+		state   a2a.TaskState
 		wantErr error
 	}{
 		{name: "first event", first: true},
 		{name: "after first event", wantErr: a2a.ErrInvalidAgentResponse},
+		{name: "canceled task after first event", state: a2a.TaskStateCanceled},
 		{name: "after first event for midstreamtask=1", godebug: "midstreamtask=1"},
 	}
 	for _, tc := range testCases {
@@ -1312,7 +1314,11 @@ func TestManager_MidStreamTask(t *testing.T) {
 				mustProcess(t, m, a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
 			}
 
-			_, _, err := m.Process(t.Context(), task)
+			next := *task
+			if tc.state != "" {
+				next.Status.State = tc.state
+			}
+			_, _, err := m.Process(t.Context(), &next)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("m.Process() error = %v, want %v", err, tc.wantErr)
 			}

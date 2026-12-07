@@ -17,15 +17,29 @@
 package godebug
 
 import (
+	"context"
 	"os"
 	"strings"
 )
 
+type ctxKey struct{}
+
+// WithOverride returns a context that overrides the A2AGODEBUG environment variable.
+func WithOverride(ctx context.Context, settings string) context.Context {
+	return context.WithValue(ctx, ctxKey{}, settings)
+}
+
 // Value returns the value of the named setting, or "" if it is not set. If a setting is listed more than once,
 // the last value is used.
-func Value(name string) string {
+func Value(ctx context.Context, name string) string {
+	raw := os.Getenv("A2AGODEBUG")
+	if ctx != nil {
+		if override, ok := ctx.Value(ctxKey{}).(string); ok {
+			raw = override
+		}
+	}
 	var res string
-	for kv := range strings.SplitSeq(os.Getenv("A2AGODEBUG"), ",") {
+	for kv := range strings.SplitSeq(raw, ",") {
 		if k, v, ok := strings.Cut(strings.TrimSpace(kv), "="); ok && k == name {
 			res = v
 		}

@@ -30,9 +30,17 @@ func TestValue(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.env, func(t *testing.T) {
 			t.Setenv("A2AGODEBUG", tc.env)
-			if got := Value("key"); got != tc.want {
+			if got := Value(t.Context(), "key"); got != tc.want {
 				t.Fatalf("Value() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestValue_ContextOverride(t *testing.T) {
+	t.Parallel()
+	ctx := WithOverride(t.Context(), "key=1")
+	if got := Value(ctx, "key"); got != "1" {
+		t.Fatalf("Value() = %q, want %q", got, "1")
 	}
 }

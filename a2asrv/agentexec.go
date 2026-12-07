@@ -184,6 +184,15 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx.Tenant = callCtx.Tenant()
 	}
 
+	if params.Config != nil && params.Config.PushConfig != nil {
+		if f.pushConfigStore == nil || f.pushDelivery == nil {
+			return nil, nil, nil, fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
+		}
+		if _, err := f.pushConfigStore.Save(ctx, tid, withCallerProtocolVersion(ctx, params.Config.PushConfig)); err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to save push config for task %s: %w", tid, err)
+		}
+	}
+
 	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
@@ -204,17 +213,8 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("history update: %w", err)
 		}
-		if taskupdate.LegacyMessageUpdate() {
+		if taskupdate.LegacyMessageUpdate(ctx) {
 			appended = nil // not broadcast, nodes running older SDK versions can't decode it
-		}
-	}
-
-	if params.Config != nil && params.Config.PushConfig != nil {
-		if f.pushConfigStore == nil || f.pushDelivery == nil {
-			return nil, nil, nil, fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
-		}
-		if _, err := f.pushConfigStore.Save(ctx, tid, withCallerProtocolVersion(ctx, params.Config.PushConfig)); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to save push config for task %s: %w", tid, err)
 		}
 	}
 
