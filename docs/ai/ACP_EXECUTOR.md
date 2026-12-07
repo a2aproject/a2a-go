@@ -214,6 +214,7 @@ prompt is sent, because opencode stores embedded resources in the session and re
 to the model on every later turn: a type the model rejects (e.g. Gemini and
 `application/octet-stream`) would fail the rest of the conversation. Hosts that want other
 types can rewrite parts in `Config.Prompt`.
+A raw attachment labeled `image/png` must have a readable PNG header to be sent as an image.
 
 ## Conversion (`convert.go`)
 

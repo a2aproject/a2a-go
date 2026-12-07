@@ -16,6 +16,7 @@ package a2aacp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -772,8 +773,14 @@ func TestExecutor_ConvertsPrompt(t *testing.T) {
 	pdf := a2a.NewRawPart([]byte("%PDF"))
 	pdf.MediaType = "application/pdf"
 	pdf.Filename = "doc.pdf"
-	png := a2a.NewRawPart([]byte("png"))
+	pngBytes := testPNG(t)
+	png := a2a.NewRawPart(pngBytes)
 	png.MediaType = "image/png"
+	namedBadPNG := a2a.NewRawPart([]byte("plain text"))
+	namedBadPNG.Filename = "scan.png"
+	namedBadPNG.MediaType = "IMAGE/PNG; name=scan.png"
+	unnamedBadPNG := a2a.NewRawPart(pngBytes[:12])
+	unnamedBadPNG.MediaType = "image/png"
 	link := a2a.NewFileURLPart("https://example.com/a.txt", "text/plain")
 	blob := a2a.NewRawPart([]byte{0x00, 0xff, 0xfe, 0x01})
 	blob.Filename = "blob.bin"
@@ -804,8 +811,20 @@ func TestExecutor_ConvertsPrompt(t *testing.T) {
 			name:       "image",
 			caps:       acp.PromptCapabilities{Image: true},
 			parts:      []*a2a.Part{png},
-			wantPrompt: []acp.ContentBlock{{Type: "image", Data: "cG5n", MimeType: "image/png"}},
+			wantPrompt: []acp.ContentBlock{{Type: "image", Data: base64.StdEncoding.EncodeToString(pngBytes), MimeType: "image/png"}},
 			wantEvents: []eventSummary{submitted, working, completed},
+		},
+		{
+			name:       "text mislabeled as a PNG names the attachment",
+			caps:       acp.PromptCapabilities{Image: true},
+			parts:      []*a2a.Part{namedBadPNG},
+			wantEvents: []eventSummary{submitted, failedWith(`attachment "scan.png" has an invalid PNG header`)},
+		},
+		{
+			name:       "truncated PNG header names the part",
+			caps:       acp.PromptCapabilities{Image: true},
+			parts:      []*a2a.Part{a2a.NewTextPart("read this"), unnamedBadPNG},
+			wantEvents: []eventSummary{submitted, failedWith(`attachment "part-1" has an invalid PNG header`)},
 		},
 		{
 			name:       "url",

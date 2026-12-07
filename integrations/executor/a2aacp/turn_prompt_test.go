@@ -15,14 +15,26 @@
 package a2aacp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"strings"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/internal/acp"
 )
+
+func testPNG(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
 
 // An empty part has no content, and the ACP blocks marshal their content fields
 // with omitempty, so sending one produces a block that is missing its required
@@ -132,7 +144,7 @@ func TestToPromptBlocksCarryTheirContent(t *testing.T) {
 		{Content: a2a.URL("")},
 		{Content: a2a.Text("hello")},
 		{Content: a2a.URL("https://example.com/a.txt"), MediaType: "text/plain"},
-		{Content: a2a.Raw("bytes"), MediaType: "image/png"},
+		{Content: a2a.Raw(testPNG(t)), MediaType: "image/png"},
 	}
 	blocks, err := toPrompt(context.Background(), parts, caps)
 	if err != nil {
