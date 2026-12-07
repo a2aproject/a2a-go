@@ -201,13 +201,25 @@ func TestRequestHandler_SendLiveMessage(t *testing.T) {
 				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
 				task.History = []*a2a.Message{newUserMessage(task, "hi")}
 				store := testutil.NewTestTaskStore().WithTasks(t, task)
-				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
+				release := make(chan struct{})
+				executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					return func(yield func(a2a.Event, error) bool) {
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return
+						}
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+					}
+				}}
+				handler := newLiveHandler(t, executor, cluster, store)
 				req := liveRequest(task, "done")
 				req.Request.Config = &a2a.SendMessageConfig{HistoryLength: new(int)}
 				stream := openLiveStream(t, handler, req)
 				close(stream.requests)
 
 				event, err, _ := stream.next()
+				close(release)
 				snapshot, ok := event.(*a2a.Task)
 				if err != nil || !ok {
 					t.Fatalf("SendLiveMessage() = (%v, %v), want a task snapshot", event, err)
