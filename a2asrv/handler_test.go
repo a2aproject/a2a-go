@@ -1487,6 +1487,37 @@ func TestRequestHandler_OnSendMessage_NoTaskCreated(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_SendMessage_FollowUpToInterruptedTask(t *testing.T) {
+	t.Parallel()
+	for _, state := range []a2a.TaskState{a2a.TaskStateInputRequired, a2a.TaskStateAuthRequired} {
+		for _, clusterMode := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cluster=%v", state, clusterMode), func(t *testing.T) {
+				t.Parallel()
+				taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: state}}
+				store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
+				executor := newEventReplayAgent([]a2a.Event{newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")}, nil)
+				opts := []RequestHandlerOption{WithTaskStore(store)}
+				if clusterMode {
+					opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{
+						QueueManager: newCleanableQueueManager(t),
+						WorkQueue:    testutil.NewInMemoryWorkQueue(),
+						TaskStore:    store,
+					})}
+				}
+				handler := NewHandler(executor, opts...)
+
+				result, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "follow-up")})
+				if err != nil {
+					t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+				}
+				if task, ok := result.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateCompleted {
+					t.Fatalf("handler.SendMessage() = %v, want a completed task", result)
+				}
+			})
+		}
+	}
+}
+
 func TestRequestHandler_SendMessage_NewTaskHistory(t *testing.T) {
 	ctx := t.Context()
 	ts := taskstore.NewInMemory(nil)

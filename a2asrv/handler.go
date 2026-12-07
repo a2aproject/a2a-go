@@ -396,6 +396,9 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 	if err != nil {
 		return nil, err
 	}
+	if req.Config == nil || !req.Config.ReturnImmediately {
+		taskexec.SkipActiveSnapshot(subscription)
+	}
 
 	var lastEvent a2a.Event
 	for event, err := range subscription.Events(ctx) {
