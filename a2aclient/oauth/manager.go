@@ -631,7 +631,11 @@ func (m *Manager) refresh(ctx context.Context, key grantKey, rejected bool, toke
 		}
 	}
 	log.Debug(ctx, "refreshing the OAuth access token", "resource", g.Resource)
-	refreshed, err := m.tokensFor(g.Issuer, g.ClientID).Refresh(ctx, g)
+	tc := m.tokens()
+	if !g.Exchanged {
+		tc = m.tokensFor(g.Issuer, g.ClientID)
+	}
+	refreshed, err := tc.Refresh(ctx, g)
 	if isOAuthError(err, "invalid_grant") {
 		log.Info(ctx, "the OAuth refresh token was rejected; a new authorization is needed", "resource", g.Resource)
 		if err := m.grants().Delete(ctx, key.id()); err != nil {
@@ -723,7 +727,11 @@ func (m *Manager) Revoke(ctx context.Context, g Grant) error {
 	case !errors.Is(err, ErrGrantNotFound):
 		return failure("reading the grant store: %w", err)
 	}
-	revokeErr := m.tokensFor(g.Issuer, g.ClientID).Revoke(ctx, &g)
+	tc := m.tokens()
+	if !g.Exchanged {
+		tc = m.tokensFor(g.Issuer, g.ClientID)
+	}
+	revokeErr := tc.Revoke(ctx, &g)
 	// The grant is removed even when the caller's context ran out during the
 	// revocation, so the wait for the lock is detached from it.
 	unlock, err := m.lock(context.WithoutCancel(ctx))

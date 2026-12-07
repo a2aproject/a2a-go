@@ -41,6 +41,7 @@ type authServerMetadata struct {
 	DeviceAuthorizationEndpoint       string   `json:"device_authorization_endpoint,omitempty"`
 	RevocationEndpoint                string   `json:"revocation_endpoint,omitempty"`
 	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported,omitempty"`
+	GrantTypesSupported               []string `json:"grant_types_supported,omitempty"`
 	ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported,omitempty"`
 	AuthorizationResponseIssSupported bool     `json:"authorization_response_iss_parameter_supported,omitempty"`
 }
@@ -392,3 +393,49 @@ func metadataScope(rawURL string) string {
 
 // errNoResourceMetadata is returned when a resource publishes no Protected Resource Metadata.
 var errNoResourceMetadata = errors.New("no protected resource metadata")
+
+type tokenExchangeTarget struct {
+	TokenEndpoint      string
+	RevocationEndpoint string
+}
+
+// tokenExchangeTarget probes resource's RFC 9728 Protected Resource Metadata
+// and RFC 8414 Authorization Server Metadata for RFC 8693 token exchange support.
+// Any absence or failure returns nil so direct sign-in proceeds.
+func (f fetcher) tokenExchangeTarget(ctx context.Context, resource string) *tokenExchangeTarget {
+	u, err := url.Parse(resource)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	f = f.forAgent(resource)
+	prm, err := f.resourceMetadata(ctx, u, "")
+	if err != nil || prm == nil {
+		return nil
+	}
+	tried := 0
+	for _, issuer := range prm.AuthorizationServers {
+		if tried >= maxAuthorizationServers {
+			break
+		}
+		tried++
+		meta, err := f.serverMetadata(ctx, issuer)
+		if err != nil || meta == nil {
+			continue
+		}
+		if !slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) || meta.TokenEndpoint == "" {
+			continue
+		}
+		if f.checkURL(meta.TokenEndpoint) != nil {
+			continue
+		}
+		rev := meta.RevocationEndpoint
+		if rev != "" && f.checkURL(rev) != nil {
+			rev = ""
+		}
+		return &tokenExchangeTarget{
+			TokenEndpoint:      meta.TokenEndpoint,
+			RevocationEndpoint: rev,
+		}
+	}
+	return nil
+}

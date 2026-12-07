@@ -121,6 +121,10 @@ type Grant struct {
 	// UseIDToken reports that AccessToken holds an OpenID Connect id_token, so
 	// refreshes extract id_token and its JWT exp claim rather than access_token.
 	UseIDToken bool `json:"use_id_token,omitempty"`
+	// Exchanged reports that the grant was obtained via RFC 8693 token exchange
+	// at the agent's authorization server rather than directly from the identity
+	// provider, so the IdP's client secret is not sent on refreshes or revocations.
+	Exchanged bool `json:"exchanged,omitempty"`
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,

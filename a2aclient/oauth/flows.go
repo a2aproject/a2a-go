@@ -131,13 +131,17 @@ type authorizationRequest struct {
 	// UseIDToken reports that the code exchange stores id_token instead of
 	// access_token.
 	UseIDToken bool
+	// ExchangeTarget, when set, exchanges the verified OIDC id_token via RFC
+	// 8693 for an agent-scoped access token.
+	ExchangeTarget *tokenExchangeTarget
 }
 
 type authRequestOptions struct {
-	OmitResource bool
-	UseIDToken   bool
-	Nonce        string
-	AuthParams   map[string]string
+	OmitResource   bool
+	UseIDToken     bool
+	Nonce          string
+	AuthParams     map[string]string
+	ExchangeTarget *tokenExchangeTarget
 }
 
 // newAuthorizationRequest builds an authorization code request with PKCE for the
@@ -171,14 +175,15 @@ func newAuthorizationRequestWithOptions(e Endpoints, key grantKey, redirectURI s
 		nonce = rand.Text()
 	}
 	ar := &authorizationRequest{
-		RedirectURI:  redirectURI,
-		State:        rand.Text(),
-		Verifier:     newVerifier(),
-		Nonce:        nonce,
-		Endpoints:    e,
-		Key:          key,
-		OmitResource: opts.OmitResource,
-		UseIDToken:   opts.UseIDToken,
+		RedirectURI:    redirectURI,
+		State:          rand.Text(),
+		Verifier:       newVerifier(),
+		Nonce:          nonce,
+		Endpoints:      e,
+		Key:            key,
+		OmitResource:   opts.OmitResource,
+		UseIDToken:     opts.UseIDToken,
+		ExchangeTarget: opts.ExchangeTarget,
 	}
 	q := authURL.Query()
 	if len(opts.AuthParams) > 0 {
@@ -248,13 +253,16 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 	form.Set("code", code)
 	form.Set("redirect_uri", ar.RedirectURI)
 	form.Set("code_verifier", ar.Verifier)
-	if ar.UseIDToken {
+	if ar.UseIDToken || ar.ExchangeTarget != nil {
 		t, nonce, expiry, err := c.fetcher().idToken(ctx, ar.Endpoints.Token, form)
 		if err != nil {
 			return nil, err
 		}
 		if ar.Nonce != "" && subtle.ConstantTimeCompare([]byte(nonce), []byte(ar.Nonce)) != 1 {
 			return nil, errors.New("id_token nonce does not match the authorization request")
+		}
+		if ar.ExchangeTarget != nil {
+			return c.exchangeIDToken(ctx, ar.ExchangeTarget, ar.Endpoints, ar.Key, ar.OmitResource, t.IDToken)
 		}
 		return c.newIDTokenGrant(ar.Endpoints, ar.Key, ar.OmitResource, t, expiry), nil
 	}
@@ -263,6 +271,28 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 		return nil, err
 	}
 	return c.newGrant(ar.Endpoints, ar.Key, ar.OmitResource, t), nil
+}
+
+// exchangeIDToken trades an OpenID Connect id_token for an agent-scoped access
+// token via RFC 8693 token exchange.
+func (c tokenClient) exchangeIDToken(ctx context.Context, target *tokenExchangeTarget, idpEndpoints Endpoints, key grantKey, omitResource bool, idToken string) (*Grant, error) {
+	form := url.Values{
+		"grant_type":         {grantTypeTokenExchange},
+		"subject_token":      {idToken},
+		"subject_token_type": {tokenTypeIDToken},
+	}
+	t, err := c.fetcher().token(ctx, target.TokenEndpoint, form)
+	if err != nil {
+		return nil, err
+	}
+	grantEndpoints := idpEndpoints
+	grantEndpoints.Revocation = target.RevocationEndpoint
+	if t.RefreshToken != "" {
+		grantEndpoints.Token = target.TokenEndpoint
+	}
+	g := c.newGrant(grantEndpoints, key, omitResource, t)
+	g.Exchanged = true
+	return g, nil
 }
 
 // deviceAuthorization is a pending device authorization grant (RFC 8628). The
@@ -511,4 +541,11 @@ func newVerifier() string {
 func pkceChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// URLBinding returns the nonce that binds an OpenID Connect ID token to
+// agentURL (base64url(SHA-256(agentURL without trailing slash))), preventing
+// one agent from replaying a shared-client ID token at another.
+func URLBinding(agentURL string) string {
+	return pkceChallenge(strings.TrimSuffix(agentURL, "/"))
 }
