@@ -28,7 +28,6 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
-	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
@@ -1730,7 +1729,7 @@ func TestRequestHandler_GetTask_LongPoll(t *testing.T) {
 			opts := []RequestHandlerOption{WithLongPollTimeout(tt.timeout)}
 			if tt.cluster {
 				opts = append(opts, WithClusterMode(ClusterConfig{
-					QueueManager: eventqueue.NewInMemoryManager(),
+					QueueManager: newCleanableQueueManager(t),
 					WorkQueue:    testutil.NewInMemoryWorkQueue(),
 					TaskStore:    testutil.NewTestTaskStore(),
 				}))
