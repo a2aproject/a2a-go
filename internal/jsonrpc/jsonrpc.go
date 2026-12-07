@@ -88,6 +88,7 @@ var codeToError = map[int]error{
 	-32010: a2a.ErrTaskGenerationMismatch,
 	-31401: a2a.ErrUnauthenticated,
 	-31403: a2a.ErrUnauthorized,
+	-31503: a2a.ErrUnavailable,
 }
 
 // FromJSONRPCError converts a JSON-RPC error to an [a2a.Error].

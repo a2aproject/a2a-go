@@ -815,7 +815,11 @@ type StreamError struct {
 
 // NewStreamError creates a StreamError which rejects the request referenced by referenceID with err.
 func NewStreamError(taskID TaskID, referenceID string, err error) *StreamError {
-	return &StreamError{TaskID: taskID, Err: err, Message: err.Error(), ReferenceID: referenceID}
+	var msg string
+	if err != nil {
+		msg = err.Error()
+	}
+	return &StreamError{TaskID: taskID, Err: err, Message: msg, ReferenceID: referenceID}
 }
 
 // Meta implements MetadataCarrier.
