@@ -1036,6 +1036,8 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 
 	tests := []struct {
 		name      string
+		baseURL   string
+		binding   a2a.TransportProtocol
 		card      *a2a.AgentCard
 		clients   []Registration
 		challenge string
@@ -1056,6 +1058,25 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 			challenge: `Bearer realm="a2a", scope="email"`,
 			wantClass: "sign-in required",
 			wantScope: "email",
+		},
+		{
+			name:      "gRPC target falls back to card OIDC scheme on Bearer challenge",
+			baseURL:   "127.0.0.1:443",
+			binding:   a2a.TransportProtocolGRPC,
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: `Bearer realm="a2a", scope="email"`,
+			wantClass: "sign-in required",
+			wantScope: "email",
+		},
+		{
+			name:      "gRPC target without card returns original error on Bearer challenge",
+			baseURL:   "127.0.0.1:443",
+			binding:   a2a.TransportProtocolGRPC,
+			card:      nil,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: `Bearer realm="a2a"`,
+			wantClass: "unclassified *a2a.Error",
 		},
 		{
 			name:      "missing client for card OIDC issuer surfaces NoClientError",
@@ -1083,10 +1104,18 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			baseURL := tc.baseURL
+			if baseURL == "" {
+				baseURL = agentSrv.URL
+			}
+			binding := tc.binding
+			if binding == "" {
+				binding = a2a.TransportProtocolJSONRPC
+			}
 			m := &Manager{Clients: tc.clients, Store: NewMemoryStore()}
 			req := a2aclient.Request{
-				BaseURL:         agentSrv.URL,
-				ProtocolBinding: a2a.TransportProtocolJSONRPC,
+				BaseURL:         baseURL,
+				ProtocolBinding: binding,
 				Card:            tc.card,
 				ServiceParams:   a2aclient.ServiceParams{},
 			}

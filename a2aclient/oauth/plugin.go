@@ -70,9 +70,10 @@ import (
 // Network and metadata failures during discovery leave the original error. The
 // new errors wrap the original one, so errors.Is and errors.As still find it. A
 // stream is repeated only when its error came before its first event.
-// Discovery needs an https, or loopback http, interface URL: over gRPC, stored
-// grants are attached and refreshed, but a challenge to a call without a grant
-// is returned as it is.
+// Protected Resource Metadata discovery needs an https, or loopback http,
+// interface URL: over gRPC, stored grants are attached and refreshed, and a
+// challenge to a call without a grant falls back only to the agent card's
+// oauth2 or openIdConnect scheme.
 //
 // The plugin wraps the client's [a2aclient.CallInterceptor]s, so it doesn't
 // see the Authorization an interceptor sets, such as an
@@ -238,13 +239,16 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 		}
 		return refreshed, nil
 	}
-	target, perr := url.Parse(req.BaseURL)
-	if perr != nil || checkSecureURL(req.BaseURL) != nil {
-		// Discovery needs an https, or loopback http, URL to find the
-		// agent's Protected Resource Metadata; a gRPC address has none.
+	if checkTokenDestination(req.BaseURL, req.ProtocolBinding) != nil {
 		return nil, err
 	}
-	r, derr := p.m.requirementForChallenge(ctx, target, chs)
+	var r *Requirement
+	var derr error
+	if target, perr := url.Parse(req.BaseURL); perr == nil && checkSecureURL(req.BaseURL) == nil {
+		// Protected Resource Metadata discovery needs an https, or loopback
+		// http, URL; a gRPC address falls straight through to the card scheme.
+		r, derr = p.m.requirementForChallenge(ctx, target, chs)
+	}
 	var nc *NoClientError
 	var ac *AmbiguousClientError
 	switch {
