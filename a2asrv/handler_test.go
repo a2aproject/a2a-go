@@ -3229,7 +3229,7 @@ func TestRequestHandler_SendStreamingMessage_RetriedMessageNotAppended(t *testin
 }
 
 func TestRequestHandler_SendStreamingMessage_LegacyMessageUpdate(t *testing.T) {
-	t.Setenv("A2AGODEBUG", "messageupdateevent=0")
+	t.Setenv("A2AGODEBUG", "nomessageupdateevent=1")
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
 	completed := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
 	handler := NewHandler(newEventReplayAgent([]a2a.Event{completed}, nil), WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, taskSeed)))

@@ -69,7 +69,7 @@ type UpdateRequest struct {
 	// The store MUST NOT modify the task, because it can share data with the event and with the previous task state.
 	Task *a2a.Task
 	// Event is the event that triggered the update. When a client message is appended to an existing task, it is
-	// an [a2a.TaskMessageUpdateEvent]. Setting A2AGODEBUG=messageupdateevent=0 restores the behavior of earlier SDK
+	// an [a2a.TaskMessageUpdateEvent]. Setting A2AGODEBUG=nomessageupdateevent=1 restores the behavior of earlier SDK
 	// versions: the event is the [a2a.Message] and the SDK doesn't broadcast it. Use it while processes built with earlier
 	// SDK versions read the events (e.g. a cluster-mode rolling upgrade). This setting will be removed in a future release.
 	// The store MUST NOT modify the event, because it is delivered to subscribers concurrently.

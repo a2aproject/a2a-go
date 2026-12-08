@@ -217,7 +217,7 @@ type ClusterConfig struct {
 }
 
 // WithClusterMode is an experimental feature where work queue is used to distribute tasks across multiple instances.
-// Rolling upgrades from earlier SDK versions need A2AGODEBUG=messageupdateevent=0 (see [taskstore.UpdateRequest.Event]).
+// Rolling upgrades from earlier SDK versions need A2AGODEBUG=nomessageupdateevent=1 (see [taskstore.UpdateRequest.Event]).
 func WithClusterMode(config ClusterConfig) RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
 		h.workQueue = config.WorkQueue

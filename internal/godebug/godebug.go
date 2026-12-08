@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package godebug reads settings which restore earlier SDK behavior from the A2AGODEBUG environment variable.
-// Like GODEBUG, it is a comma-separated list of key=value pairs, for example A2AGODEBUG=messageupdateevent=0.
+// Like GODEBUG, it is a comma-separated list of key=value pairs, for example A2AGODEBUG=nomessageupdateevent=1.
 package godebug
 
 import (

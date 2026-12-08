@@ -1248,7 +1248,7 @@ func TestManager_AppendMessage(t *testing.T) {
 		godebug string
 	}{
 		{name: "message update event"},
-		{name: "message for messageupdateevent=0", godebug: "messageupdateevent=0"},
+		{name: "message for nomessageupdateevent=1", godebug: "nomessageupdateevent=1"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1282,9 +1282,7 @@ func TestManager_AppendMessage(t *testing.T) {
 			want := *task
 			want.History = []*a2a.Message{msg}
 			want.Generation = 2
-			if tc.godebug == "" {
-				want.Timeline = []*a2a.TimelineEntry{{Message: msg, Generation: 2, Timestamp: task.UpdatedAt}}
-			}
+			want.Timeline = []*a2a.TimelineEntry{{Message: msg, Generation: 2, Timestamp: task.UpdatedAt}}
 			if diff := cmp.Diff(&want, store.MustGet(t, task.ID).Task); diff != "" {
 				t.Fatalf("store.Get() wrong task (-want +got) diff = %s", diff)
 			}

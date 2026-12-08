@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
@@ -204,8 +205,10 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	gen := prevTask.Generation + 1
 	event, updatedAt := recordMutation(event, gen, prevTask)
 	update := event
+	var downgradedMsg *a2a.TaskMessageUpdateEvent
 	if v, ok := event.(*a2a.TaskMessageUpdateEvent); ok && LegacyMessageUpdate(ctx) {
 		update = v.Message
+		downgradedMsg = v
 	}
 	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, update)
 	if err != nil {
@@ -217,6 +220,17 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	// Materializers are not required to track these fields, so they're set on the result.
 	withGen := *task
 	withGen.Generation, withGen.UpdatedAt, withGen.CreatedAt = gen, updatedAt, prevTask.CreatedAt
+	if downgradedMsg != nil {
+		msgCopy, err := utils.DeepCopy(downgradedMsg.Message)
+		if err != nil {
+			return nil, taskstore.TaskVersionMissing, fmt.Errorf("copy message for timeline: %w", err)
+		}
+		withGen.Timeline = append(slices.Clone(withGen.Timeline), &a2a.TimelineEntry{
+			Message:    msgCopy,
+			Generation: downgradedMsg.Generation,
+			Timestamp:  downgradedMsg.Timestamp,
+		})
+	}
 	task = &withGen
 
 	version, err := mgr.store.Update(ctx, &taskstore.UpdateRequest{
@@ -241,10 +255,10 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event) (a2a.Event, task
 	return event, version, nil
 }
 
-// LegacyMessageUpdate reports whether A2AGODEBUG=messageupdateevent=0 restores the behavior of earlier SDK versions,
+// LegacyMessageUpdate reports whether A2AGODEBUG=nomessageupdateevent=1 restores the behavior of earlier SDK versions,
 // where a client message appended to a task is stored as an [a2a.Message] and is not sent to subscribers.
 func LegacyMessageUpdate(ctx context.Context) bool {
-	return godebug.Value(ctx, "messageupdateevent") == "0"
+	return godebug.Value(ctx, "nomessageupdateevent") == "1"
 }
 
 func (mgr *Manager) track(t *a2a.Task, v taskstore.TaskVersion, state a2a.TaskState) {
