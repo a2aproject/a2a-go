@@ -64,6 +64,30 @@ func TestRegistrationAuthParamsValidation(t *testing.T) {
 	}
 }
 
+func TestRegistrationValidateDoesNotLeakClientSecret(t *testing.T) {
+	t.Parallel()
+	const secret = "super-secret-client-credential"
+	tests := []struct {
+		name string
+		reg  Registration
+	}{
+		{name: "missing authority", reg: Registration{ClientID: "cli", ClientSecret: secret}},
+		{name: "missing client ID", reg: Registration{Authority: "https://accounts.example.com", ClientSecret: secret}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := tc.reg.Validate()
+			if err == nil {
+				t.Fatalf("Registration.Validate() error = nil, want non-nil")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("Registration.Validate() error leaked client_secret: %v", err)
+			}
+		})
+	}
+}
+
 func TestClientSecretAndOIDCIDTokenFlow(t *testing.T) {
 	t.Parallel()
 	const secret = "test-desktop-secret"
