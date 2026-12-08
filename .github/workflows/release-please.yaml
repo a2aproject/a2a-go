@@ -11,6 +11,8 @@ name: release-please
 
 jobs:
   release-please:
+    # Limit this workflow run on the official a2aproject/a2a-go repo
+    if: github.repository == 'a2aproject/a2a-go'
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
