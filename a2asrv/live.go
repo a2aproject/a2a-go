@@ -24,19 +24,11 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 )
 
 var errLiveInputUnavailable = a2a.NewError(a2a.ErrUnavailable, "the agent is not accepting input at the moment")
-
-// liveRejection is passed to the handler in place of an input request rejected by a [CallInterceptor].
-type liveRejection struct {
-	event *a2a.StreamError
-}
-
-func (r *liveRejection) Error() string {
-	return r.event.Message
-}
 
 // liveSession binds a live stream to a task. The first request opens a task-lived session; later requests
 // start a new execution only when the task is idle and are rejected while an execution is running.
@@ -180,8 +172,8 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) error {
 }
 
 func (s *liveSession) handle(ctx context.Context, item streamItem[*a2a.StreamRequest]) bool {
-	if rejection, ok := errors.AsType[*liveRejection](item.Err); ok {
-		event := *rejection.event
+	if rejection, ok := errors.AsType[*live.Rejection](item.Err); ok {
+		event := *rejection.Event
 		event.TaskID = s.taskID
 		return s.yield(&event, nil)
 	}

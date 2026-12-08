@@ -28,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 )
 
 type mockHandler struct {
@@ -1206,8 +1207,8 @@ func TestInterceptedHandler_SendLiveMessage_PluginsAndContextPropagation(t *test
 			return func(yield func(a2a.Event, error) bool) {
 				tid := a2a.NewTaskID()
 				for req, err := range input {
-					if rej, ok := errors.AsType[*liveRejection](err); ok {
-						ev := *rej.event
+					if rej, ok := errors.AsType[*live.Rejection](err); ok {
+						ev := *rej.Event
 						ev.TaskID = tid
 						if !yield(&ev, nil) {
 							return

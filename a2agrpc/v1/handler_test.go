@@ -29,6 +29,9 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1/pbconv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/internal/grpcutil"
+	"github.com/a2aproject/a2a-go/v2/internal/testutil/testexecutor"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1296,6 +1299,143 @@ func TestGrpcHandler_GetExtendedAgentCard(t *testing.T) {
 				if !proto.Equal(resp, tt.want) {
 					t.Fatalf("GetExtendedAgentCard() got = %v, want %v", resp, tt.want)
 				}
+			}
+		})
+	}
+}
+
+// v11Handler serves SendLiveMessage as A2A 1.1, which the gRPC handler does not advertise yet.
+type v11Handler struct {
+	a2asrv.RequestHandler
+}
+
+func (h v11Handler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
+		callCtx.ProtocolVersion = a2a.Version11
+	}
+	return h.RequestHandler.SendLiveMessage(ctx, uplink)
+}
+
+func openLiveStream(t *testing.T, first *a2apb.StreamRequest) grpc.BidiStreamingClient[a2apb.StreamRequest, a2apb.StreamResponse] {
+	t.Helper()
+	executor := testexecutor.FromFunction(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			if execCtx.StoredTask == nil && !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+				return
+			}
+			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil)
+		}
+	})
+	client := startTestServer(t, v11Handler{a2asrv.NewHandler(executor)})
+	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(a2a.SvcParamVersion, string(a2a.Version11)))
+	stream, err := client.SendLiveMessage(ctx)
+	if err != nil {
+		t.Fatalf("client.SendLiveMessage() error = %v, want nil", err)
+	}
+	if err := stream.Send(first); err != nil {
+		t.Fatalf("stream.Send() error = %v, want nil", err)
+	}
+	return stream
+}
+
+func liveMessage(id, text string) *a2apb.StreamRequest {
+	msg := &a2apb.Message{MessageId: id, Role: a2apb.Role_ROLE_USER, Parts: []*a2apb.Part{{Content: &a2apb.Part_Text{Text: text}}}}
+	return &a2apb.StreamRequest{Payload: &a2apb.StreamRequest_Request{Request: &a2apb.SendMessageRequest{Message: msg}}}
+}
+
+func recvLive(t *testing.T, stream grpc.BidiStreamingClient[a2apb.StreamRequest, a2apb.StreamResponse], n int) []string {
+	t.Helper()
+	var got []string
+	for range n {
+		resp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("stream.Recv() error = %v, want nil", err)
+		}
+		switch p := resp.Payload.(type) {
+		case *a2apb.StreamResponse_Task:
+			got = append(got, "task "+p.Task.GetStatus().GetState().String())
+		case *a2apb.StreamResponse_StatusUpdate:
+			got = append(got, "status "+p.StatusUpdate.GetStatus().GetState().String())
+		case *a2apb.StreamResponse_MessageUpdate:
+			got = append(got, "message "+p.MessageUpdate.GetMessage().GetParts()[0].GetText())
+		case *a2apb.StreamResponse_Error:
+			if p.Error.GetTaskId() == "" {
+				t.Fatalf("stream.Recv() = %v, want a stream error with the bound task ID", p.Error)
+			}
+			got = append(got, "error "+p.Error.GetCode()+" "+p.Error.GetReferenceId())
+		default:
+			got = append(got, fmt.Sprintf("%T", p))
+		}
+	}
+	return got
+}
+
+// invalidLiveRequests are rejected with a stream error as later requests and fail the call as the first request.
+var invalidLiveRequests = []struct {
+	name          string
+	req           *a2apb.StreamRequest
+	wantStreamErr string
+	wantCallErr   error
+}{
+	{
+		name: "artifact updates",
+		req: &a2apb.StreamRequest{Payload: &a2apb.StreamRequest_Request{Request: &a2apb.SendMessageRequest{
+			ArtifactUpdates: []*a2apb.TaskArtifactUpdateEvent{{Artifact: &a2apb.Artifact{ArtifactId: "a1"}}},
+		}}},
+		wantStreamErr: "error FAILED_PRECONDITION a1",
+		wantCallErr:   a2a.ErrUnsupportedOperation,
+	},
+	{
+		name: "malformed request",
+		req: &a2apb.StreamRequest{Payload: &a2apb.StreamRequest_Request{Request: &a2apb.SendMessageRequest{
+			Message: &a2apb.Message{MessageId: "m2", Parts: []*a2apb.Part{{}}},
+		}}},
+		wantStreamErr: "error INVALID_ARGUMENT m2",
+		wantCallErr:   a2a.ErrInvalidParams,
+	},
+}
+
+func TestGrpcHandler_SendLiveMessage(t *testing.T) {
+	t.Parallel()
+	stream := openLiveStream(t, liveMessage("m1", "hi"))
+	want := []string{"task TASK_STATE_SUBMITTED", "status TASK_STATE_INPUT_REQUIRED"}
+	if diff := cmp.Diff(want, recvLive(t, stream, 2)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+
+	for _, tc := range invalidLiveRequests {
+		if err := stream.Send(tc.req); err != nil {
+			t.Fatalf("%s: stream.Send() error = %v, want nil", tc.name, err)
+		}
+		if diff := cmp.Diff([]string{tc.wantStreamErr}, recvLive(t, stream, 1)); diff != "" {
+			t.Fatalf("%s: SendLiveMessage() wrong result (-want +got) diff = %s", tc.name, diff)
+		}
+	}
+
+	if err := stream.Send(liveMessage("m3", "again")); err != nil {
+		t.Fatalf("stream.Send() error = %v, want nil", err)
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("stream.CloseSend() error = %v, want nil", err)
+	}
+	want = []string{"message again", "status TASK_STATE_INPUT_REQUIRED"}
+	if diff := cmp.Diff(want, recvLive(t, stream, 2)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+	if resp, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("stream.Recv() = (%v, %v), want io.EOF", resp, err)
+	}
+}
+
+func TestGrpcHandler_SendLiveMessage_Errors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range invalidLiveRequests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stream := openLiveStream(t, tc.req)
+			resp, err := stream.Recv()
+			if !errors.Is(grpcutil.FromGRPCError(err), tc.wantCallErr) {
+				t.Fatalf("stream.Recv() = (%v, %v), want error %v", resp, err, tc.wantCallErr)
 			}
 		})
 	}
