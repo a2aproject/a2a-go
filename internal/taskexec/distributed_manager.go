@@ -162,10 +162,7 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	}
 	sub := newRemoteFollowUpSubscription(queue, m.taskStore, taskID, fromVersion)
 	if req.Config != nil && req.Config.IfGenerationMatch != nil {
-		sub.genGuard = &generationGuard{
-			expected:  *req.Config.IfGenerationMatch,
-			messageID: msg.ID,
-		}
+		sub.genGuard = newGenerationGuard(m.taskStore, taskID, *req.Config.IfGenerationMatch, msg.ID)
 	}
 	return sub, nil
 }

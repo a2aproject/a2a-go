@@ -384,7 +384,7 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 			}
 
 			sub := newRemoteSubscription(queue, store, tid)
-			sub.genGuard = &generationGuard{expected: 2, messageID: ownMsg.ID}
+			sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
 
 			var gotEvents []a2a.Event
 			var gotErr error
@@ -417,8 +417,9 @@ func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
 	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
 	snap := &a2a.Task{ID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}, History: []*a2a.Message{ownMsg}}
 
-	sub := newRemoteSubscription(testutil.NewTestEventQueue(), testutil.NewTestTaskStore().WithTasks(t, snap), tid)
-	sub.genGuard = &generationGuard{expected: 2, messageID: ownMsg.ID}
+	store := testutil.NewTestTaskStore().WithTasks(t, snap)
+	sub := newRemoteSubscription(testutil.NewTestEventQueue(), store, tid)
+	sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
 
 	var gotEvents []a2a.Event
 	for ev, err := range sub.Events(t.Context()) {
