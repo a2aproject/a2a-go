@@ -267,8 +267,9 @@ func (s *liveSession) sendExecution(ctx context.Context, sub taskexec.Subscripti
 			}
 			last = gen
 		}
-		// A cluster mode subscription ends on a final event, which an auth-required state is not.
-		if s.h.workQueue != nil && authRequired(event) {
+		// A cluster mode subscription does not end when the execution ends, so the watch takes over on an
+		// interrupted state.
+		if s.h.workQueue != nil && interrupted(event) {
 			return last, true
 		}
 	}
@@ -278,14 +279,15 @@ func (s *liveSession) sendExecution(ctx context.Context, sub taskexec.Subscripti
 	return last, true
 }
 
-func authRequired(event a2a.Event) bool {
+func interrupted(event a2a.Event) bool {
+	var state a2a.TaskState
 	switch v := event.(type) {
 	case *a2a.TaskStatusUpdateEvent:
-		return v.Status.State == a2a.TaskStateAuthRequired
+		state = v.Status.State
 	case *a2a.Task:
-		return v.Status.State == a2a.TaskStateAuthRequired
+		state = v.Status.State
 	}
-	return false
+	return state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired
 }
 
 // emit tracks the task state and yields the event. The configuration of the opening request applies to the task
@@ -379,14 +381,14 @@ func (s *liveSession) drain(ctx context.Context, req *a2a.SendMessageRequest, re
 	if err != nil {
 		return
 	}
-	applied := false
 	for event, err := range sub.Events(ctx) {
 		if err == nil {
-			_, snapshot := event.(*a2a.Task)
-			applied = applied || !snapshot
+			if _, snapshot := event.(*a2a.Task); !snapshot {
+				return
+			}
 			continue
 		}
-		if applied || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		select {

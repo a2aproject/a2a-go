@@ -57,7 +57,7 @@ func newLiveHandler(t *testing.T, executor AgentExecutor, cluster bool, store *t
 	t.Helper()
 	if cluster {
 		opts = append(opts, WithClusterMode(ClusterConfig{
-			QueueManager: finalClosingQueueManager{newCleanableQueueManager(t)},
+			QueueManager: newCleanableQueueManager(t),
 			WorkQueue:    testutil.NewInMemoryWorkQueue(),
 			TaskStore:    store,
 		}))
@@ -65,31 +65,6 @@ func newLiveHandler(t *testing.T, executor AgentExecutor, cluster bool, store *t
 		opts = append(opts, WithTaskStore(store))
 	}
 	return NewHandler(executor, opts...)
-}
-
-// finalClosingQueueManager closes readers after a final event, like the pull queue manager does.
-type finalClosingQueueManager struct{ eventqueue.Manager }
-
-func (m finalClosingQueueManager) CreateReader(ctx context.Context, taskID a2a.TaskID) (eventqueue.Reader, error) {
-	reader, err := m.Manager.CreateReader(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	return &finalClosingReader{Reader: reader}, nil
-}
-
-type finalClosingReader struct {
-	eventqueue.Reader
-	closed bool
-}
-
-func (r *finalClosingReader) Read(ctx context.Context) (*eventqueue.Message, error) {
-	if r.closed {
-		return nil, eventqueue.ErrQueueClosed
-	}
-	msg, err := r.Reader.Read(ctx)
-	r.closed = err == nil && a2aevent.IsFinal(msg.Event)
-	return msg, err
 }
 
 // liveStream sends requests to SendLiveMessage and reads its events one at a time.
@@ -482,7 +457,7 @@ func TestRequestHandler_SendLiveMessage_ClusterReaderTimesOutWhileAgentWorks(t *
 		return execute(ctx, execCtx)
 	}
 	handler := NewHandler(agent, WithClusterMode(ClusterConfig{
-		QueueManager: inactivityTimeoutQueueManager{finalClosingQueueManager{newCleanableQueueManager(t)}},
+		QueueManager: inactivityTimeoutQueueManager{newCleanableQueueManager(t)},
 		WorkQueue:    testutil.NewInMemoryWorkQueue(),
 		TaskStore:    testutil.NewTestTaskStore(),
 	}))

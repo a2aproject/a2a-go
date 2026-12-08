@@ -52,9 +52,15 @@ func TestRemoteSubscription_Events(t *testing.T) {
 			wantEvents: []a2a.Event{&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}},
 		},
 		{
-			name:       "input-required task event ends subscription",
-			events:     []a2a.Event{&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}},
-			wantEvents: []a2a.Event{&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}},
+			name: "input-required task event does not end subscription",
+			events: []a2a.Event{
+				&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+			},
+			wantEvents: []a2a.Event{
+				&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+			},
 		},
 		{
 			name:     "task snapshot emitted before events subscription",
@@ -126,9 +132,15 @@ func TestRemoteSubscription_Events(t *testing.T) {
 			snapshotVersion:   taskstore.TaskVersion(3),
 			cancel:            true,
 			cancelFromVersion: taskstore.TaskVersion(2),
-			events:            []a2a.Event{&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}},
-			eventVersions:     []taskstore.TaskVersion{taskstore.TaskVersion(3)},
-			wantEvents:        []a2a.Event{&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}},
+			events: []a2a.Event{
+				&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}},
+			},
+			eventVersions: []taskstore.TaskVersion{taskstore.TaskVersion(3), taskstore.TaskVersion(4)},
+			wantEvents: []a2a.Event{
+				&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}},
+			},
 		},
 		{
 			name:       "cancel subscription emits terminal snapshot",

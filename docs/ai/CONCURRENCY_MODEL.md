@@ -69,7 +69,7 @@ There are two subscription types:
 - Returns immediately when it receives a terminal event (`IsTerminal`: a `Message` or a terminal task state).
 - **Fallback**: after the queue is closed (execution cleanup), it calls `execution.result.wait(ctx)` to yield the final result. This handles cases where the terminal event wasn't broadcast (e.g., producer panic) and executions where the agent returned in a non-terminal state (the result is the latest task snapshot).
 
-**`remoteSubscription`** (used by `distributedManager`): similar but always starts with a task snapshot from the store and has **no promise fallback** since the execution may be on a different node. It stops on `IsFinal` (`IsTerminal` or `INPUT_REQUIRED`), because it can't observe a remote agent returning. On queue read errors, it returns the error directly.
+**`remoteSubscription`** (used by `distributedManager`): similar but always starts with a task snapshot from the store and has **no promise fallback** since the execution may be on a different node. It stops on `IsTerminal`.
 
 Resubscribe subscriptions (both types) don't emit a non-terminal snapshot whose non-zero generation equals `SubscribeToTaskRequest.LastSeenGeneration`; its version is still used for dedup.
 
@@ -166,7 +166,7 @@ After `processor.Process` succeeds, the consumer writes the event to the broadca
 Live streams (`SendLiveMessage`) stay bound to a task across executions. `Watch` registers when it is called, not when it is iterated:
 
 - **Local mode:** the queue of an execution is destroyed when it ends, so a reader can't be kept. A registered watcher gets a reader created in `createExecution`, under the mutex, before the execution starts, so the execution is delivered in full. A cancelation without an execution notifies watchers with a nil queue, and they reload the stored task. After a queue closes, the watcher reloads the stored task, which covers events that were saved but not broadcast.
-- **Cluster mode:** queues are not destroyed, so a reader can receive the events of every execution. A reader can still close or time out (the pull reader stops after an interrupted or terminal event, or an inactivity timeout), and the watcher then creates a new reader and reloads the stored task. A reader which delivered nothing new is replaced after `watchReopenDelay`, so the watch doesn't spin on an interrupted task.
+- **Cluster mode:** queues are not destroyed, so a reader can receive the events of every execution. A reader can still close or time out (the pull reader stops after a terminal event or an inactivity timeout), and the watcher then creates a new reader and reloads the stored task. A reader which delivered nothing new is replaced after `watchReopenDelay`, so the watch doesn't spin on a reader which closes right away.
 
 Events are deduplicated by generation. Changes the watcher could not see as events are sent as a `Task` snapshot.
 
