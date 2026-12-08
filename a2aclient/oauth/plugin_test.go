@@ -1020,9 +1020,23 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 		},
 		SecurityRequirements: a2a.SecurityRequirementsOptions{{"pairing": nil}, {"oidc": nil}},
 	}
+	inlineCard := &a2a.AgentCard{
+		Name: "optional-inline-oauth",
+		SecuritySchemes: a2a.NamedSecuritySchemes{
+			"pairing": a2a.HTTPAuthSecurityScheme{Scheme: "Bearer"},
+			"oauth": a2a.OAuth2SecurityScheme{
+				Flows: a2a.AuthorizationCodeOAuthFlow{
+					AuthorizationURL: oidcAS.URL + "/authorize",
+					TokenURL:         oidcAS.URL + "/token",
+				},
+			},
+		},
+		SecurityRequirements: a2a.SecurityRequirementsOptions{{"pairing": nil}, {"oauth": nil}},
+	}
 
 	tests := []struct {
 		name      string
+		card      *a2a.AgentCard
 		clients   []Registration
 		challenge string
 		wantClass string
@@ -1030,12 +1044,14 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 	}{
 		{
 			name:      "token-exchange-only metadata falls back to card OIDC scheme",
+			card:      card,
 			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
 			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, agentSrv.URL+wellKnownResourceMetadata),
 			wantClass: "sign-in required",
 		},
 		{
 			name:      "plain Bearer challenge without metadata falls back to card OIDC scheme and merges scope",
+			card:      card,
 			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
 			challenge: `Bearer realm="a2a", scope="email"`,
 			wantClass: "sign-in required",
@@ -1043,12 +1059,21 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 		},
 		{
 			name:      "missing client for card OIDC issuer surfaces NoClientError",
+			card:      card,
 			clients:   nil,
 			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, agentSrv.URL+wellKnownResourceMetadata),
 			wantClass: "no client",
 		},
 		{
+			name:      "missing client for inline optional card OAuth flow surfaces NoClientError",
+			card:      inlineCard,
+			clients:   nil,
+			challenge: `Bearer realm="a2a"`,
+			wantClass: "no client",
+		},
+		{
 			name:      "basic challenge does not trigger OAuth card fallback",
+			card:      card,
 			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
 			challenge: `Basic realm="a2a"`,
 			wantClass: "unclassified *a2a.Error",
@@ -1062,7 +1087,7 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 			req := a2aclient.Request{
 				BaseURL:         agentSrv.URL,
 				ProtocolBinding: a2a.TransportProtocolJSONRPC,
-				Card:            card,
+				Card:            tc.card,
 				ServiceParams:   a2aclient.ServiceParams{},
 			}
 			_, err := runPlugin(t.Context(), m, req, unauthenticated(tc.challenge))

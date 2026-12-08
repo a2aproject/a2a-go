@@ -248,6 +248,17 @@ func (m *Manager) Discover(ctx context.Context, target string, card *a2a.AgentCa
 // requirementForCard returns the requirement card declares for calls to
 // baseURL, with the caching described at [Manager.Discover].
 func (m *Manager) requirementForCard(ctx context.Context, card *a2a.AgentCard, baseURL string) (*Requirement, error) {
+	r, err := m.cachedCardRequirement(ctx, card, baseURL)
+	// A card that accepts other credentials requires nothing when its OAuth
+	// options fail, but that answer is cached like a failure.
+	var skipped *skippedOptionsError
+	if errors.As(err, &skipped) {
+		return nil, nil
+	}
+	return r, err
+}
+
+func (m *Manager) cachedCardRequirement(ctx context.Context, card *a2a.AgentCard, baseURL string) (*Requirement, error) {
 	key := cardReqKey{card: card, baseURL: baseURL}
 	m.mu.Lock()
 	c, ok := m.cardReqs.get(key)
@@ -260,12 +271,6 @@ func (m *Manager) requirementForCard(ctx context.Context, card *a2a.AgentCard, b
 			m.cardReqs.put(key, c, maxCachedCardRequirements)
 			m.mu.Unlock()
 		}
-	}
-	// A card that accepts other credentials requires nothing when its OAuth
-	// options fail, but that answer is cached like a failure.
-	var skipped *skippedOptionsError
-	if errors.As(c.err, &skipped) {
-		return nil, nil
 	}
 	return c.value.clone(), c.err
 }

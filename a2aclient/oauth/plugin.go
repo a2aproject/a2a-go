@@ -252,16 +252,17 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 		return nil, fmt.Errorf("%w: %w", derr, err)
 	case derr != nil || r == nil:
 		if req.Card != nil {
-			cardReq, cerr := p.m.requirementForCard(ctx, req.Card, req.BaseURL)
+			cardReq, cerr := p.m.cachedCardRequirement(ctx, req.Card, req.BaseURL)
 			switch {
-			case errors.As(cerr, &nc), errors.As(cerr, &ac):
-				return nil, fmt.Errorf("%w: %w", cerr, err)
+			case errors.As(cerr, &nc):
+				return nil, fmt.Errorf("%w: %w", nc, err)
+			case errors.As(cerr, &ac):
+				return nil, fmt.Errorf("%w: %w", ac, err)
 			case cerr == nil && cardReq != nil:
-				rc := *cardReq
 				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
-					rc.Scopes = normalizeScopes(slices.Concat(rc.Scopes, scopes))
+					cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
 				}
-				r = &rc
+				r = cardReq
 			}
 		}
 		if r == nil {
