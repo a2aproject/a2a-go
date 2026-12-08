@@ -165,7 +165,7 @@ func (m *Manager) tokens() tokenClient {
 
 func (m *Manager) tokensFor(issuer, clientID string) tokenClient {
 	tc := m.tokens()
-	tc.clientSecret = clientSecretFor(m.Clients, issuer, clientID)
+	tc.auth = clientAuthFor(m.Clients, issuer, clientID)
 	return tc
 }
 
@@ -367,7 +367,8 @@ func wantsBearer(chs []challenge) bool {
 }
 
 // key returns the grant key and client for a requirement. Scopes come from
-// override, else the requirement, else the client registration.
+// override, else the requirement, else the client registration; "openid" is
+// added when the registration has UseIDToken set.
 func (m *Manager) key(req *Requirement, override []string) (grantKey, clientChoice, error) {
 	choice, err := selectClient(m.Clients, m.DefaultClientID, req.Endpoints)
 	if err != nil {
@@ -379,6 +380,9 @@ func (m *Manager) key(req *Requirement, override []string) (grantKey, clientChoi
 	}
 	if len(scopes) == 0 {
 		scopes = choice.Scopes
+	}
+	if choice.UseIDToken && !slices.Contains(scopes, "openid") {
+		scopes = append(slices.Clone(scopes), "openid")
 	}
 	return newGrantKey(req.Endpoints.Issuer, choice.ClientID, req.Resource, scopes), choice, nil
 }
@@ -712,8 +716,10 @@ func (m *Manager) pruneNarrower(ctx context.Context, key grantKey) error {
 // read from the store. The grant is removed even when revocation fails, so the
 // client stops using it either way; the error then says why the server did not
 // revoke it, and is [ErrNoRevocationEndpoint] when the server does not support
-// revocation. A grant without tokens, such as one the server already
-// invalidated, is removed with an error saying there was nothing to revoke.
+// revocation. An ID-token-only grant without a refresh token is removed locally
+// without calling the revocation endpoint. A grant without tokens, such as one
+// the server already invalidated, is removed with an error saying there was
+// nothing to revoke.
 func (m *Manager) Revoke(ctx context.Context, g Grant) error {
 	key := g.key()
 	stored, err := m.get(ctx, key)

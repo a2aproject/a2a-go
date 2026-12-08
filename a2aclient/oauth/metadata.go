@@ -150,6 +150,8 @@ type fetcher struct {
 	client *http.Client
 	// noLoopback refuses URLs on loopback hosts; see forAgent.
 	noLoopback bool
+	// auth authenticates POST requests to token, device and revocation endpoints.
+	auth clientAuth
 }
 
 // forAgent returns a fetcher for the metadata an agent points to. Unless the

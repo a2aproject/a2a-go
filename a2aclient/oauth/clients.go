@@ -33,6 +33,21 @@ const (
 	ClientSourceCIMD ClientSource = "cimd-default"
 )
 
+// ClientAuthMethod selects how [Registration.ClientSecret] is sent to the
+// authorization server's token, device authorization and revocation endpoints
+// (RFC 6749 §2.3.1).
+type ClientAuthMethod string
+
+const (
+	// ClientAuthPost sends client_id and client_secret in the form body. It is
+	// the default when ClientSecret is set and ClientAuthMethod is empty.
+	ClientAuthPost ClientAuthMethod = "client_secret_post"
+	// ClientAuthBasic sends client_id and client_secret in an HTTP Basic
+	// Authorization header (URL-encoded per RFC 6749 §2.3.1) and omits them
+	// from the form body.
+	ClientAuthBasic ClientAuthMethod = "client_secret_basic"
+)
+
 // Registration is a client registration from configuration.
 type Registration struct {
 	// Authority is the issuer identifier of the authorization server.
@@ -44,6 +59,9 @@ type Registration struct {
 	// clients whose server requires one alongside PKCE (such as Google). It is
 	// never written to the grant store.
 	ClientSecret string `json:"client_secret,omitempty"`
+	// ClientAuthMethod selects how ClientSecret is sent: [ClientAuthPost]
+	// (default) or [ClientAuthBasic]. Requires ClientSecret to be set.
+	ClientAuthMethod ClientAuthMethod `json:"client_auth_method,omitempty"`
 	// Scopes are requested when the agent names none.
 	Scopes []string `json:"scopes,omitempty"`
 	// OmitResource leaves the RFC 8707 resource indicator out of the requests to
@@ -51,9 +69,9 @@ type Registration struct {
 	// Microsoft identity platform when the resource is not an application ID URI.
 	OmitResource bool `json:"omit_resource,omitempty"`
 	// UseIDToken stores and sends the OpenID Connect id_token as the Bearer
-	// token instead of access_token, requests and verifies a nonce on
-	// authorization-code sign-in, reads expiry from the JWT exp claim, and
-	// updates the token from id_token on refresh.
+	// token instead of access_token, ensures the "openid" scope is requested,
+	// requests and verifies a nonce on authorization-code sign-in, reads expiry
+	// from the JWT exp claim, and updates the token from id_token on refresh.
 	UseIDToken bool `json:"use_id_token,omitempty"`
 	// AuthParams are extra query parameters appended to the authorization URL,
 	// for provider-specific options such as access_type=offline or
@@ -83,13 +101,22 @@ type clientChoice struct {
 }
 
 // Validate checks that the registration names an authority, served over https (http
-// only on loopback), a client ID, and valid AuthParams.
+// only on loopback), a client ID, a valid ClientAuthMethod, and valid AuthParams.
 func (r Registration) Validate() error {
 	if r.Authority == "" || r.ClientID == "" {
 		return fmt.Errorf("invalid client registration (authority=%q, client_id=%q): authority and client ID are required", r.Authority, r.ClientID)
 	}
 	if err := checkSecureURL(r.Authority); err != nil {
 		return fmt.Errorf("invalid client registration authority: %w", err)
+	}
+	switch r.ClientAuthMethod {
+	case "":
+	case ClientAuthPost, ClientAuthBasic:
+		if r.ClientSecret == "" {
+			return fmt.Errorf("invalid client registration for %s: client_auth_method %q requires client_secret", r.Authority, r.ClientAuthMethod)
+		}
+	default:
+		return fmt.Errorf("invalid client registration for %s: unsupported client_auth_method %q", r.Authority, r.ClientAuthMethod)
 	}
 	for k := range r.AuthParams {
 		if k == "" {
@@ -102,15 +129,14 @@ func (r Registration) Validate() error {
 	return nil
 }
 
-// clientSecretFor returns the configured client secret for issuer and clientID,
-// or "" when none is configured.
-func clientSecretFor(regs []Registration, issuer, clientID string) string {
+// clientAuthFor returns the client credentials for issuer and clientID.
+func clientAuthFor(regs []Registration, issuer, clientID string) clientAuth {
 	for _, r := range regs {
 		if sameIssuer(r.Authority, issuer) && r.ClientID == clientID {
-			return r.ClientSecret
+			return clientAuth{clientID: clientID, clientSecret: r.ClientSecret, method: r.ClientAuthMethod}
 		}
 	}
-	return ""
+	return clientAuth{clientID: clientID}
 }
 
 // selectClient picks the registration for an authorization server, falling back

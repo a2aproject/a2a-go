@@ -53,10 +53,10 @@ type tokenClient struct {
 	httpClient *http.Client
 
 	// timeout replaces defaultHTTPTimeout when httpClient is nil.
-	timeout      time.Duration
-	now          func() time.Time
-	sleep        func(ctx context.Context, d time.Duration) error
-	clientSecret string
+	timeout time.Duration
+	now     func() time.Time
+	sleep   func(ctx context.Context, d time.Duration) error
+	auth    clientAuth
 }
 
 func (c tokenClient) fetcher() fetcher {
@@ -68,6 +68,15 @@ func (c tokenClient) fetcher() fetcher {
 	default:
 		return fetcher{client: defaultHTTPClient}
 	}
+}
+
+func (c tokenClient) authFetcher(clientID string) fetcher {
+	f := c.fetcher()
+	f.auth = c.auth
+	if f.auth.clientID == "" {
+		f.auth.clientID = clientID
+	}
+	return f
 }
 
 func (c tokenClient) clock() time.Time {
@@ -244,12 +253,13 @@ func (ar *authorizationRequest) parseRedirect(query url.Values) (string, error) 
 
 // ExchangeCode exchanges an authorization code returned for ar for a grant.
 func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest, code string) (*Grant, error) {
-	form := withClientSecret(tokenForm(grantTypeAuthorizationCode, ar.Key.ClientID, resourceIndicator(ar.Key, ar.OmitResource)), c.clientSecret)
+	form := tokenForm(grantTypeAuthorizationCode, ar.Key.ClientID, resourceIndicator(ar.Key, ar.OmitResource))
 	form.Set("code", code)
 	form.Set("redirect_uri", ar.RedirectURI)
 	form.Set("code_verifier", ar.Verifier)
+	f := c.authFetcher(ar.Key.ClientID)
 	if ar.UseIDToken {
-		t, nonce, expiry, err := c.fetcher().idToken(ctx, ar.Endpoints.Token, form)
+		t, nonce, expiry, err := f.idToken(ctx, ar.Endpoints.Token, form)
 		if err != nil {
 			return nil, err
 		}
@@ -258,7 +268,7 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 		}
 		return c.newIDTokenGrant(ar.Endpoints, ar.Key, ar.OmitResource, t, expiry), nil
 	}
-	t, err := c.fetcher().token(ctx, ar.Endpoints.Token, form)
+	t, err := f.token(ctx, ar.Endpoints.Token, form)
 	if err != nil {
 		return nil, err
 	}
@@ -315,9 +325,6 @@ func (c tokenClient) StartDeviceAuthorization(ctx context.Context, e Endpoints, 
 		return nil, fmt.Errorf("%w: %s", ErrNoDeviceAuthorizationEndpoint, e.Issuer)
 	}
 	form := url.Values{"client_id": {key.ClientID}}
-	if c.clientSecret != "" {
-		form.Set("client_secret", c.clientSecret)
-	}
 	if len(key.Scopes) > 0 {
 		form.Set("scope", strings.Join(key.Scopes, " "))
 	}
@@ -325,7 +332,7 @@ func (c tokenClient) StartDeviceAuthorization(ctx context.Context, e Endpoints, 
 		form.Set("resource", r)
 	}
 	var resp deviceAuthorizationResponse
-	if err := c.fetcher().postForm(ctx, e.DeviceAuthorization, form, &resp); err != nil {
+	if err := c.authFetcher(key.ClientID).postForm(ctx, e.DeviceAuthorization, form, &resp); err != nil {
 		return nil, fmt.Errorf("starting the device authorization: %w", err)
 	}
 	verification := resp.VerificationURI
@@ -384,17 +391,18 @@ func (c tokenClient) PollDeviceAuthorization(ctx context.Context, da *deviceAuth
 			}
 			return nil, fmt.Errorf("waiting for the device authorization: %w", err)
 		}
-		form := withClientSecret(tokenForm(grantTypeDeviceCode, da.Key.ClientID, resourceIndicator(da.Key, da.OmitResource)), c.clientSecret)
+		form := tokenForm(grantTypeDeviceCode, da.Key.ClientID, resourceIndicator(da.Key, da.OmitResource))
 		form.Set("device_code", da.deviceCode)
+		f := c.authFetcher(da.Key.ClientID)
 		var (
 			t      *tokenResponse
 			expiry time.Time
 			err    error
 		)
 		if da.UseIDToken {
-			t, _, expiry, err = c.fetcher().idToken(pollCtx, da.Endpoints.Token, form)
+			t, _, expiry, err = f.idToken(pollCtx, da.Endpoints.Token, form)
 		} else {
-			t, err = c.fetcher().token(pollCtx, da.Endpoints.Token, form)
+			t, err = f.token(pollCtx, da.Endpoints.Token, form)
 		}
 		switch {
 		case err == nil:
@@ -443,10 +451,11 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 	if g.RefreshToken == "" {
 		return nil, errors.New("the grant has no refresh token")
 	}
-	form := withClientSecret(tokenForm(grantTypeRefreshToken, g.ClientID, resourceIndicator(g.key(), g.OmitResource)), c.clientSecret)
+	form := tokenForm(grantTypeRefreshToken, g.ClientID, resourceIndicator(g.key(), g.OmitResource))
 	form.Set("refresh_token", g.RefreshToken)
+	f := c.authFetcher(g.ClientID)
 	if g.UseIDToken {
-		t, _, expiry, err := c.fetcher().idToken(ctx, g.Endpoints.Token, form)
+		t, _, expiry, err := f.idToken(ctx, g.Endpoints.Token, form)
 		if err != nil {
 			return nil, err
 		}
@@ -454,7 +463,7 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 		updated.applyIDToken(t, c.clock(), expiry)
 		return updated, nil
 	}
-	t, err := c.fetcher().token(ctx, g.Endpoints.Token, form)
+	t, err := f.token(ctx, g.Endpoints.Token, form)
 	if err != nil {
 		return nil, err
 	}
@@ -464,9 +473,16 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 }
 
 // Revoke revokes the grant's refresh token, or its access token when it has none
-// (RFC 7009). It returns [ErrNoRevocationEndpoint] when the server does not
-// support revocation.
+// (RFC 7009). An ID-token-only grant without a refresh token is not revocable
+// under RFC 7009 and returns nil without calling the revocation endpoint. It
+// returns [ErrNoRevocationEndpoint] when the server does not support revocation.
 func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
+	if g.UseIDToken && g.RefreshToken == "" {
+		if g.AccessToken == "" {
+			return errors.New("the grant has no token to revoke")
+		}
+		return nil
+	}
 	if g.Endpoints.Revocation == "" {
 		return fmt.Errorf("%w: %s", ErrNoRevocationEndpoint, g.Endpoints.Issuer)
 	}
@@ -478,10 +494,7 @@ func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
 		return errors.New("the grant has no token to revoke")
 	}
 	form := url.Values{"token": {token}, "token_type_hint": {hint}, "client_id": {g.ClientID}}
-	if c.clientSecret != "" {
-		form.Set("client_secret", c.clientSecret)
-	}
-	return c.fetcher().postForm(ctx, g.Endpoints.Revocation, form, nil)
+	return c.authFetcher(g.ClientID).postForm(ctx, g.Endpoints.Revocation, form, nil)
 }
 
 // checkKeyIssuer checks that key is for the authorization server of e, unless e

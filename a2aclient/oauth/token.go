@@ -22,9 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +76,32 @@ func (n flexInt) seconds() time.Duration {
 	return time.Duration(n) * time.Second
 }
 
+type clientAuth struct {
+	clientID     string
+	clientSecret string
+	method       ClientAuthMethod
+}
+
+func (a clientAuth) active() bool {
+	return a.clientID != "" || a.clientSecret != ""
+}
+
+func (a clientAuth) apply(form url.Values, header http.Header) {
+	if a.clientSecret != "" && a.method == ClientAuthBasic {
+		form.Del("client_id")
+		form.Del("client_secret")
+		creds := url.QueryEscape(a.clientID) + ":" + url.QueryEscape(a.clientSecret)
+		header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(creds)))
+		return
+	}
+	if a.clientID != "" {
+		form.Set("client_id", a.clientID)
+	}
+	if a.clientSecret != "" {
+		form.Set("client_secret", a.clientSecret)
+	}
+}
+
 // postForm posts form values to an authorization server endpoint and decodes a
 // JSON response into out. OAuth error responses are returned as *Error.
 // Redirects are not followed: a redirected POST would resend the form, which may
@@ -82,12 +110,23 @@ func (f fetcher) postForm(ctx context.Context, endpoint string, form url.Values,
 	if err := checkSecureURL(endpoint); err != nil {
 		return err
 	}
+	var authHeader http.Header
+	if f.auth.active() {
+		cloned := make(url.Values, len(form)+2)
+		for k, v := range form {
+			cloned[k] = slices.Clone(v)
+		}
+		authHeader = make(http.Header, 1)
+		f.auth.apply(cloned, authHeader)
+		form = cloned
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
+	maps.Copy(req.Header, authHeader)
 	client := *f.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
@@ -191,13 +230,6 @@ func tokenForm(grantType, clientID, resource string) url.Values {
 	form := url.Values{"grant_type": {grantType}, "client_id": {clientID}}
 	if resource != "" {
 		form.Set("resource", resource)
-	}
-	return form
-}
-
-func withClientSecret(form url.Values, secret string) url.Values {
-	if secret != "" {
-		form.Set("client_secret", secret)
 	}
 	return form
 }
