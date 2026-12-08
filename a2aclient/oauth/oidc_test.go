@@ -18,9 +18,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -299,5 +301,179 @@ func TestAuthParamsDeterministicAndNonOverriding(t *testing.T) {
 	}
 	if got := u.Query().Get("access_type"); got != "offline" {
 		t.Fatalf("auth URL access_type = %q, want %q", got, "offline")
+	}
+}
+
+func TestRegistrationClientAuthMethodValidation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		reg     Registration
+		wantErr string
+	}{
+		{
+			name: "client_secret_basic with secret",
+			reg:  Registration{Authority: "https://as.example.com", ClientID: "cli", ClientSecret: "sec", ClientAuthMethod: ClientAuthBasic},
+		},
+		{
+			name: "client_secret_post with secret",
+			reg:  Registration{Authority: "https://as.example.com", ClientID: "cli", ClientSecret: "sec", ClientAuthMethod: ClientAuthPost},
+		},
+		{
+			name:    "method without secret rejected",
+			reg:     Registration{Authority: "https://as.example.com", ClientID: "cli", ClientAuthMethod: ClientAuthBasic},
+			wantErr: "requires client_secret",
+		},
+		{
+			name:    "unsupported method rejected",
+			reg:     Registration{Authority: "https://as.example.com", ClientID: "cli", ClientSecret: "sec", ClientAuthMethod: "private_key_jwt"},
+			wantErr: "unsupported client_auth_method",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := tc.reg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Registration.Validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Registration.Validate() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestClientAuthBasicFlow(t *testing.T) {
+	t.Parallel()
+	const (
+		clientID = "client+id:1"
+		secret   = "sec+ret/with:chars%20"
+		resource = "https://agent.example.com"
+	)
+	as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
+		ClientSecret:     secret,
+		ClientAuthMethod: string(ClientAuthBasic),
+	})
+	now := time.Now()
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:        as.URL,
+			ClientID:         clientID,
+			ClientSecret:     secret,
+			ClientAuthMethod: ClientAuthBasic,
+		}},
+		Store: NewMemoryStore(),
+		now:   func() time.Time { return now },
+		sleep: func(context.Context, time.Duration) error { return nil },
+	}
+	req := &Requirement{Endpoints: testEndpoints(as), Resource: resource}
+
+	g, err := m.SignIn(t.Context(), req, SignInOptions{ShowURL: oauthtest.Browser(t)})
+	if err != nil {
+		t.Fatalf("Manager.SignIn(basic) error = %v, want nil", err)
+	}
+	if form := as.LastForm("/token"); form.Has("client_id") || form.Has("client_secret") {
+		t.Fatalf("/token form leaked basic credentials: %v", form)
+	}
+
+	now = g.ExpiresAt.Add(-30 * time.Second)
+	if _, err := m.Token(t.Context(), resource); err != nil {
+		t.Fatalf("Manager.Token(basic refresh) error = %v, want nil", err)
+	}
+	if err := m.Revoke(t.Context(), *g); err != nil {
+		t.Fatalf("Manager.Revoke(basic) error = %v, want nil", err)
+	}
+	if got := as.Revoked(); len(got) != 1 || got[0] != g.RefreshToken {
+		t.Fatalf("AuthServer.Revoked() = %v, want [%q]", got, g.RefreshToken)
+	}
+
+	dg, err := m.SignIn(t.Context(), req, SignInOptions{
+		ShowCode: func(dc DeviceCode) { oauthtest.Browser(t)(dc.VerificationURIComplete) },
+	})
+	if err != nil {
+		t.Fatalf("Manager.SignIn(device basic) error = %v, want nil", err)
+	}
+	if dg.AccessToken == "" {
+		t.Fatalf("Manager.SignIn(device basic) returned empty AccessToken")
+	}
+	if form := as.LastForm("/device"); form.Has("client_id") || form.Has("client_secret") {
+		t.Fatalf("/device form leaked basic credentials: %v", form)
+	}
+}
+
+func TestUseIDTokenEnsuresOpenIDScope(t *testing.T) {
+	t.Parallel()
+	as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
+		OIDCOnly: true,
+		IDTokens: true,
+	})
+	const resource = "https://agent.example.com"
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:    as.URL,
+			ClientID:     "test-client",
+			Scopes:       []string{"openid", "email"},
+			OmitResource: true,
+			UseIDToken:   true,
+		}},
+		Store: NewMemoryStore(),
+	}
+	req := &Requirement{Endpoints: testEndpoints(as), Resource: resource, Scopes: []string{"email"}}
+
+	g, err := m.SignIn(t.Context(), req, SignInOptions{ShowURL: oauthtest.Browser(t)})
+	if err != nil {
+		t.Fatalf("Manager.SignIn() error = %v, want nil", err)
+	}
+	if got := strings.Fields(as.LastAuthorizeQuery().Get("scope")); !slices.Contains(got, "openid") || !slices.Contains(got, "email") {
+		t.Fatalf("authorization scope = %v, want containing openid and email", got)
+	}
+	stored, err := m.grantForRequirement(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Manager.grantForRequirement() error = %v, want nil", err)
+	}
+	if stored == nil || stored.AccessToken != g.AccessToken {
+		t.Fatalf("Manager.grantForRequirement() = %v, want stored ID-token grant", stored)
+	}
+}
+
+func TestRevokeIDTokenOnlyGrantSkipsEndpoint(t *testing.T) {
+	t.Parallel()
+	revokeCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		revokeCalled = true
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+
+	store := NewMemoryStore()
+	g := Grant{
+		Issuer:      srv.URL,
+		ClientID:    "cli",
+		Resource:    "https://agent.example.com",
+		AccessToken: "hdr.pay.sig",
+		UseIDToken:  true,
+		Endpoints: Endpoints{
+			Issuer:        srv.URL,
+			Authorization: srv.URL + "/auth",
+			Token:         srv.URL + "/token",
+			Revocation:    srv.URL + "/revoke",
+		},
+	}
+	if err := store.Put(t.Context(), g); err != nil {
+		t.Fatalf("Store.Put() error = %v", err)
+	}
+	m := &Manager{Store: store, HTTPClient: srv.Client()}
+	if err := m.Revoke(t.Context(), g); err != nil {
+		t.Fatalf("Manager.Revoke(id_token only) error = %v, want nil", err)
+	}
+	if revokeCalled {
+		t.Fatalf("revocation endpoint was called for an ID-token-only grant")
+	}
+	if _, err := store.Get(t.Context(), g.ID()); !errors.Is(err, ErrGrantNotFound) {
+		t.Fatalf("Store.Get() after Revoke error = %v, want %v", err, ErrGrantNotFound)
 	}
 }

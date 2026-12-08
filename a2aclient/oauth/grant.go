@@ -75,6 +75,18 @@ func (k grantKey) equal(o grantKey) bool {
 	return k.Issuer == o.Issuer && k.ClientID == o.ClientID && k.Resource == o.Resource && slices.Equal(k.Scopes, o.Scopes)
 }
 
+// ExchangeEndpoints are the endpoints of an RFC 8693 token-exchange server
+// whose tokens a [Grant] holds, used to refresh and revoke them while
+// [Grant.Endpoints] keeps the identity provider's endpoints for re-sign-in.
+type ExchangeEndpoints struct {
+	// Issuer is the issuer identifier of the token-exchange server.
+	Issuer string `json:"issuer,omitempty"`
+	// Token is the token endpoint used to refresh an exchanged grant.
+	Token string `json:"token,omitempty"`
+	// Revocation is the revocation endpoint used to revoke an exchanged grant.
+	Revocation string `json:"revocation,omitempty"`
+}
+
 // Grant is a stored authorization: the tokens and the endpoints to refresh and
 // revoke them with. A grant is identified by its issuer, client ID, resource and
 // requested scopes; see [Grant.ID].
@@ -106,8 +118,9 @@ type Grant struct {
 	// ExpiresAt is when the access token expires; zero when the server did not
 	// say.
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
-	// Endpoints are those of the server that issued the grant, used to refresh
-	// and revoke it.
+	// Endpoints are those of the authorization server the grant was obtained
+	// from, used to refresh and revoke it unless Exchange is set, and to
+	// re-sign-in.
 	Endpoints Endpoints `json:"endpoints"`
 	// CreatedAt is when the grant was obtained.
 	CreatedAt time.Time `json:"created_at,omitzero"`
@@ -121,18 +134,11 @@ type Grant struct {
 	// UseIDToken reports that AccessToken holds an OpenID Connect id_token, so
 	// refreshes extract id_token and its JWT exp claim rather than access_token.
 	UseIDToken bool `json:"use_id_token,omitempty"`
-	// Exchanged reports that the grant was obtained via RFC 8693 token exchange
-	// at the agent's authorization server rather than directly from the identity
-	// provider, so refreshes and revocations use ExchangeTokenEndpoint and
-	// ExchangeRevocationEndpoint without the IdP's client secret.
-	Exchanged bool `json:"exchanged,omitempty"`
-	// ExchangeTokenEndpoint is the agent's token endpoint used to refresh an
-	// exchanged grant, keeping Endpoints pointing at the identity provider.
-	ExchangeTokenEndpoint string `json:"exchange_token_endpoint,omitempty"`
-	// ExchangeRevocationEndpoint is the agent's revocation endpoint used to
-	// revoke an exchanged grant, keeping Endpoints pointing at the identity
-	// provider.
-	ExchangeRevocationEndpoint string `json:"exchange_revocation_endpoint,omitempty"`
+	// Exchange, when non-nil, records the RFC 8693 token-exchange server whose
+	// token is stored in AccessToken; refreshes and revocations use Exchange's
+	// endpoints instead of Endpoints without sending the identity provider's
+	// client credentials.
+	Exchange *ExchangeEndpoints `json:"exchange,omitempty"`
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,
@@ -164,6 +170,10 @@ func (g *Grant) clone() *Grant {
 	c := *g
 	c.Scopes = slices.Clone(g.Scopes)
 	c.GrantedScopes = slices.Clone(g.GrantedScopes)
+	if g.Exchange != nil {
+		ex := *g.Exchange
+		c.Exchange = &ex
+	}
 	return &c
 }
 

@@ -307,7 +307,11 @@ func rejectedGrantError(g *Grant, chs []challenge, err error) *SignInRequiredErr
 	if !ok || bc.Params["error"] != "insufficient_scope" {
 		return &SignInRequiredError{Requirement: r, Reason: "the agent rejected the stored grant", Err: err}
 	}
-	r.Scopes = normalizeScopes(slices.Concat(r.Scopes, splitScopes(bc.Params["scope"])))
+	if g.Exchange != nil {
+		r.ExchangeScopes = normalizeScopes(splitScopes(bc.Params["scope"]))
+	} else {
+		r.Scopes = normalizeScopes(slices.Concat(r.Scopes, splitScopes(bc.Params["scope"])))
+	}
 	return &SignInRequiredError{Requirement: r, Reason: "the agent asked for more scopes than the stored grant has", Err: err}
 }
 

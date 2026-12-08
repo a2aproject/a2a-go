@@ -15,6 +15,7 @@
 package oauth
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -56,7 +57,8 @@ type tokenClient struct {
 	timeout      time.Duration
 	now          func() time.Time
 	sleep        func(ctx context.Context, d time.Duration) error
-	clientSecret string
+	auth         clientAuth
+	exchangeAuth clientAuth
 }
 
 func (c tokenClient) fetcher() fetcher {
@@ -68,6 +70,21 @@ func (c tokenClient) fetcher() fetcher {
 	default:
 		return fetcher{client: defaultHTTPClient}
 	}
+}
+
+func (c tokenClient) authFetcher(clientID string) fetcher {
+	f := c.fetcher()
+	f.auth = c.auth
+	if f.auth.clientID == "" {
+		f.auth.clientID = clientID
+	}
+	return f
+}
+
+func (c tokenClient) exchangeFetcher() fetcher {
+	f := c.fetcher()
+	f.auth = c.exchangeAuth
+	return f
 }
 
 func (c tokenClient) clock() time.Time {
@@ -249,12 +266,13 @@ func (ar *authorizationRequest) parseRedirect(query url.Values) (string, error) 
 
 // ExchangeCode exchanges an authorization code returned for ar for a grant.
 func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest, code string) (*Grant, error) {
-	form := withClientSecret(tokenForm(grantTypeAuthorizationCode, ar.Key.ClientID, resourceIndicator(ar.Key, ar.OmitResource)), c.clientSecret)
+	form := tokenForm(grantTypeAuthorizationCode, ar.Key.ClientID, resourceIndicator(ar.Key, ar.OmitResource))
 	form.Set("code", code)
 	form.Set("redirect_uri", ar.RedirectURI)
 	form.Set("code_verifier", ar.Verifier)
-	if ar.UseIDToken || ar.ExchangeTarget != nil {
-		t, nonce, expiry, err := c.fetcher().idToken(ctx, ar.Endpoints.Token, form)
+	f := c.authFetcher(ar.Key.ClientID)
+	if ar.UseIDToken {
+		t, nonce, expiry, err := f.idToken(ctx, ar.Endpoints.Token, form)
 		if err != nil {
 			return nil, err
 		}
@@ -262,34 +280,49 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 			return nil, errors.New("id_token nonce does not match the authorization request")
 		}
 		if ar.ExchangeTarget != nil {
-			return c.exchangeIDToken(ctx, ar.ExchangeTarget, ar.Endpoints, ar.Key, ar.OmitResource, t.IDToken)
+			return c.exchangeToken(ctx, ar.ExchangeTarget, ar.Endpoints, ar.Key, ar.OmitResource, t.IDToken, tokenTypeIDToken)
 		}
 		return c.newIDTokenGrant(ar.Endpoints, ar.Key, ar.OmitResource, t, expiry), nil
 	}
-	t, err := c.fetcher().token(ctx, ar.Endpoints.Token, form)
+	t, err := f.token(ctx, ar.Endpoints.Token, form)
 	if err != nil {
 		return nil, err
+	}
+	if ar.ExchangeTarget != nil {
+		return c.exchangeToken(ctx, ar.ExchangeTarget, ar.Endpoints, ar.Key, ar.OmitResource, t.AccessToken, tokenTypeAccessToken)
 	}
 	return c.newGrant(ar.Endpoints, ar.Key, ar.OmitResource, t), nil
 }
 
-// exchangeIDToken trades an OpenID Connect id_token for an agent-scoped access
-// token via RFC 8693 token exchange.
-func (c tokenClient) exchangeIDToken(ctx context.Context, target *tokenExchangeTarget, idpEndpoints Endpoints, key grantKey, omitResource bool, idToken string) (*Grant, error) {
+// exchangeToken trades a subject token (ID token or access token) for an
+// agent-scoped access token via RFC 8693 token exchange.
+func (c tokenClient) exchangeToken(ctx context.Context, target *tokenExchangeTarget, idpEndpoints Endpoints, key grantKey, omitIdPResource bool, subjectToken, subjectTokenType string) (*Grant, error) {
 	form := url.Values{
 		"grant_type":         {grantTypeTokenExchange},
-		"subject_token":      {idToken},
-		"subject_token_type": {tokenTypeIDToken},
+		"subject_token":      {subjectToken},
+		"subject_token_type": {subjectTokenType},
 	}
-	t, err := c.fetcher().token(ctx, target.TokenEndpoint, form)
+	if !target.OmitResource && target.Resource != "" {
+		form.Set("resource", target.Resource)
+	}
+	if len(target.Scopes) > 0 {
+		form.Set("scope", strings.Join(target.Scopes, " "))
+	}
+	t, err := c.exchangeFetcher().token(ctx, target.TokenEndpoint, form)
 	if err != nil {
 		return nil, err
 	}
-	g := c.newGrant(idpEndpoints, key, omitResource, t)
-	g.Exchanged = true
-	g.ExchangeRevocationEndpoint = target.RevocationEndpoint
+	g := c.newGrant(idpEndpoints, key, omitIdPResource, t)
+	// An exchanged token's scopes belong to the target server's domain rather
+	// than the IdP's; keeping them in GrantedScopes would make Manager.lookup
+	// fail subpath checks against the IdP scopes in key.Scopes.
+	g.GrantedScopes = nil
+	g.Exchange = &ExchangeEndpoints{
+		Issuer:     target.Issuer,
+		Revocation: target.RevocationEndpoint,
+	}
 	if t.RefreshToken != "" {
-		g.ExchangeTokenEndpoint = target.TokenEndpoint
+		g.Exchange.Token = target.TokenEndpoint
 	}
 	return g, nil
 }
@@ -318,6 +351,8 @@ type deviceAuthorization struct {
 	OmitResource bool
 	// UseIDToken reports that polling stores id_token instead of access_token.
 	UseIDToken bool
+	// ExchangeTarget, when set, exchanges the obtained token via RFC 8693.
+	ExchangeTarget *tokenExchangeTarget
 
 	deviceCode string
 }
@@ -344,9 +379,6 @@ func (c tokenClient) StartDeviceAuthorization(ctx context.Context, e Endpoints, 
 		return nil, fmt.Errorf("%w: %s", ErrNoDeviceAuthorizationEndpoint, e.Issuer)
 	}
 	form := url.Values{"client_id": {key.ClientID}}
-	if c.clientSecret != "" {
-		form.Set("client_secret", c.clientSecret)
-	}
 	if len(key.Scopes) > 0 {
 		form.Set("scope", strings.Join(key.Scopes, " "))
 	}
@@ -354,7 +386,7 @@ func (c tokenClient) StartDeviceAuthorization(ctx context.Context, e Endpoints, 
 		form.Set("resource", r)
 	}
 	var resp deviceAuthorizationResponse
-	if err := c.fetcher().postForm(ctx, e.DeviceAuthorization, form, &resp); err != nil {
+	if err := c.authFetcher(key.ClientID).postForm(ctx, e.DeviceAuthorization, form, &resp); err != nil {
 		return nil, fmt.Errorf("starting the device authorization: %w", err)
 	}
 	verification := resp.VerificationURI
@@ -413,22 +445,29 @@ func (c tokenClient) PollDeviceAuthorization(ctx context.Context, da *deviceAuth
 			}
 			return nil, fmt.Errorf("waiting for the device authorization: %w", err)
 		}
-		form := withClientSecret(tokenForm(grantTypeDeviceCode, da.Key.ClientID, resourceIndicator(da.Key, da.OmitResource)), c.clientSecret)
+		form := tokenForm(grantTypeDeviceCode, da.Key.ClientID, resourceIndicator(da.Key, da.OmitResource))
 		form.Set("device_code", da.deviceCode)
+		f := c.authFetcher(da.Key.ClientID)
 		var (
 			t      *tokenResponse
 			expiry time.Time
 			err    error
 		)
 		if da.UseIDToken {
-			t, _, expiry, err = c.fetcher().idToken(pollCtx, da.Endpoints.Token, form)
+			t, _, expiry, err = f.idToken(pollCtx, da.Endpoints.Token, form)
 		} else {
-			t, err = c.fetcher().token(pollCtx, da.Endpoints.Token, form)
+			t, err = f.token(pollCtx, da.Endpoints.Token, form)
 		}
 		switch {
 		case err == nil:
 			if da.UseIDToken {
+				if da.ExchangeTarget != nil {
+					return c.exchangeToken(ctx, da.ExchangeTarget, da.Endpoints, da.Key, da.OmitResource, t.IDToken, tokenTypeIDToken)
+				}
 				return c.newIDTokenGrant(da.Endpoints, da.Key, da.OmitResource, t, expiry), nil
+			}
+			if da.ExchangeTarget != nil {
+				return c.exchangeToken(ctx, da.ExchangeTarget, da.Endpoints, da.Key, da.OmitResource, t.AccessToken, tokenTypeAccessToken)
 			}
 			return c.newGrant(da.Endpoints, da.Key, da.OmitResource, t), nil
 		case pollCtx.Err() != nil && ctx.Err() == nil:
@@ -472,17 +511,28 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 	if g.RefreshToken == "" {
 		return nil, errors.New("the grant has no refresh token")
 	}
-	tokenEndpoint := g.Endpoints.Token
-	if g.Exchanged {
-		if g.ExchangeTokenEndpoint == "" {
+	if g.Exchange != nil {
+		if g.Exchange.Token == "" {
 			return nil, errors.New("the exchanged grant has no token endpoint for refresh")
 		}
-		tokenEndpoint = g.ExchangeTokenEndpoint
+		form := url.Values{
+			"grant_type":    {grantTypeRefreshToken},
+			"refresh_token": {g.RefreshToken},
+		}
+		t, err := c.exchangeFetcher().token(ctx, g.Exchange.Token, form)
+		if err != nil {
+			return nil, err
+		}
+		updated := g.clone()
+		updated.apply(t, c.clock())
+		updated.GrantedScopes = nil
+		return updated, nil
 	}
-	form := withClientSecret(tokenForm(grantTypeRefreshToken, g.ClientID, resourceIndicator(g.key(), g.OmitResource)), c.clientSecret)
+	form := tokenForm(grantTypeRefreshToken, g.ClientID, resourceIndicator(g.key(), g.OmitResource))
 	form.Set("refresh_token", g.RefreshToken)
+	f := c.authFetcher(g.ClientID)
 	if g.UseIDToken {
-		t, _, expiry, err := c.fetcher().idToken(ctx, tokenEndpoint, form)
+		t, _, expiry, err := f.idToken(ctx, g.Endpoints.Token, form)
 		if err != nil {
 			return nil, err
 		}
@@ -490,7 +540,7 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 		updated.applyIDToken(t, c.clock(), expiry)
 		return updated, nil
 	}
-	t, err := c.fetcher().token(ctx, tokenEndpoint, form)
+	t, err := f.token(ctx, g.Endpoints.Token, form)
 	if err != nil {
 		return nil, err
 	}
@@ -500,14 +550,31 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 }
 
 // Revoke revokes the grant's refresh token, or its access token when it has none
-// (RFC 7009). It returns [ErrNoRevocationEndpoint] when the server does not
-// support revocation.
+// (RFC 7009). An ID-token-only grant without a refresh token is not revocable
+// under RFC 7009 and returns nil without calling the revocation endpoint. It
+// returns [ErrNoRevocationEndpoint] when the server does not support revocation.
 func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
-	revocationEndpoint := g.Endpoints.Revocation
-	if g.Exchanged {
-		revocationEndpoint = g.ExchangeRevocationEndpoint
+	if g.Exchange != nil {
+		if g.Exchange.Revocation == "" {
+			return fmt.Errorf("%w: %s", ErrNoRevocationEndpoint, cmp.Or(g.Exchange.Issuer, g.Resource))
+		}
+		token, hint := g.RefreshToken, "refresh_token"
+		if token == "" {
+			token, hint = g.AccessToken, "access_token"
+		}
+		if token == "" {
+			return errors.New("the grant has no token to revoke")
+		}
+		form := url.Values{"token": {token}, "token_type_hint": {hint}}
+		return c.exchangeFetcher().postForm(ctx, g.Exchange.Revocation, form, nil)
 	}
-	if revocationEndpoint == "" {
+	if g.UseIDToken && g.RefreshToken == "" {
+		if g.AccessToken == "" {
+			return errors.New("the grant has no token to revoke")
+		}
+		return nil
+	}
+	if g.Endpoints.Revocation == "" {
 		return fmt.Errorf("%w: %s", ErrNoRevocationEndpoint, g.Endpoints.Issuer)
 	}
 	token, hint := g.RefreshToken, "refresh_token"
@@ -518,10 +585,7 @@ func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
 		return errors.New("the grant has no token to revoke")
 	}
 	form := url.Values{"token": {token}, "token_type_hint": {hint}, "client_id": {g.ClientID}}
-	if c.clientSecret != "" {
-		form.Set("client_secret", c.clientSecret)
-	}
-	return c.fetcher().postForm(ctx, revocationEndpoint, form, nil)
+	return c.authFetcher(g.ClientID).postForm(ctx, g.Endpoints.Revocation, form, nil)
 }
 
 // checkKeyIssuer checks that key is for the authorization server of e, unless e

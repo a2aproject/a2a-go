@@ -151,6 +151,8 @@ type fetcher struct {
 	client *http.Client
 	// noLoopback refuses URLs on loopback hosts; see forAgent.
 	noLoopback bool
+	// auth authenticates POST requests to token, device and revocation endpoints.
+	auth clientAuth
 }
 
 // forAgent returns a fetcher for the metadata an agent points to. Unless the
@@ -395,25 +397,37 @@ func metadataScope(rawURL string) string {
 var errNoResourceMetadata = errors.New("no protected resource metadata")
 
 type tokenExchangeTarget struct {
+	Issuer             string
 	Resource           string
 	TokenEndpoint      string
 	RevocationEndpoint string
+	OmitResource       bool
+	Scopes             []string
 }
 
 // tokenExchangeTarget probes resource's RFC 9728 Protected Resource Metadata
-// and RFC 8414 Authorization Server Metadata for RFC 8693 token exchange support
-// on an authorization server distinct from idpIssuer.
-// Any absence or failure returns nil so direct sign-in proceeds.
-func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, idpIssuer string) *tokenExchangeTarget {
+// (using metadataURL when given, else well-known locations) and RFC 8414
+// Authorization Server Metadata for RFC 8693 token exchange support on an
+// authorization server distinct from idpIssuer. It returns (nil, nil) when no
+// metadata is published or none of the servers advertise token exchange, and a
+// non-nil error on network, server, or cancellation failures.
+func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL, idpIssuer string) (*tokenExchangeTarget, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(resource)
 	if err != nil || u.Host == "" {
-		return nil
+		return nil, nil
 	}
 	f = f.forAgent(resource)
-	prm, err := f.resourceMetadata(ctx, u, "")
-	if err != nil || prm == nil {
-		return nil
+	prm, err := f.resourceMetadata(ctx, u, metadataURL)
+	if errors.Is(err, errNoResourceMetadata) {
+		return nil, nil
 	}
+	if err != nil || prm == nil {
+		return nil, err
+	}
+	var errs []error
 	tried := 0
 	for _, issuer := range prm.AuthorizationServers {
 		if tried >= maxAuthorizationServers {
@@ -424,7 +438,14 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, idpIssuer st
 			continue
 		}
 		meta, err := f.serverMetadata(ctx, issuer)
-		if err != nil || meta == nil {
+		if errors.Is(err, errNoServerMetadata) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if meta == nil {
 			continue
 		}
 		if idpIssuer != "" && sameIssuer(meta.Issuer, idpIssuer) {
@@ -433,7 +454,8 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, idpIssuer st
 		if !slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) || meta.TokenEndpoint == "" {
 			continue
 		}
-		if f.checkURL(meta.TokenEndpoint) != nil {
+		if err := f.checkURL(meta.TokenEndpoint); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		rev := meta.RevocationEndpoint
@@ -441,10 +463,14 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, idpIssuer st
 			rev = ""
 		}
 		return &tokenExchangeTarget{
+			Issuer:             meta.Issuer,
 			Resource:           NormalizeResource(prm.Resource),
 			TokenEndpoint:      meta.TokenEndpoint,
 			RevocationEndpoint: rev,
-		}
+		}, nil
 	}
-	return nil
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return nil, nil
 }

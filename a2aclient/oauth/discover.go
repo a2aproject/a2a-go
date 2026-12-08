@@ -41,6 +41,13 @@ type Requirement struct {
 	// credentials, such as an API key, or with none, so a missing grant is not an
 	// error: the request goes out without one and the agent decides.
 	Optional bool
+	// ResourceMetadataURL is an explicit RFC 9728 Protected Resource Metadata
+	// URL advertised by the agent (for example via WWW-Authenticate
+	// resource_metadata), consulted during RFC 8693 token-exchange discovery.
+	ResourceMetadataURL string
+	// ExchangeScopes are scopes requested from an RFC 8693 token-exchange
+	// server rather than from the identity provider.
+	ExchangeScopes []string
 }
 
 // requirementFromCard returns the requirement a card declares for calls to

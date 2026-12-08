@@ -33,6 +33,41 @@ const (
 	ClientSourceCIMD ClientSource = "cimd-default"
 )
 
+// ClientAuthMethod selects how [Registration.ClientSecret] is sent to the
+// authorization server's token, device authorization and revocation endpoints
+// (RFC 6749 §2.3.1).
+type ClientAuthMethod string
+
+const (
+	// ClientAuthPost sends client_id and client_secret in the form body. It is
+	// the default when ClientSecret is set and ClientAuthMethod is empty.
+	ClientAuthPost ClientAuthMethod = "client_secret_post"
+	// ClientAuthBasic sends client_id and client_secret in an HTTP Basic
+	// Authorization header (URL-encoded per RFC 6749 §2.3.1) and omits them
+	// from the form body.
+	ClientAuthBasic ClientAuthMethod = "client_secret_basic"
+)
+
+// TokenExchangeConfig controls RFC 8693 token exchange when a target resource's
+// Protected Resource Metadata advertises a distinct authorization server
+// supporting urn:ietf:params:oauth:grant-type:token-exchange.
+type TokenExchangeConfig struct {
+	// BindNonceToResource sets the OpenID Connect authorization request nonce
+	// to base64url(SHA-256(NormalizeResource(resource))) so the exchange server
+	// can verify the ID token was obtained for that resource. Requires
+	// [Registration.UseIDToken] and the authorization code flow.
+	BindNonceToResource bool `json:"bind_nonce_to_resource,omitempty"`
+	// AuthParams replaces [Registration.AuthParams] on authorization requests
+	// that will be followed by token exchange, for example omitting
+	// provider-specific offline-access parameters when the IdP refresh token is
+	// not kept. When nil, [Registration.AuthParams] is used; set a non-nil
+	// empty map to send no extra parameters.
+	AuthParams map[string]string `json:"auth_params,omitempty"`
+	// OmitResource leaves the RFC 8707 resource parameter out of RFC 8693 token
+	// exchange requests.
+	OmitResource bool `json:"omit_resource,omitempty"`
+}
+
 // Registration is a client registration from configuration.
 type Registration struct {
 	// Authority is the issuer identifier of the authorization server.
@@ -44,6 +79,9 @@ type Registration struct {
 	// clients whose server requires one alongside PKCE (such as Google). It is
 	// never written to the grant store.
 	ClientSecret string `json:"client_secret,omitempty"`
+	// ClientAuthMethod selects how ClientSecret is sent: [ClientAuthPost]
+	// (default) or [ClientAuthBasic]. Requires ClientSecret to be set.
+	ClientAuthMethod ClientAuthMethod `json:"client_auth_method,omitempty"`
 	// Scopes are requested when the agent names none.
 	Scopes []string `json:"scopes,omitempty"`
 	// OmitResource leaves the RFC 8707 resource indicator out of the requests to
@@ -51,14 +89,18 @@ type Registration struct {
 	// Microsoft identity platform when the resource is not an application ID URI.
 	OmitResource bool `json:"omit_resource,omitempty"`
 	// UseIDToken stores and sends the OpenID Connect id_token as the Bearer
-	// token instead of access_token, requests and verifies a nonce on
-	// authorization-code sign-in, reads expiry from the JWT exp claim, and
-	// updates the token from id_token on refresh.
+	// token instead of access_token, ensures the "openid" scope is requested,
+	// requests and verifies a nonce on authorization-code sign-in, reads expiry
+	// from the JWT exp claim, and updates the token from id_token on refresh.
 	UseIDToken bool `json:"use_id_token,omitempty"`
 	// AuthParams are extra query parameters appended to the authorization URL,
 	// for provider-specific options such as access_type=offline or
 	// prompt=select_account. Reserved OAuth/OIDC parameters cannot be set here.
 	AuthParams map[string]string `json:"auth_params,omitempty"`
+	// TokenExchange, when non-nil, enables RFC 8693 token exchange for this
+	// registration when the target resource advertises a distinct token-exchange
+	// authorization server.
+	TokenExchange *TokenExchangeConfig `json:"token_exchange,omitempty"`
 }
 
 // reservedAuthParams are query parameters controlled by the OAuth/OIDC flow
@@ -83,7 +125,7 @@ type clientChoice struct {
 }
 
 // Validate checks that the registration names an authority, served over https (http
-// only on loopback), a client ID, and valid AuthParams.
+// only on loopback), a client ID, a valid ClientAuthMethod, and valid AuthParams.
 func (r Registration) Validate() error {
 	if r.Authority == "" || r.ClientID == "" {
 		return fmt.Errorf("invalid client registration (authority=%q, client_id=%q): authority and client ID are required", r.Authority, r.ClientID)
@@ -91,26 +133,70 @@ func (r Registration) Validate() error {
 	if err := checkSecureURL(r.Authority); err != nil {
 		return fmt.Errorf("invalid client registration authority: %w", err)
 	}
-	for k := range r.AuthParams {
-		if k == "" {
-			return fmt.Errorf("invalid client registration for %s: auth_params contains an empty parameter name", r.Authority)
+	switch r.ClientAuthMethod {
+	case "":
+	case ClientAuthPost, ClientAuthBasic:
+		if r.ClientSecret == "" {
+			return fmt.Errorf("invalid client registration for %s: client_auth_method %q requires client_secret", r.Authority, r.ClientAuthMethod)
 		}
-		if reservedAuthParams[strings.ToLower(k)] {
-			return fmt.Errorf("invalid client registration for %s: auth_params may not override reserved parameter %q", r.Authority, k)
+	default:
+		return fmt.Errorf("invalid client registration for %s: unsupported client_auth_method %q", r.Authority, r.ClientAuthMethod)
+	}
+	if err := validateAuthParams(r.Authority, "auth_params", r.AuthParams); err != nil {
+		return err
+	}
+	if r.TokenExchange != nil {
+		if r.TokenExchange.BindNonceToResource && !r.UseIDToken {
+			return fmt.Errorf("invalid client registration for %s: token_exchange.bind_nonce_to_resource requires use_id_token", r.Authority)
+		}
+		if err := validateAuthParams(r.Authority, "token_exchange.auth_params", r.TokenExchange.AuthParams); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// clientSecretFor returns the configured client secret for issuer and clientID,
-// or "" when none is configured.
-func clientSecretFor(regs []Registration, issuer, clientID string) string {
-	for _, r := range regs {
-		if sameIssuer(r.Authority, issuer) && r.ClientID == clientID {
-			return r.ClientSecret
+func validateAuthParams(authority, field string, params map[string]string) error {
+	for k := range params {
+		if k == "" {
+			return fmt.Errorf("invalid client registration for %s: %s contains an empty parameter name", authority, field)
+		}
+		if reservedAuthParams[strings.ToLower(k)] {
+			return fmt.Errorf("invalid client registration for %s: %s may not override reserved parameter %q", authority, field, k)
 		}
 	}
-	return ""
+	return nil
+}
+
+// clientAuthFor returns the client credentials for issuer and clientID.
+func clientAuthFor(regs []Registration, issuer, clientID string) clientAuth {
+	for _, r := range regs {
+		if sameIssuer(r.Authority, issuer) && r.ClientID == clientID {
+			return clientAuth{clientID: clientID, clientSecret: r.ClientSecret, method: r.ClientAuthMethod}
+		}
+	}
+	return clientAuth{clientID: clientID}
+}
+
+// exchangeAuthFor returns client credentials for a token-exchange server when
+// exactly one registration matches its issuer, and an empty clientAuth otherwise.
+func exchangeAuthFor(regs []Registration, issuer string) clientAuth {
+	if issuer == "" {
+		return clientAuth{}
+	}
+	var match *Registration
+	for i := range regs {
+		if sameIssuer(regs[i].Authority, issuer) {
+			if match != nil {
+				return clientAuth{}
+			}
+			match = &regs[i]
+		}
+	}
+	if match == nil {
+		return clientAuth{}
+	}
+	return clientAuth{clientID: match.ClientID, clientSecret: match.ClientSecret, method: match.ClientAuthMethod}
 }
 
 // selectClient picks the registration for an authorization server, falling back
