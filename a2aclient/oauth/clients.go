@@ -86,7 +86,7 @@ type clientChoice struct {
 // only on loopback), a client ID, and valid AuthParams.
 func (r Registration) Validate() error {
 	if r.Authority == "" || r.ClientID == "" {
-		return fmt.Errorf("invalid client registration %+v: authority and client ID are required", r)
+		return fmt.Errorf("invalid client registration (authority=%q, client_id=%q): authority and client ID are required", r.Authority, r.ClientID)
 	}
 	if err := checkSecureURL(r.Authority); err != nil {
 		return fmt.Errorf("invalid client registration authority: %w", err)
