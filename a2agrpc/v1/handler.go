@@ -16,11 +16,16 @@ package a2agrpc
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
 	"github.com/a2aproject/a2a-go/v2/internal/grpcutil"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -79,22 +84,28 @@ func (h *Handler) SendStreamingMessage(pbReq *a2apb.SendMessageRequest, stream g
 	}
 
 	ctx, callCtx := withCallContext(stream.Context())
-	for event, err := range h.handler.SendStreamingMessage(ctx, req) {
-		if err != nil {
-			return grpcutil.ToGRPCError(err)
-		}
-		pbResp, err := pbconv.ToProtoStreamResponse(event)
-		if err != nil {
-			return status.Errorf(codes.Internal, "failed to convert response: %v", err)
-		}
-		err = stream.Send(pbResp)
-		if err != nil {
-			return status.Errorf(codes.Aborted, "failed to send response: %v", err)
+	return sendEvents(stream, callCtx, h.handler.SendStreamingMessage(ctx, req))
+}
+
+// SendLiveMessage implements a2apb.A2AServiceServer.
+func (h *Handler) SendLiveMessage(stream grpc.BidiStreamingServer[a2apb.StreamRequest, a2apb.StreamResponse]) error {
+	uplink := func(yield func(*a2a.StreamRequest, error) bool) {
+		for {
+			pbReq, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(fromProtoLiveRequest(pbReq)) {
+				return
+			}
 		}
 	}
-	stream.SetTrailer(toTrailer(callCtx))
-
-	return nil
+	ctx, callCtx := withCallContext(stream.Context())
+	return sendEvents(stream, callCtx, h.handler.SendLiveMessage(ctx, uplink))
 }
 
 // GetTask implements a2apb.A2AServiceServer.
@@ -174,22 +185,7 @@ func (h *Handler) SubscribeToTask(pbReq *a2apb.SubscribeToTaskRequest, stream gr
 	}
 
 	ctx, callCtx := withCallContext(stream.Context())
-	for event, err := range h.handler.SubscribeToTask(ctx, req) {
-		if err != nil {
-			return grpcutil.ToGRPCError(err)
-		}
-		pbResp, err := pbconv.ToProtoStreamResponse(event)
-		if err != nil {
-			return status.Errorf(codes.Internal, "failed to convert response: %v", err)
-		}
-		err = stream.Send(pbResp)
-		if err != nil {
-			return status.Errorf(codes.Aborted, "failed to send response: %v", err)
-		}
-	}
-	stream.SetTrailer(toTrailer(callCtx))
-
-	return nil
+	return sendEvents(stream, callCtx, h.handler.SubscribeToTask(ctx, req))
 }
 
 // CreateTaskPushNotificationConfig implements a2apb.A2AServiceServer.
@@ -302,6 +298,42 @@ func (h *Handler) DeleteTaskPushNotificationConfig(ctx context.Context, pbReq *a
 	}
 
 	return &emptypb.Empty{}, nil
+}
+
+// fromProtoLiveRequest converts an uplink request. A request which can't be handled is rejected with a
+// [live.Rejection].
+func fromProtoLiveRequest(pbReq *a2apb.StreamRequest) (*a2a.StreamRequest, error) {
+	referenceID := pbReq.GetRequest().GetMessage().GetMessageId()
+	if updates := pbReq.GetRequest().GetArtifactUpdates(); len(updates) > 0 {
+		if referenceID == "" {
+			referenceID = updates[0].GetArtifact().GetArtifactId()
+		}
+		err := fmt.Errorf("artifact updates are not supported: %w", a2a.ErrUnsupportedOperation)
+		return nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID, err)}
+	}
+	req, err := pbconv.FromProtoStreamRequest(pbReq)
+	if err != nil {
+		err = fmt.Errorf("failed to convert request: %v: %w", err, a2a.ErrInvalidParams)
+		return nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID, err)}
+	}
+	return req, nil
+}
+
+func sendEvents(stream grpc.ServerStreamingServer[a2apb.StreamResponse], callCtx *a2asrv.CallContext, events iter.Seq2[a2a.Event, error]) error {
+	for event, err := range events {
+		if err != nil {
+			return grpcutil.ToGRPCError(err)
+		}
+		pbResp, err := pbconv.ToProtoStreamResponse(event)
+		if err != nil {
+			return status.Errorf(codes.Internal, "failed to convert response: %v", err)
+		}
+		if err := stream.Send(pbResp); err != nil {
+			return status.Errorf(codes.Aborted, "failed to send response: %v", err)
+		}
+	}
+	stream.SetTrailer(toTrailer(callCtx))
+	return nil
 }
 
 func withCallContext(ctx context.Context) (context.Context, *a2asrv.CallContext) {
