@@ -394,35 +394,6 @@ func TestRequestHandler_SendLiveMessage_Errors(t *testing.T) {
 	}
 }
 
-func TestRequestHandler_SendLiveMessage_ClusterReaderClosedAfterSnapshot(t *testing.T) {
-	t.Parallel()
-	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
-	store := testutil.NewTestTaskStore().WithTasks(t, task)
-	var readers atomic.Int32
-	qm := testutil.NewTestQueueManager()
-	qm.CreateReaderFunc = func(ctx context.Context, taskID a2a.TaskID) (eventqueue.Reader, error) {
-		readers.Add(1)
-		read := false
-		queue := testutil.NewTestEventQueue()
-		queue.ReadFunc = func(ctx context.Context) (*eventqueue.Message, error) {
-			if read {
-				return nil, eventqueue.ErrQueueClosed
-			}
-			read = true
-			return &eventqueue.Message{Event: task}, nil
-		}
-		return queue, nil
-	}
-	handler := NewHandler(newLiveAgent(), WithClusterMode(ClusterConfig{QueueManager: qm, WorkQueue: testutil.NewInMemoryWorkQueue(), TaskStore: store}))
-	stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
-	stream.read(1)
-
-	time.Sleep(200 * time.Millisecond)
-	if got := readers.Load(); got > 3 {
-		t.Fatalf("queueManager.CreateReader() calls = %d, want at most 3", got)
-	}
-}
-
 // inactivityTimeoutQueueManager creates readers which fail a read without events within 100ms, like the pull queue reader.
 type inactivityTimeoutQueueManager struct{ eventqueue.Manager }
 

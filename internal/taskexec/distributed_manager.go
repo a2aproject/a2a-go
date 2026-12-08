@@ -59,9 +59,6 @@ type distributedManager struct {
 
 var _ Manager = (*distributedManager)(nil)
 
-// watchReopenDelay is the delay before a watch replaces a reader which was closed without delivering new events.
-const watchReopenDelay = time.Second
-
 // NewDistributedManager creates a new [Manager] instance which uses WorkQueue for work distribution across A2A cluster.
 func NewDistributedManager(cfg DistributedManagerConfig) Manager {
 	frontend := &distributedManager{
@@ -185,19 +182,10 @@ func (m *distributedManager) Watch(ctx context.Context, taskID a2a.TaskID, after
 				yield(nil, fmt.Errorf("failed to get event queue: %w", err))
 				return
 			}
-			last := w.last
 			ok := w.yieldQueue(ctx, queue, true)
 			safeCloseReader(ctx, queue)
 			if !ok {
 				return
-			}
-			// A reader which closed without delivering new events is replaced after a delay.
-			if w.last == last {
-				select {
-				case <-time.After(watchReopenDelay):
-				case <-ctx.Done():
-					return
-				}
 			}
 			queue, err = m.queueManager.CreateReader(ctx, taskID)
 		}

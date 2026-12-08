@@ -166,7 +166,7 @@ After `processor.Process` succeeds, the consumer writes the event to the broadca
 Live streams (`SendLiveMessage`) stay bound to a task across executions. `Watch` registers when it is called, not when it is iterated:
 
 - **Local mode:** the queue of an execution is destroyed when it ends, so a reader can't be kept. A registered watcher gets a reader created in `createExecution`, under the mutex, before the execution starts, so the execution is delivered in full. A cancelation without an execution notifies watchers with a nil queue, and they reload the stored task. After a queue closes, the watcher reloads the stored task, which covers events that were saved but not broadcast.
-- **Cluster mode:** queues are not destroyed, so a reader can receive the events of every execution. A reader can still close or time out (the pull reader stops after a terminal event or an inactivity timeout), and the watcher then creates a new reader and reloads the stored task. A reader which delivered nothing new is replaced after `watchReopenDelay`, so the watch doesn't spin on a reader which closes right away.
+- **Cluster mode:** queues are not destroyed, so a reader can receive the events of every execution. A reader can still close or time out (the pull reader stops after a terminal event or an inactivity timeout), and the watcher then creates a new reader and reloads the stored task.
 
 Events are deduplicated by generation. Changes the watcher could not see as events are sent as a `Task` snapshot.
 
