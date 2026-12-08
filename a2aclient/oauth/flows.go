@@ -285,13 +285,12 @@ func (c tokenClient) exchangeIDToken(ctx context.Context, target *tokenExchangeT
 	if err != nil {
 		return nil, err
 	}
-	grantEndpoints := idpEndpoints
-	grantEndpoints.Revocation = target.RevocationEndpoint
-	if t.RefreshToken != "" {
-		grantEndpoints.Token = target.TokenEndpoint
-	}
-	g := c.newGrant(grantEndpoints, key, omitResource, t)
+	g := c.newGrant(idpEndpoints, key, omitResource, t)
 	g.Exchanged = true
+	g.ExchangeRevocationEndpoint = target.RevocationEndpoint
+	if t.RefreshToken != "" {
+		g.ExchangeTokenEndpoint = target.TokenEndpoint
+	}
 	return g, nil
 }
 
@@ -473,10 +472,17 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 	if g.RefreshToken == "" {
 		return nil, errors.New("the grant has no refresh token")
 	}
+	tokenEndpoint := g.Endpoints.Token
+	if g.Exchanged {
+		if g.ExchangeTokenEndpoint == "" {
+			return nil, errors.New("the exchanged grant has no token endpoint for refresh")
+		}
+		tokenEndpoint = g.ExchangeTokenEndpoint
+	}
 	form := withClientSecret(tokenForm(grantTypeRefreshToken, g.ClientID, resourceIndicator(g.key(), g.OmitResource)), c.clientSecret)
 	form.Set("refresh_token", g.RefreshToken)
 	if g.UseIDToken {
-		t, _, expiry, err := c.fetcher().idToken(ctx, g.Endpoints.Token, form)
+		t, _, expiry, err := c.fetcher().idToken(ctx, tokenEndpoint, form)
 		if err != nil {
 			return nil, err
 		}
@@ -484,7 +490,7 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 		updated.applyIDToken(t, c.clock(), expiry)
 		return updated, nil
 	}
-	t, err := c.fetcher().token(ctx, g.Endpoints.Token, form)
+	t, err := c.fetcher().token(ctx, tokenEndpoint, form)
 	if err != nil {
 		return nil, err
 	}
@@ -497,7 +503,11 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 // (RFC 7009). It returns [ErrNoRevocationEndpoint] when the server does not
 // support revocation.
 func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
-	if g.Endpoints.Revocation == "" {
+	revocationEndpoint := g.Endpoints.Revocation
+	if g.Exchanged {
+		revocationEndpoint = g.ExchangeRevocationEndpoint
+	}
+	if revocationEndpoint == "" {
 		return fmt.Errorf("%w: %s", ErrNoRevocationEndpoint, g.Endpoints.Issuer)
 	}
 	token, hint := g.RefreshToken, "refresh_token"
@@ -511,7 +521,7 @@ func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
 	if c.clientSecret != "" {
 		form.Set("client_secret", c.clientSecret)
 	}
-	return c.fetcher().postForm(ctx, g.Endpoints.Revocation, form, nil)
+	return c.fetcher().postForm(ctx, revocationEndpoint, form, nil)
 }
 
 // checkKeyIssuer checks that key is for the authorization server of e, unless e
@@ -543,9 +553,9 @@ func pkceChallenge(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// URLBinding returns the nonce that binds an OpenID Connect ID token to
-// agentURL (base64url(SHA-256(agentURL without trailing slash))), preventing
+// urlBinding returns the nonce that binds an OpenID Connect ID token to
+// agentURL (base64url(SHA-256(NormalizeResource(agentURL)))), preventing
 // one agent from replaying a shared-client ID token at another.
-func URLBinding(agentURL string) string {
-	return pkceChallenge(strings.TrimSuffix(agentURL, "/"))
+func urlBinding(agentURL string) string {
+	return pkceChallenge(NormalizeResource(agentURL))
 }

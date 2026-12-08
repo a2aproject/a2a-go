@@ -395,14 +395,16 @@ func metadataScope(rawURL string) string {
 var errNoResourceMetadata = errors.New("no protected resource metadata")
 
 type tokenExchangeTarget struct {
+	Resource           string
 	TokenEndpoint      string
 	RevocationEndpoint string
 }
 
 // tokenExchangeTarget probes resource's RFC 9728 Protected Resource Metadata
-// and RFC 8414 Authorization Server Metadata for RFC 8693 token exchange support.
+// and RFC 8414 Authorization Server Metadata for RFC 8693 token exchange support
+// on an authorization server distinct from idpIssuer.
 // Any absence or failure returns nil so direct sign-in proceeds.
-func (f fetcher) tokenExchangeTarget(ctx context.Context, resource string) *tokenExchangeTarget {
+func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, idpIssuer string) *tokenExchangeTarget {
 	u, err := url.Parse(resource)
 	if err != nil || u.Host == "" {
 		return nil
@@ -418,8 +420,14 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource string) *toke
 			break
 		}
 		tried++
+		if idpIssuer != "" && sameIssuer(issuer, idpIssuer) {
+			continue
+		}
 		meta, err := f.serverMetadata(ctx, issuer)
 		if err != nil || meta == nil {
+			continue
+		}
+		if idpIssuer != "" && sameIssuer(meta.Issuer, idpIssuer) {
 			continue
 		}
 		if !slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) || meta.TokenEndpoint == "" {
@@ -433,6 +441,7 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource string) *toke
 			rev = ""
 		}
 		return &tokenExchangeTarget{
+			Resource:           NormalizeResource(prm.Resource),
 			TokenEndpoint:      meta.TokenEndpoint,
 			RevocationEndpoint: rev,
 		}

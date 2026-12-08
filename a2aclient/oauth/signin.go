@@ -162,7 +162,7 @@ func (m *Manager) signInWithDevice(ctx context.Context, req *Requirement, opts S
 	if err != nil {
 		return nil, err
 	}
-	if choice.UseIDToken && req.Resource != "" && m.fetcher().tokenExchangeTarget(ctx, req.Resource) != nil {
+	if choice.UseIDToken && req.Resource != "" && m.fetcher().tokenExchangeTarget(ctx, req.Resource, req.Endpoints.Issuer) != nil {
 		return nil, errors.New("device authorization grant cannot be used with URL-bound OpenID Connect token exchange; sign in with a browser")
 	}
 	log.Debug(ctx, "starting the device authorization grant", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
@@ -218,31 +218,19 @@ func (m *Manager) BeginSignIn(ctx context.Context, req *Requirement, redirectURI
 		return nil, err
 	}
 	log.Debug(ctx, "starting the authorization code flow", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
-	endpoints := req.Endpoints
 	reqOpts := authRequestOptions{
 		OmitResource: choice.OmitResource,
 		UseIDToken:   choice.UseIDToken,
 		AuthParams:   choice.AuthParams,
 	}
 	if choice.UseIDToken && req.Resource != "" {
-		if target := m.fetcher().tokenExchangeTarget(ctx, req.Resource); target != nil {
-			if sameEndpoint(endpoints.Token, target.TokenEndpoint) {
-				meta, merr := m.fetcher().forAgent(req.Resource).serverMetadata(ctx, endpoints.Issuer)
-				if merr != nil {
-					return nil, fmt.Errorf("resolving identity provider endpoints: %w", merr)
-				}
-				usable, uerr := meta.usableEndpoints()
-				if uerr != nil {
-					return nil, fmt.Errorf("resolving identity provider endpoints: %w", uerr)
-				}
-				endpoints = usable
-			}
+		if target := m.fetcher().tokenExchangeTarget(ctx, req.Resource, req.Endpoints.Issuer); target != nil {
 			reqOpts.ExchangeTarget = target
-			reqOpts.Nonce = URLBinding(NormalizeResource(req.Resource))
+			reqOpts.Nonce = urlBinding(target.Resource)
 			reqOpts.AuthParams = withoutAuthParam(choice.AuthParams, "access_type")
 		}
 	}
-	ar, err := newAuthorizationRequestWithOptions(endpoints, key, redirectURI, reqOpts)
+	ar, err := newAuthorizationRequestWithOptions(req.Endpoints, key, redirectURI, reqOpts)
 	if err != nil {
 		return nil, err
 	}

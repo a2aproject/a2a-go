@@ -123,8 +123,16 @@ type Grant struct {
 	UseIDToken bool `json:"use_id_token,omitempty"`
 	// Exchanged reports that the grant was obtained via RFC 8693 token exchange
 	// at the agent's authorization server rather than directly from the identity
-	// provider, so the IdP's client secret is not sent on refreshes or revocations.
+	// provider, so refreshes and revocations use ExchangeTokenEndpoint and
+	// ExchangeRevocationEndpoint without the IdP's client secret.
 	Exchanged bool `json:"exchanged,omitempty"`
+	// ExchangeTokenEndpoint is the agent's token endpoint used to refresh an
+	// exchanged grant, keeping Endpoints pointing at the identity provider.
+	ExchangeTokenEndpoint string `json:"exchange_token_endpoint,omitempty"`
+	// ExchangeRevocationEndpoint is the agent's revocation endpoint used to
+	// revoke an exchanged grant, keeping Endpoints pointing at the identity
+	// provider.
+	ExchangeRevocationEndpoint string `json:"exchange_revocation_endpoint,omitempty"`
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,
