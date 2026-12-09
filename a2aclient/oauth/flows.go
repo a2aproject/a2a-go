@@ -316,10 +316,16 @@ func (c tokenClient) exchangeToken(ctx context.Context, target *tokenExchangeTar
 	// An exchanged token's scopes belong to the target server's domain rather
 	// than the IdP's; keeping them in GrantedScopes would make Manager.lookup
 	// fail subpath checks against the IdP scopes in key.Scopes.
+	exGranted := g.GrantedScopes
 	g.GrantedScopes = nil
 	g.Exchange = &ExchangeEndpoints{
-		Issuer:     target.Issuer,
-		Revocation: target.RevocationEndpoint,
+		Issuer:              target.Issuer,
+		Revocation:          target.RevocationEndpoint,
+		Resource:            target.Resource,
+		OmitResource:        target.OmitResource,
+		ResourceMetadataURL: target.ResourceMetadataURL,
+		Scopes:              normalizeScopes(target.Scopes),
+		GrantedScopes:       exGranted,
 	}
 	if t.RefreshToken != "" {
 		g.Exchange.Token = target.TokenEndpoint
@@ -519,12 +525,18 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 			"grant_type":    {grantTypeRefreshToken},
 			"refresh_token": {g.RefreshToken},
 		}
+		if !g.Exchange.OmitResource && g.Exchange.Resource != "" {
+			form.Set("resource", g.Exchange.Resource)
+		}
 		t, err := c.exchangeFetcher().token(ctx, g.Exchange.Token, form)
 		if err != nil {
 			return nil, err
 		}
 		updated := g.clone()
 		updated.apply(t, c.clock())
+		if t.Scope != "" {
+			updated.Exchange.GrantedScopes = updated.GrantedScopes
+		}
 		updated.GrantedScopes = nil
 		return updated, nil
 	}
@@ -615,11 +627,4 @@ func newVerifier() string {
 func pkceChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-// urlBinding returns the nonce that binds an OpenID Connect ID token to
-// agentURL (base64url(SHA-256(NormalizeResource(agentURL)))), preventing
-// one agent from replaying a shared-client ID token at another.
-func urlBinding(agentURL string) string {
-	return pkceChallenge(NormalizeResource(agentURL))
 }

@@ -169,10 +169,27 @@ func (m *Manager) tokensFor(issuer, clientID string) tokenClient {
 	return tc
 }
 
-func (m *Manager) tokensForExchange(issuer, clientID, exchangeIssuer string) tokenClient {
+func (m *Manager) tokensForExchange(issuer, clientID, exchangeIssuer string) (tokenClient, error) {
+	exAuth, err := exchangeAuthFor(m.Clients, exchangeIssuer)
+	if err != nil {
+		return tokenClient{}, clientError(err)
+	}
 	tc := m.tokensFor(issuer, clientID)
-	tc.exchangeAuth = exchangeAuthFor(m.Clients, exchangeIssuer)
-	return tc
+	tc.exchangeAuth = exAuth
+	return tc, nil
+}
+
+func (m *Manager) tokensForGrant(g *Grant) (tokenClient, error) {
+	if g.Exchange != nil {
+		exAuth, err := exchangeAuthFor(m.Clients, g.Exchange.Issuer)
+		if err != nil {
+			return tokenClient{}, clientError(err)
+		}
+		tc := m.tokens()
+		tc.exchangeAuth = exAuth
+		return tc, nil
+	}
+	return m.tokensFor(g.Issuer, g.ClientID), nil
 }
 
 func (m *Manager) clock() time.Time {
@@ -334,6 +351,7 @@ func (m *Manager) requirementForChallenge(ctx context.Context, target *url.URL, 
 		return nil, failure("discovering authorization for %s: %w", target.Redacted(), err)
 	}
 	log.Debug(ctx, "found protected resource metadata", "resource", ct.resource.Resource, "authorization_servers", ct.resource.AuthorizationServers)
+	bc, _ := bearerChallenge(chs)
 	var errs []error
 	var noClient []string
 	for _, issuer := range ct.resource.AuthorizationServers {
@@ -347,7 +365,8 @@ func (m *Manager) requirementForChallenge(ctx context.Context, target *url.URL, 
 			errs = append(errs, err)
 			continue
 		}
-		if _, err := selectClient(m.Clients, m.DefaultClientID, e); err != nil {
+		choice, err := selectClient(m.Clients, m.DefaultClientID, e)
+		if err != nil {
 			var nc *NoClientError
 			if errors.As(err, &nc) {
 				noClient = append(noClient, issuer)
@@ -355,7 +374,17 @@ func (m *Manager) requirementForChallenge(ctx context.Context, target *url.URL, 
 			}
 			return nil, clientError(err)
 		}
-		return &Requirement{Endpoints: e, Resource: NormalizeResource(ct.resource.Resource), Scopes: ct.scopes}, nil
+		req := &Requirement{
+			Endpoints:           e,
+			Resource:            NormalizeResource(ct.resource.Resource),
+			ResourceMetadataURL: bc.Params["resource_metadata"],
+		}
+		if choice.TokenExchange != nil && hasDistinctTokenExchangeServer(ctx, f, ct.resource.AuthorizationServers, e.Issuer) {
+			req.ExchangeScopes = normalizeScopes(ct.scopes)
+		} else {
+			req.Scopes = ct.scopes
+		}
+		return req, nil
 	}
 	if len(noClient) > 0 {
 		return nil, &NoClientError{Issuers: noClient}
@@ -449,7 +478,7 @@ func (m *Manager) grantForRequirement(ctx context.Context, req *Requirement) (*G
 	if err != nil {
 		return nil, err
 	}
-	found, err := m.lookup(ctx, key)
+	found, err := m.lookup(ctx, key, normalizeScopes(req.ExchangeScopes))
 	if err != nil || found == nil {
 		return nil, err
 	}
@@ -458,15 +487,17 @@ func (m *Manager) grantForRequirement(ctx context.Context, req *Requirement) (*G
 
 // lookup returns the key of the stored grant to use for key, or nil when there
 // is none; see [Manager.grantForRequirement].
-func (m *Manager) lookup(ctx context.Context, key grantKey) (*grantKey, error) {
+func (m *Manager) lookup(ctx context.Context, key grantKey, exchangeScopes []string) (*grantKey, error) {
 	// The grant stored under the key was asked for with its scopes, so it is
 	// used even when the server listed fewer in its response, as Entra does
 	// with offline_access. Granted scopes only decide whether a grant for
 	// another key will do.
-	_, err := m.get(ctx, key)
+	g, err := m.get(ctx, key)
 	switch {
 	case err == nil:
-		return &key, nil
+		if grantCoversExchangeScopes(g, exchangeScopes, true) {
+			return &key, nil
+		}
 	case !errors.Is(err, ErrGrantNotFound):
 		return nil, failure("reading the grant store: %w", err)
 	}
@@ -482,6 +513,9 @@ func (m *Manager) lookup(ctx context.Context, key grantKey) (*grantKey, error) {
 		if k.Issuer != key.Issuer || k.ClientID != key.ClientID {
 			return false
 		}
+		if !grantCoversExchangeScopes(g, exchangeScopes, k.Resource == key.Resource) {
+			return false
+		}
 		return containsAll(g.scopes(), key.Scopes) || (k.Resource == key.Resource && containsAll(k.Scopes, key.Scopes))
 	})
 	if found == nil {
@@ -489,6 +523,16 @@ func (m *Manager) lookup(ctx context.Context, key grantKey) (*grantKey, error) {
 	}
 	k := found.key()
 	return &k, nil
+}
+
+func grantCoversExchangeScopes(g *Grant, exchangeScopes []string, exactResource bool) bool {
+	if len(exchangeScopes) == 0 {
+		return true
+	}
+	if g.Exchange == nil {
+		return false
+	}
+	return containsAll(g.Exchange.scopes(), exchangeScopes) || (exactResource && containsAll(g.Exchange.Scopes, exchangeScopes))
 }
 
 // grantForResource returns the stored grant for the longest resource covering
@@ -642,12 +686,9 @@ func (m *Manager) refresh(ctx context.Context, key grantKey, rejected bool, toke
 		}
 	}
 	log.Debug(ctx, "refreshing the OAuth access token", "resource", g.Resource)
-	var tc tokenClient
-	if g.Exchange != nil {
-		tc = m.tokens()
-		tc.exchangeAuth = exchangeAuthFor(m.Clients, g.Exchange.Issuer)
-	} else {
-		tc = m.tokensFor(g.Issuer, g.ClientID)
+	tc, err := m.tokensForGrant(g)
+	if err != nil {
+		return nil, err
 	}
 	refreshed, err := tc.Refresh(ctx, g)
 	if isOAuthError(err, "invalid_grant") {
@@ -743,14 +784,10 @@ func (m *Manager) Revoke(ctx context.Context, g Grant) error {
 	case !errors.Is(err, ErrGrantNotFound):
 		return failure("reading the grant store: %w", err)
 	}
-	var tc tokenClient
-	if g.Exchange != nil {
-		tc = m.tokens()
-		tc.exchangeAuth = exchangeAuthFor(m.Clients, g.Exchange.Issuer)
-	} else {
-		tc = m.tokensFor(g.Issuer, g.ClientID)
+	tc, revokeErr := m.tokensForGrant(&g)
+	if revokeErr == nil {
+		revokeErr = tc.Revoke(ctx, &g)
 	}
-	revokeErr := tc.Revoke(ctx, &g)
 	// The grant is removed even when the caller's context ran out during the
 	// revocation, so the wait for the lock is detached from it.
 	unlock, err := m.lock(context.WithoutCancel(ctx))

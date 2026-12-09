@@ -397,12 +397,34 @@ func metadataScope(rawURL string) string {
 var errNoResourceMetadata = errors.New("no protected resource metadata")
 
 type tokenExchangeTarget struct {
-	Issuer             string
-	Resource           string
-	TokenEndpoint      string
-	RevocationEndpoint string
-	OmitResource       bool
-	Scopes             []string
+	Issuer              string
+	Resource            string
+	TokenEndpoint       string
+	RevocationEndpoint  string
+	ResourceMetadataURL string
+	OmitResource        bool
+	Scopes              []string
+}
+
+// hasDistinctTokenExchangeServer reports whether any server in servers other
+// than idpIssuer advertises RFC 8693 token exchange with a usable token endpoint.
+func hasDistinctTokenExchangeServer(ctx context.Context, f fetcher, servers []string, idpIssuer string) bool {
+	for _, issuer := range servers {
+		if idpIssuer != "" && sameIssuer(issuer, idpIssuer) {
+			continue
+		}
+		meta, err := f.serverMetadata(ctx, issuer)
+		if err != nil || meta == nil {
+			continue
+		}
+		if idpIssuer != "" && sameIssuer(meta.Issuer, idpIssuer) {
+			continue
+		}
+		if slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) && meta.TokenEndpoint != "" && f.checkURL(meta.TokenEndpoint) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // tokenExchangeTarget probes resource's RFC 9728 Protected Resource Metadata
@@ -414,6 +436,9 @@ type tokenExchangeTarget struct {
 func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL, idpIssuer string) (*tokenExchangeTarget, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if checkSecureURL(resource) != nil {
+		return nil, nil
 	}
 	u, err := url.Parse(resource)
 	if err != nil || u.Host == "" {
@@ -427,13 +452,12 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL,
 	if err != nil || prm == nil {
 		return nil, err
 	}
+	servers, err := f.authorizationServers(ctx, prm)
+	if err != nil {
+		return nil, nil
+	}
 	var errs []error
-	tried := 0
-	for _, issuer := range prm.AuthorizationServers {
-		if tried >= maxAuthorizationServers {
-			break
-		}
-		tried++
+	for _, issuer := range servers {
 		if idpIssuer != "" && sameIssuer(issuer, idpIssuer) {
 			continue
 		}
@@ -463,10 +487,11 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL,
 			rev = ""
 		}
 		return &tokenExchangeTarget{
-			Issuer:             meta.Issuer,
-			Resource:           NormalizeResource(prm.Resource),
-			TokenEndpoint:      meta.TokenEndpoint,
-			RevocationEndpoint: rev,
+			Issuer:              meta.Issuer,
+			Resource:            NormalizeResource(prm.Resource),
+			TokenEndpoint:       meta.TokenEndpoint,
+			RevocationEndpoint:  rev,
+			ResourceMetadataURL: metadataURL,
 		}, nil
 	}
 	if len(errs) > 0 {

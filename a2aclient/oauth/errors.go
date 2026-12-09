@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -80,8 +81,12 @@ func (e *SignInRequiredError) Error() string {
 		return "sign-in required"
 	}
 	msg := fmt.Sprintf("%s requires signing in at %s", e.Requirement.Resource, e.Requirement.Endpoints.Issuer)
-	if len(e.Requirement.Scopes) > 0 {
-		msg += " for scopes " + strings.Join(e.Requirement.Scopes, " ")
+	scopes := e.Requirement.Scopes
+	if len(e.Requirement.ExchangeScopes) > 0 {
+		scopes = normalizeScopes(slices.Concat(scopes, e.Requirement.ExchangeScopes))
+	}
+	if len(scopes) > 0 {
+		msg += " for scopes " + strings.Join(scopes, " ")
 	}
 	if e.Reason != "" {
 		msg += ": " + e.Reason

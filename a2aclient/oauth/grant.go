@@ -75,9 +75,10 @@ func (k grantKey) equal(o grantKey) bool {
 	return k.Issuer == o.Issuer && k.ClientID == o.ClientID && k.Resource == o.Resource && slices.Equal(k.Scopes, o.Scopes)
 }
 
-// ExchangeEndpoints are the endpoints of an RFC 8693 token-exchange server
-// whose tokens a [Grant] holds, used to refresh and revoke them while
-// [Grant.Endpoints] keeps the identity provider's endpoints for re-sign-in.
+// ExchangeEndpoints are the endpoints and parameters of an RFC 8693
+// token-exchange server whose tokens a [Grant] holds, used to refresh and
+// revoke them while [Grant.Endpoints] keeps the identity provider's endpoints
+// for re-sign-in.
 type ExchangeEndpoints struct {
 	// Issuer is the issuer identifier of the token-exchange server.
 	Issuer string `json:"issuer,omitempty"`
@@ -85,6 +86,28 @@ type ExchangeEndpoints struct {
 	Token string `json:"token,omitempty"`
 	// Revocation is the revocation endpoint used to revoke an exchanged grant.
 	Revocation string `json:"revocation,omitempty"`
+	// Resource is the normalized RFC 8707 resource sent to the token-exchange
+	// server, sent again on refresh unless OmitResource is set.
+	Resource string `json:"resource,omitempty"`
+	// OmitResource reports that token exchange omitted the RFC 8707 resource
+	// indicator, so refreshes omit it too.
+	OmitResource bool `json:"omit_resource,omitempty"`
+	// ResourceMetadataURL is the explicit RFC 9728 Protected Resource Metadata
+	// URL used when discovering this token-exchange server, preserved for
+	// re-sign-in.
+	ResourceMetadataURL string `json:"resource_metadata_url,omitempty"`
+	// Scopes are the scopes requested from the token-exchange server.
+	Scopes []string `json:"scopes,omitempty"`
+	// GrantedScopes are the scopes the token-exchange server reported granting;
+	// empty when it did not say, which means the requested Scopes.
+	GrantedScopes []string `json:"granted_scopes,omitempty"`
+}
+
+func (e *ExchangeEndpoints) scopes() []string {
+	if len(e.GrantedScopes) > 0 {
+		return e.GrantedScopes
+	}
+	return e.Scopes
 }
 
 // Grant is a stored authorization: the tokens and the endpoints to refresh and
@@ -172,6 +195,8 @@ func (g *Grant) clone() *Grant {
 	c.GrantedScopes = slices.Clone(g.GrantedScopes)
 	if g.Exchange != nil {
 		ex := *g.Exchange
+		ex.Scopes = slices.Clone(g.Exchange.Scopes)
+		ex.GrantedScopes = slices.Clone(g.Exchange.GrantedScopes)
 		c.Exchange = &ex
 	}
 	return &c
@@ -203,7 +228,12 @@ func (g *Grant) header() string {
 
 // requirement rebuilds the requirement the grant was obtained for.
 func (g *Grant) requirement() *Requirement {
-	return &Requirement{Endpoints: g.Endpoints, Resource: g.Resource, Scopes: g.Scopes}
+	r := &Requirement{Endpoints: g.Endpoints, Resource: g.Resource, Scopes: slices.Clone(g.Scopes)}
+	if g.Exchange != nil {
+		r.ResourceMetadataURL = g.Exchange.ResourceMetadataURL
+		r.ExchangeScopes = slices.Clone(g.Exchange.Scopes)
+	}
+	return r
 }
 
 func (g *Grant) apply(t *tokenResponse, now time.Time) {

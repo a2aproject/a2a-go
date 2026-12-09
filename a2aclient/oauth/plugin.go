@@ -304,11 +304,14 @@ func challengesOf(err error) []challenge {
 func rejectedGrantError(g *Grant, chs []challenge, err error) *SignInRequiredError {
 	r := g.requirement()
 	bc, ok := bearerChallenge(chs)
+	if ok && bc.Params["resource_metadata"] != "" {
+		r.ResourceMetadataURL = bc.Params["resource_metadata"]
+	}
 	if !ok || bc.Params["error"] != "insufficient_scope" {
 		return &SignInRequiredError{Requirement: r, Reason: "the agent rejected the stored grant", Err: err}
 	}
 	if g.Exchange != nil {
-		r.ExchangeScopes = normalizeScopes(splitScopes(bc.Params["scope"]))
+		r.ExchangeScopes = normalizeScopes(slices.Concat(r.ExchangeScopes, g.Exchange.GrantedScopes, splitScopes(bc.Params["scope"])))
 	} else {
 		r.Scopes = normalizeScopes(slices.Concat(r.Scopes, splitScopes(bc.Params["scope"])))
 	}

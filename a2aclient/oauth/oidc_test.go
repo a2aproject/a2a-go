@@ -169,8 +169,9 @@ func TestDeviceFlowWithClientSecretAndIDToken(t *testing.T) {
 	t.Parallel()
 	const secret = "device-client-secret"
 	as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
-		ClientSecret: secret,
-		IDTokens:     true,
+		ClientSecret:     secret,
+		ClientAuthMethod: string(ClientAuthBasic),
+		IDTokens:         true,
 	})
 	m := &Manager{
 		Clients: []Registration{{
@@ -192,8 +193,8 @@ func TestDeviceFlowWithClientSecretAndIDToken(t *testing.T) {
 	if !g.UseIDToken || strings.Count(g.AccessToken, ".") != 2 {
 		t.Fatalf("Manager.SignIn(device) grant = (UseIDToken=%v, token=%q), want JWT id_token", g.UseIDToken, g.AccessToken)
 	}
-	if got := as.LastForm("/device").Get("client_secret"); got != secret {
-		t.Fatalf("/device client_secret = %q, want %q", got, secret)
+	if form := as.LastForm("/device"); form.Has("client_id") || form.Has("client_secret") {
+		t.Fatalf("/device form leaked basic credentials: %v", form)
 	}
 }
 
@@ -347,61 +348,83 @@ func TestRegistrationClientAuthMethodValidation(t *testing.T) {
 	}
 }
 
-func TestClientAuthBasicFlow(t *testing.T) {
+func TestClientAuthMethodFlows(t *testing.T) {
 	t.Parallel()
 	const (
 		clientID = "client+id:1"
 		secret   = "sec+ret/with:chars%20"
 		resource = "https://agent.example.com"
 	)
-	as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
-		ClientSecret:     secret,
-		ClientAuthMethod: string(ClientAuthBasic),
-	})
-	now := time.Now()
-	m := &Manager{
-		Clients: []Registration{{
-			Authority:        as.URL,
-			ClientID:         clientID,
-			ClientSecret:     secret,
-			ClientAuthMethod: ClientAuthBasic,
-		}},
-		Store: NewMemoryStore(),
-		now:   func() time.Time { return now },
-		sleep: func(context.Context, time.Duration) error { return nil },
+	tests := []struct {
+		name       string
+		method     ClientAuthMethod
+		wantMethod ClientAuthMethod
+	}{
+		{name: "default uses client_secret_basic", method: "", wantMethod: ClientAuthBasic},
+		{name: "explicit client_secret_basic", method: ClientAuthBasic, wantMethod: ClientAuthBasic},
+		{name: "explicit client_secret_post", method: ClientAuthPost, wantMethod: ClientAuthPost},
 	}
-	req := &Requirement{Endpoints: testEndpoints(as), Resource: resource}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			as := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{
+				ClientSecret:     secret,
+				ClientAuthMethod: string(tc.wantMethod),
+			})
+			now := time.Now()
+			m := &Manager{
+				Clients: []Registration{{
+					Authority:        as.URL,
+					ClientID:         clientID,
+					ClientSecret:     secret,
+					ClientAuthMethod: tc.method,
+				}},
+				Store: NewMemoryStore(),
+				now:   func() time.Time { return now },
+				sleep: func(context.Context, time.Duration) error { return nil },
+			}
+			req := &Requirement{Endpoints: testEndpoints(as), Resource: resource}
 
-	g, err := m.SignIn(t.Context(), req, SignInOptions{ShowURL: oauthtest.Browser(t)})
-	if err != nil {
-		t.Fatalf("Manager.SignIn(basic) error = %v, want nil", err)
-	}
-	if form := as.LastForm("/token"); form.Has("client_id") || form.Has("client_secret") {
-		t.Fatalf("/token form leaked basic credentials: %v", form)
-	}
+			g, err := m.SignIn(t.Context(), req, SignInOptions{ShowURL: oauthtest.Browser(t)})
+			if err != nil {
+				t.Fatalf("Manager.SignIn() error = %v, want nil", err)
+			}
+			if tc.wantMethod == ClientAuthBasic {
+				if form := as.LastForm("/token"); form.Has("client_id") || form.Has("client_secret") {
+					t.Fatalf("/token form leaked basic credentials: %v", form)
+				}
+			} else if got := as.LastForm("/token").Get("client_secret"); got != secret {
+				t.Fatalf("/token client_secret = %q, want %q", got, secret)
+			}
 
-	now = g.ExpiresAt.Add(-30 * time.Second)
-	if _, err := m.Token(t.Context(), resource); err != nil {
-		t.Fatalf("Manager.Token(basic refresh) error = %v, want nil", err)
-	}
-	if err := m.Revoke(t.Context(), *g); err != nil {
-		t.Fatalf("Manager.Revoke(basic) error = %v, want nil", err)
-	}
-	if got := as.Revoked(); len(got) != 1 || got[0] != g.RefreshToken {
-		t.Fatalf("AuthServer.Revoked() = %v, want [%q]", got, g.RefreshToken)
-	}
+			now = g.ExpiresAt.Add(-30 * time.Second)
+			if _, err := m.Token(t.Context(), resource); err != nil {
+				t.Fatalf("Manager.Token(refresh) error = %v, want nil", err)
+			}
+			if err := m.Revoke(t.Context(), *g); err != nil {
+				t.Fatalf("Manager.Revoke() error = %v, want nil", err)
+			}
+			if got := as.Revoked(); len(got) != 1 || got[0] != g.RefreshToken {
+				t.Fatalf("AuthServer.Revoked() = %v, want [%q]", got, g.RefreshToken)
+			}
 
-	dg, err := m.SignIn(t.Context(), req, SignInOptions{
-		ShowCode: func(dc DeviceCode) { oauthtest.Browser(t)(dc.VerificationURIComplete) },
-	})
-	if err != nil {
-		t.Fatalf("Manager.SignIn(device basic) error = %v, want nil", err)
-	}
-	if dg.AccessToken == "" {
-		t.Fatalf("Manager.SignIn(device basic) returned empty AccessToken")
-	}
-	if form := as.LastForm("/device"); form.Has("client_id") || form.Has("client_secret") {
-		t.Fatalf("/device form leaked basic credentials: %v", form)
+			dg, err := m.SignIn(t.Context(), req, SignInOptions{
+				ShowCode: func(dc DeviceCode) { oauthtest.Browser(t)(dc.VerificationURIComplete) },
+			})
+			if err != nil {
+				t.Fatalf("Manager.SignIn(device) error = %v, want nil", err)
+			}
+			if dg.AccessToken == "" {
+				t.Fatalf("Manager.SignIn(device) returned empty AccessToken")
+			}
+			if tc.wantMethod == ClientAuthBasic {
+				if form := as.LastForm("/device"); form.Has("client_id") || form.Has("client_secret") {
+					t.Fatalf("/device form leaked basic credentials: %v", form)
+				}
+			} else if got := as.LastForm("/device").Get("client_secret"); got != secret {
+				t.Fatalf("/device client_secret = %q, want %q", got, secret)
+			}
+		})
 	}
 }
 

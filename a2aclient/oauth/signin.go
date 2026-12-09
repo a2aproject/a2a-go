@@ -86,13 +86,29 @@ func (m *Manager) SignIn(ctx context.Context, req *Requirement, opts SignInOptio
 	case opts.ShowURL == nil && opts.ShowCode == nil:
 		return nil, errors.New("SignInOptions sets neither ShowURL nor ShowCode")
 	case opts.ShowCode != nil && (opts.ShowURL == nil || req.PreferDevice || req.Endpoints.Authorization == ""):
-		g, err := m.signInWithDevice(ctx, req, opts)
-		if errors.Is(err, errBrowserRequiredForTokenExchange) && opts.ShowURL != nil && req.Endpoints.Authorization != "" {
-			return m.signInWithBrowser(ctx, req, opts)
+		key, choice, err := m.key(req, opts.Scopes)
+		if err != nil {
+			return nil, err
 		}
-		return g, err
+		target, err := m.resolveTokenExchange(ctx, req, choice)
+		if err != nil {
+			return nil, err
+		}
+		if target != nil && choice.TokenExchange.Noncer != nil {
+			if nonce := choice.TokenExchange.Noncer(target.Resource); nonce != "" {
+				if opts.ShowURL != nil && req.Endpoints.Authorization != "" {
+					return m.signInWithBrowserFunc(ctx, opts, func(redirectURI string) (*PendingSignIn, error) {
+						return m.beginSignInWithTarget(ctx, req, redirectURI, key, choice, target, nonce)
+					})
+				}
+				return nil, errBrowserRequiredForTokenExchange
+			}
+		}
+		return m.signInWithDevice(ctx, req, opts, key, choice, target)
 	default:
-		return m.signInWithBrowser(ctx, req, opts)
+		return m.signInWithBrowserFunc(ctx, opts, func(redirectURI string) (*PendingSignIn, error) {
+			return m.BeginSignIn(ctx, req, redirectURI, opts.Scopes)
+		})
 	}
 }
 
@@ -101,8 +117,8 @@ type redirectResult struct {
 	err  error
 }
 
-// signInWithBrowser runs the authorization code flow with a loopback redirect.
-func (m *Manager) signInWithBrowser(ctx context.Context, req *Requirement, opts SignInOptions) (*Grant, error) {
+// signInWithBrowserFunc runs the authorization code flow with a loopback redirect.
+func (m *Manager) signInWithBrowserFunc(ctx context.Context, opts SignInOptions, begin func(redirectURI string) (*PendingSignIn, error)) (*Grant, error) {
 	path := opts.RedirectPath
 	if path == "" {
 		path = defaultRedirectPath
@@ -114,7 +130,7 @@ func (m *Manager) signInWithBrowser(ctx context.Context, req *Requirement, opts 
 	if err != nil {
 		return nil, fmt.Errorf("starting the loopback listener: %w", err)
 	}
-	p, err := m.BeginSignIn(ctx, req, fmt.Sprintf("http://%s%s", lis.Addr(), path), opts.Scopes)
+	p, err := begin(fmt.Sprintf("http://%s%s", lis.Addr(), path))
 	if err != nil {
 		_ = lis.Close()
 		return nil, err
@@ -161,29 +177,21 @@ func (m *Manager) signInWithBrowser(ctx context.Context, req *Requirement, opts 
 	return m.exchange(ctx, p.ar, res.code)
 }
 
-// errBrowserRequiredForTokenExchange is returned internally by signInWithDevice
-// when URL-bound OIDC token exchange requires the authorization code flow.
-var errBrowserRequiredForTokenExchange = errors.New("device authorization grant cannot be used with URL-bound OpenID Connect token exchange; sign in with a browser")
+// errBrowserRequiredForTokenExchange is returned when a resource-bound OIDC
+// token-exchange nonce requires the authorization code flow.
+var errBrowserRequiredForTokenExchange = errors.New("device authorization grant cannot be used with a resource-bound OpenID Connect token exchange nonce; sign in with a browser")
 
 // signInWithDevice runs the device authorization grant.
-func (m *Manager) signInWithDevice(ctx context.Context, req *Requirement, opts SignInOptions) (*Grant, error) {
-	key, choice, err := m.key(req, opts.Scopes)
-	if err != nil {
-		return nil, err
-	}
-	target, err := m.resolveTokenExchange(ctx, req, choice)
-	if err != nil {
-		return nil, err
-	}
-	if target != nil && choice.TokenExchange.BindNonceToResource {
-		return nil, errBrowserRequiredForTokenExchange
-	}
+func (m *Manager) signInWithDevice(ctx context.Context, req *Requirement, opts SignInOptions, key grantKey, choice clientChoice, target *tokenExchangeTarget) (*Grant, error) {
 	log.Debug(ctx, "starting the device authorization grant", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
 	var exchangeIssuer string
 	if target != nil {
 		exchangeIssuer = target.Issuer
 	}
-	tc := m.tokensForExchange(key.Issuer, key.ClientID, exchangeIssuer)
+	tc, err := m.tokensForExchange(key.Issuer, key.ClientID, exchangeIssuer)
+	if err != nil {
+		return nil, err
+	}
 	da, err := tc.StartDeviceAuthorization(ctx, req.Endpoints, key, choice.OmitResource)
 	if err != nil {
 		return nil, err
@@ -235,21 +243,27 @@ func (m *Manager) BeginSignIn(ctx context.Context, req *Requirement, redirectURI
 	if err != nil {
 		return nil, err
 	}
+	target, err := m.resolveTokenExchange(ctx, req, choice)
+	if err != nil {
+		return nil, err
+	}
+	var nonce string
+	if target != nil && choice.TokenExchange.Noncer != nil {
+		nonce = choice.TokenExchange.Noncer(target.Resource)
+	}
+	return m.beginSignInWithTarget(ctx, req, redirectURI, key, choice, target, nonce)
+}
+
+func (m *Manager) beginSignInWithTarget(ctx context.Context, req *Requirement, redirectURI string, key grantKey, choice clientChoice, target *tokenExchangeTarget, nonce string) (*PendingSignIn, error) {
 	log.Debug(ctx, "starting the authorization code flow", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
 	reqOpts := authRequestOptions{
 		OmitResource: choice.OmitResource,
 		UseIDToken:   choice.UseIDToken,
 		AuthParams:   choice.AuthParams,
 	}
-	target, err := m.resolveTokenExchange(ctx, req, choice)
-	if err != nil {
-		return nil, err
-	}
 	if target != nil {
 		reqOpts.ExchangeTarget = target
-		if choice.TokenExchange.BindNonceToResource {
-			reqOpts.Nonce = urlBinding(target.Resource)
-		}
+		reqOpts.Nonce = nonce
 		if choice.TokenExchange.AuthParams != nil {
 			reqOpts.AuthParams = choice.TokenExchange.AuthParams
 		}
@@ -271,6 +285,9 @@ func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, ch
 	}
 	if target == nil {
 		return nil, nil
+	}
+	if _, err := exchangeAuthFor(m.Clients, target.Issuer); err != nil {
+		return nil, clientError(err)
 	}
 	target.OmitResource = choice.TokenExchange.OmitResource
 	target.Scopes = slices.Clone(req.ExchangeScopes)
@@ -312,7 +329,11 @@ func (m *Manager) exchange(ctx context.Context, ar *authorizationRequest, code s
 	if ar.ExchangeTarget != nil {
 		exchangeIssuer = ar.ExchangeTarget.Issuer
 	}
-	g, err := m.tokensForExchange(ar.Key.Issuer, ar.Key.ClientID, exchangeIssuer).ExchangeCode(ctx, ar, code)
+	tc, err := m.tokensForExchange(ar.Key.Issuer, ar.Key.ClientID, exchangeIssuer)
+	if err != nil {
+		return nil, err
+	}
+	g, err := tc.ExchangeCode(ctx, ar, code)
 	if err != nil {
 		return nil, err
 	}

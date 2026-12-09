@@ -295,7 +295,7 @@ func TestManagerDiscoverURL(t *testing.T) {
 			name: "challenge only",
 			target: func(t *testing.T) (string, *Requirement) {
 				agent := oauthtest.NewProtectedAgent(t, as, oauthtest.AgentOptions{Scopes: []string{"a2a.invoke"}})
-				return agent.URL, &Requirement{Endpoints: testEndpoints(as), Resource: agent.URL, Scopes: []string{"a2a.invoke"}}
+				return agent.URL, &Requirement{Endpoints: testEndpoints(as), Resource: agent.URL, Scopes: []string{"a2a.invoke"}, ResourceMetadataURL: agent.URL + wellKnownResourceMetadata}
 			},
 		},
 		{
@@ -394,6 +394,9 @@ func TestManagerDiscoverWithoutCard(t *testing.T) {
 			var want *Requirement
 			if tc.want {
 				want = &Requirement{Endpoints: testEndpoints(as), Resource: base}
+				if tc.challenge == bearer {
+					want.ResourceMetadataURL = base + wellKnownResourceMetadata
+				}
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Fatalf("Manager.Discover() wrong result (-want +got) diff = %s", diff)

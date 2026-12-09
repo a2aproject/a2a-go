@@ -39,30 +39,32 @@ const (
 type ClientAuthMethod string
 
 const (
-	// ClientAuthPost sends client_id and client_secret in the form body. It is
-	// the default when ClientSecret is set and ClientAuthMethod is empty.
-	ClientAuthPost ClientAuthMethod = "client_secret_post"
 	// ClientAuthBasic sends client_id and client_secret in an HTTP Basic
 	// Authorization header (URL-encoded per RFC 6749 §2.3.1) and omits them
-	// from the form body.
+	// from the form body. It is the default when ClientSecret is set and
+	// ClientAuthMethod is empty.
 	ClientAuthBasic ClientAuthMethod = "client_secret_basic"
+	// ClientAuthPost sends client_id and client_secret in the form body.
+	ClientAuthPost ClientAuthMethod = "client_secret_post"
 )
 
 // TokenExchangeConfig controls RFC 8693 token exchange when a target resource's
 // Protected Resource Metadata advertises a distinct authorization server
 // supporting urn:ietf:params:oauth:grant-type:token-exchange.
 type TokenExchangeConfig struct {
-	// BindNonceToResource sets the OpenID Connect authorization request nonce
-	// to base64url(SHA-256(NormalizeResource(resource))) so the exchange server
-	// can verify the ID token was obtained for that resource. Requires
-	// [Registration.UseIDToken] and the authorization code flow.
-	BindNonceToResource bool `json:"bind_nonce_to_resource,omitempty"`
+	// Noncer, when set, computes the OpenID Connect authorization request nonce
+	// for the target resource (normalized via [NormalizeResource]) before token
+	// exchange, allowing the exchange server to bind the ID token to the
+	// resource. Returning an empty string falls back to a random nonce. A
+	// non-empty nonce requires [Registration.UseIDToken] and the authorization
+	// code flow.
+	Noncer func(resource string) string `json:"-"`
 	// AuthParams replaces [Registration.AuthParams] on authorization requests
 	// that will be followed by token exchange, for example omitting
 	// provider-specific offline-access parameters when the IdP refresh token is
 	// not kept. When nil, [Registration.AuthParams] is used; set a non-nil
 	// empty map to send no extra parameters.
-	AuthParams map[string]string `json:"auth_params,omitempty"`
+	AuthParams map[string]string `json:"auth_params,omitzero"`
 	// OmitResource leaves the RFC 8707 resource parameter out of RFC 8693 token
 	// exchange requests.
 	OmitResource bool `json:"omit_resource,omitempty"`
@@ -79,8 +81,8 @@ type Registration struct {
 	// clients whose server requires one alongside PKCE (such as Google). It is
 	// never written to the grant store.
 	ClientSecret string `json:"client_secret,omitempty"`
-	// ClientAuthMethod selects how ClientSecret is sent: [ClientAuthPost]
-	// (default) or [ClientAuthBasic]. Requires ClientSecret to be set.
+	// ClientAuthMethod selects how ClientSecret is sent: [ClientAuthBasic]
+	// (default) or [ClientAuthPost]. Requires ClientSecret to be set.
 	ClientAuthMethod ClientAuthMethod `json:"client_auth_method,omitempty"`
 	// Scopes are requested when the agent names none.
 	Scopes []string `json:"scopes,omitempty"`
@@ -146,8 +148,8 @@ func (r Registration) Validate() error {
 		return err
 	}
 	if r.TokenExchange != nil {
-		if r.TokenExchange.BindNonceToResource && !r.UseIDToken {
-			return fmt.Errorf("invalid client registration for %s: token_exchange.bind_nonce_to_resource requires use_id_token", r.Authority)
+		if r.TokenExchange.Noncer != nil && !r.UseIDToken {
+			return fmt.Errorf("invalid client registration for %s: token_exchange.noncer requires use_id_token", r.Authority)
 		}
 		if err := validateAuthParams(r.Authority, "token_exchange.auth_params", r.TokenExchange.AuthParams); err != nil {
 			return err
@@ -179,24 +181,34 @@ func clientAuthFor(regs []Registration, issuer, clientID string) clientAuth {
 }
 
 // exchangeAuthFor returns client credentials for a token-exchange server when
-// exactly one registration matches its issuer, and an empty clientAuth otherwise.
-func exchangeAuthFor(regs []Registration, issuer string) clientAuth {
+// a registration matches its issuer. It returns an empty clientAuth when none
+// matches, [*AmbiguousClientError] when several match, or a validation error.
+func exchangeAuthFor(regs []Registration, issuer string) (clientAuth, error) {
 	if issuer == "" {
-		return clientAuth{}
+		return clientAuth{}, nil
 	}
-	var match *Registration
-	for i := range regs {
-		if sameIssuer(regs[i].Authority, issuer) {
-			if match != nil {
-				return clientAuth{}
+	var matches []Registration
+	for _, r := range regs {
+		if sameIssuer(r.Authority, issuer) {
+			if err := r.Validate(); err != nil {
+				return clientAuth{}, err
 			}
-			match = &regs[i]
+			matches = append(matches, r)
 		}
 	}
-	if match == nil {
-		return clientAuth{}
+	switch len(matches) {
+	case 0:
+		return clientAuth{}, nil
+	case 1:
+		m := matches[0]
+		return clientAuth{clientID: m.ClientID, clientSecret: m.ClientSecret, method: m.ClientAuthMethod}, nil
+	default:
+		ids := make([]string, len(matches))
+		for i, m := range matches {
+			ids[i] = m.ClientID
+		}
+		return clientAuth{}, &AmbiguousClientError{Issuer: issuer, ClientIDs: ids}
 	}
-	return clientAuth{clientID: match.ClientID, clientSecret: match.ClientSecret, method: match.ClientAuthMethod}
 }
 
 // selectClient picks the registration for an authorization server, falling back
