@@ -990,3 +990,179 @@ func TestPluginGRPCRefresh(t *testing.T) {
 		t.Fatalf("calls sent = %q, error %v, want the stored token, then a refreshed one, and success", sent, err)
 	}
 }
+
+func TestPluginOptionalCardFallbackOn401(t *testing.T) {
+	t.Parallel()
+	oidcAS := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true})
+
+	var agentSrv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, agentSrv.URL, agentSrv.URL); err != nil {
+			t.Errorf("writing resource metadata: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"issuer":%q,"token_endpoint":%q,"grant_types_supported":["urn:ietf:params:oauth:grant-type:token-exchange"]}`, agentSrv.URL, agentSrv.URL+"/oauth/token"); err != nil {
+			t.Errorf("writing auth server metadata: %v", err)
+		}
+	})
+	agentSrv = httptest.NewServer(mux)
+	t.Cleanup(agentSrv.Close)
+
+	gatewayAS := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{})
+	var dualGrantSrv *httptest.Server
+	dualMux := http.NewServeMux()
+	dualMux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, dualGrantSrv.URL, gatewayAS.URL); err != nil {
+			t.Errorf("writing resource metadata: %v", err)
+		}
+	})
+	dualGrantSrv = httptest.NewServer(dualMux)
+	t.Cleanup(dualGrantSrv.Close)
+
+	card := &a2a.AgentCard{
+		Name: "optional-oidc",
+		SecuritySchemes: a2a.NamedSecuritySchemes{
+			"pairing": a2a.HTTPAuthSecurityScheme{Scheme: "Bearer"},
+			"oidc":    a2a.OpenIDConnectSecurityScheme{OpenIDConnectURL: oidcAS.URL + wellKnownOpenIDConfig},
+		},
+		SecurityRequirements: a2a.SecurityRequirementsOptions{{"pairing": nil}, {"oidc": nil}},
+	}
+	inlineCard := &a2a.AgentCard{
+		Name: "optional-inline-oauth",
+		SecuritySchemes: a2a.NamedSecuritySchemes{
+			"pairing": a2a.HTTPAuthSecurityScheme{Scheme: "Bearer"},
+			"oauth": a2a.OAuth2SecurityScheme{
+				Flows: a2a.AuthorizationCodeOAuthFlow{
+					AuthorizationURL: oidcAS.URL + "/authorize",
+					TokenURL:         oidcAS.URL + "/token",
+				},
+			},
+		},
+		SecurityRequirements: a2a.SecurityRequirementsOptions{{"pairing": nil}, {"oauth": nil}},
+	}
+
+	tests := []struct {
+		name      string
+		baseURL   string
+		binding   a2a.TransportProtocol
+		card      *a2a.AgentCard
+		clients   []Registration
+		challenge string
+		wantClass string
+		wantScope string
+	}{
+		{
+			name:      "token-exchange-only metadata falls back to card OIDC scheme",
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, agentSrv.URL+wellKnownResourceMetadata),
+			wantClass: "sign-in required",
+		},
+		{
+			name:      "PRM AS without registered client falls back to card OIDC scheme with registered client",
+			baseURL:   dualGrantSrv.URL,
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, dualGrantSrv.URL+wellKnownResourceMetadata),
+			wantClass: "sign-in required",
+		},
+		{
+			name:      "PRM AS without registered client surfaces NoClientError when card has no client either",
+			baseURL:   dualGrantSrv.URL,
+			card:      card,
+			clients:   nil,
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, dualGrantSrv.URL+wellKnownResourceMetadata),
+			wantClass: "no client",
+		},
+		{
+			name:      "plain Bearer challenge without metadata falls back to card OIDC scheme and merges scope",
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: `Bearer realm="a2a", scope="email"`,
+			wantClass: "sign-in required",
+			wantScope: "email",
+		},
+		{
+			name:      "gRPC target falls back to card OIDC scheme on Bearer challenge",
+			baseURL:   "127.0.0.1:443",
+			binding:   a2a.TransportProtocolGRPC,
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: `Bearer realm="a2a", scope="email"`,
+			wantClass: "sign-in required",
+			wantScope: "email",
+		},
+		{
+			name:      "gRPC target without card returns original error on Bearer challenge",
+			baseURL:   "127.0.0.1:443",
+			binding:   a2a.TransportProtocolGRPC,
+			card:      nil,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: `Bearer realm="a2a"`,
+			wantClass: "unclassified *a2a.Error",
+		},
+		{
+			name:      "missing client for card OIDC issuer surfaces NoClientError",
+			card:      card,
+			clients:   nil,
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, agentSrv.URL+wellKnownResourceMetadata),
+			wantClass: "no client",
+		},
+		{
+			name:      "missing client for inline optional card OAuth flow surfaces NoClientError",
+			card:      inlineCard,
+			clients:   nil,
+			challenge: `Bearer realm="a2a"`,
+			wantClass: "no client",
+		},
+		{
+			name:      "basic challenge does not trigger OAuth card fallback",
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: `Basic realm="a2a"`,
+			wantClass: "unclassified *a2a.Error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseURL := tc.baseURL
+			if baseURL == "" {
+				baseURL = agentSrv.URL
+			}
+			binding := tc.binding
+			if binding == "" {
+				binding = a2a.TransportProtocolJSONRPC
+			}
+			m := &Manager{Clients: tc.clients, Store: NewMemoryStore()}
+			req := a2aclient.Request{
+				BaseURL:         baseURL,
+				ProtocolBinding: binding,
+				Card:            tc.card,
+				ServiceParams:   a2aclient.ServiceParams{},
+			}
+			_, err := runPlugin(t.Context(), m, req, unauthenticated(tc.challenge))
+			if got := errClass(err); got != tc.wantClass {
+				t.Fatalf("Plugin.WrapCall() error = %v (%s), want %s", err, got, tc.wantClass)
+			}
+			if tc.wantClass == "sign-in required" {
+				var sr *SignInRequiredError
+				if !errors.As(err, &sr) {
+					t.Fatalf("Plugin.WrapCall() error = %v, want SignInRequiredError", err)
+				}
+				if sr.Requirement.Endpoints.Issuer != oidcAS.URL {
+					t.Fatalf("SignInRequiredError issuer = %q, want %q", sr.Requirement.Endpoints.Issuer, oidcAS.URL)
+				}
+				if tc.wantScope != "" && !slices.Contains(sr.Requirement.Scopes, tc.wantScope) {
+					t.Fatalf("SignInRequiredError scopes = %v, want containing %q", sr.Requirement.Scopes, tc.wantScope)
+				}
+			}
+		})
+	}
+}
