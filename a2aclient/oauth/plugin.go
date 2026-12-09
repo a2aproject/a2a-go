@@ -259,22 +259,26 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 		if req.Card != nil {
 			cardReq, cerr := p.m.cachedCardRequirement(ctx, req.Card, req.BaseURL)
 			switch {
+			case errors.As(cerr, &ac):
+				return nil, fmt.Errorf("%w: %w", ac, err)
 			case errors.As(cerr, &nc):
 				if !challengeNoClient {
 					return nil, fmt.Errorf("%w: %w", nc, err)
 				}
-			case errors.As(cerr, &ac):
-				return nil, fmt.Errorf("%w: %w", ac, err)
 			case cerr == nil && cardReq != nil:
-				if !challengeNoClient || func() bool {
-					_, err := selectClient(p.m.Clients, p.m.DefaultClientID, cardReq.Endpoints)
-					return err == nil
-				}() {
-					if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
-						cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
+				_, selErr := selectClient(p.m.Clients, p.m.DefaultClientID, cardReq.Endpoints)
+				if challengeNoClient {
+					if errors.As(selErr, &ac) {
+						return nil, fmt.Errorf("%w: %w", ac, err)
 					}
-					r = cardReq
+					if selErr != nil {
+						break
+					}
 				}
+				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
+					cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
+				}
+				r = cardReq
 			}
 		}
 		if r == nil {
