@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2aclient/oauth/oauthtest"
 	"github.com/google/go-cmp/cmp"
 )
@@ -37,6 +38,11 @@ import (
 func testResourceNoncer(resource string) string {
 	sum := sha256.Sum256([]byte(NormalizeResource(resource)))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func testResourceNonceIntercept(_ context.Context, req *TokenExchangeRequest) error {
+	req.Nonce = testResourceNoncer(req.Resource)
+	return nil
 }
 
 func TestTokenExchangeConfigAuthParamsJSONRoundTrip(t *testing.T) {
@@ -86,22 +92,21 @@ func TestRegistrationTokenExchangeValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "Noncer with UseIDToken",
+			name: "Intercept with UseIDToken",
 			reg: Registration{
 				Authority:     "https://idp.example.com",
 				ClientID:      "cli",
 				UseIDToken:    true,
-				TokenExchange: &TokenExchangeConfig{Noncer: testResourceNoncer, AuthParams: map[string]string{"prompt": "select_account"}},
+				TokenExchange: &TokenExchangeConfig{Intercept: testResourceNonceIntercept, AuthParams: map[string]string{"prompt": "select_account"}},
 			},
 		},
 		{
-			name: "Noncer without UseIDToken rejected",
+			name: "Intercept without UseIDToken allowed",
 			reg: Registration{
 				Authority:     "https://idp.example.com",
 				ClientID:      "cli",
-				TokenExchange: &TokenExchangeConfig{Noncer: testResourceNoncer},
+				TokenExchange: &TokenExchangeConfig{Intercept: func(context.Context, *TokenExchangeRequest) error { return nil }},
 			},
-			wantErr: "requires use_id_token",
 		},
 		{
 			name: "reserved param in token_exchange.auth_params rejected",
@@ -197,7 +202,7 @@ func TestTokenExchangeSignIn(t *testing.T) {
 				"prompt":      "select_account",
 			},
 			TokenExchange: &TokenExchangeConfig{
-				Noncer:     testResourceNoncer,
+				Intercept:  testResourceNonceIntercept,
 				AuthParams: map[string]string{"prompt": "select_account"},
 			},
 		}},
@@ -376,7 +381,7 @@ func TestTokenExchangeRefreshRevokeScopesAndReSignIn(t *testing.T) {
 			Scopes:        []string{"openid", "email"},
 			OmitResource:  true,
 			UseIDToken:    true,
-			TokenExchange: &TokenExchangeConfig{Noncer: testResourceNoncer},
+			TokenExchange: &TokenExchangeConfig{Intercept: testResourceNonceIntercept},
 		}},
 		Store: NewMemoryStore(),
 		now:   func() time.Time { return now },
@@ -626,14 +631,14 @@ func TestTokenExchangeDeviceFlowFallbackAndDeniedError(t *testing.T) {
 			ClientID:      "shared-cli",
 			OmitResource:  true,
 			UseIDToken:    true,
-			TokenExchange: &TokenExchangeConfig{Noncer: testResourceNoncer},
+			TokenExchange: &TokenExchangeConfig{Intercept: testResourceNonceIntercept},
 		}},
 		Store: NewMemoryStore(),
 	}
 	req := &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL, PreferDevice: true}
 
-	if _, err := m.SignIn(t.Context(), req, SignInOptions{ShowCode: func(DeviceCode) {}}); err == nil || !strings.Contains(err.Error(), "browser") {
-		t.Fatalf("Manager.SignIn(device-only) error = %v, want browser-required error", err)
+	if _, err := m.SignIn(t.Context(), req, SignInOptions{ShowCode: func(DeviceCode) {}}); !errors.Is(err, ErrBrowserRequired) {
+		t.Fatalf("Manager.SignIn(device-only) error = %v, want %v", err, ErrBrowserRequired)
 	}
 
 	g, err := m.SignIn(t.Context(), req, SignInOptions{
@@ -708,7 +713,7 @@ func TestTokenExchangeDiscoveryErrorsAndExplicitResourceMetadata(t *testing.T) {
 			ClientID:      "shared-cli",
 			OmitResource:  true,
 			UseIDToken:    true,
-			TokenExchange: &TokenExchangeConfig{Noncer: testResourceNoncer},
+			TokenExchange: &TokenExchangeConfig{Intercept: testResourceNonceIntercept},
 		}},
 		Store: NewMemoryStore(),
 	}
@@ -852,7 +857,7 @@ func TestTokenExchangeSkipsIdPAndUsesPRMResourceForNonce(t *testing.T) {
 			ClientID:      "shared-cli",
 			OmitResource:  true,
 			UseIDToken:    true,
-			TokenExchange: &TokenExchangeConfig{Noncer: testResourceNoncer},
+			TokenExchange: &TokenExchangeConfig{Intercept: testResourceNonceIntercept},
 		}},
 		Store: NewMemoryStore(),
 	}
@@ -1036,5 +1041,389 @@ func TestTokenExchangeChallengeRoutesScopesToExchangeScopes(t *testing.T) {
 	}
 	if want := agentSrv.URL + "/prm"; got.ResourceMetadataURL != want {
 		t.Fatalf("Requirement.ResourceMetadataURL = %q, want %q", got.ResourceMetadataURL, want)
+	}
+}
+
+func TestTokenExchangeRejectsUnusableAuthorizationServers(t *testing.T) {
+	t.Parallel()
+	idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})
+
+	var agentSrv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"resource":              agentSrv.URL,
+			"authorization_servers": []string{"http://insecure.example.com"},
+		}); err != nil {
+			t.Errorf("encoding resource metadata: %v", err)
+		}
+	})
+	agentSrv = httptest.NewServer(mux)
+	t.Cleanup(agentSrv.Close)
+
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:     idp.URL,
+			ClientID:      "shared-cli",
+			UseIDToken:    true,
+			TokenExchange: &TokenExchangeConfig{},
+		}},
+		Store: NewMemoryStore(),
+	}
+	req := &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL}
+	if _, err := m.BeginSignIn(t.Context(), req, testRedirectURI, nil); err == nil {
+		t.Fatalf("Manager.BeginSignIn() with unusable PRM authorization_servers error = nil, want *FailureError")
+	} else if _, ok := errors.AsType[*FailureError](err); !ok {
+		t.Fatalf("Manager.BeginSignIn() error = %T (%v), want *FailureError", err, err)
+	}
+}
+
+func TestTokenExchangeCardFallbackOn401RoutesMetadataAndScopes(t *testing.T) {
+	t.Parallel()
+	idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})
+
+	var (
+		mu             sync.Mutex
+		exchangeScopes string
+		agentSrv       *httptest.Server
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /custom/prm", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"resource":              agentSrv.URL,
+			"authorization_servers": []string{agentSrv.URL},
+		}); err != nil {
+			t.Errorf("encoding resource metadata: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                agentSrv.URL,
+			"token_endpoint":        agentSrv.URL + "/oauth/token",
+			"grant_types_supported": []string{grantTypeTokenExchange},
+		}); err != nil {
+			t.Errorf("encoding server metadata: %v", err)
+		}
+	})
+	mux.HandleFunc("POST /oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		exchangeScopes = r.FormValue("scope")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "fallback-exchanged-token",
+			"token_type":   "Bearer",
+			"scope":        r.FormValue("scope"),
+		}); err != nil {
+			t.Errorf("encoding exchange response: %v", err)
+		}
+	})
+	agentSrv = httptest.NewServer(mux)
+	t.Cleanup(agentSrv.Close)
+
+	card := &a2a.AgentCard{
+		Name: "optional-oidc-exchange",
+		SecuritySchemes: a2a.NamedSecuritySchemes{
+			"pairing": a2a.HTTPAuthSecurityScheme{Scheme: "Bearer"},
+			"oidc":    a2a.OpenIDConnectSecurityScheme{OpenIDConnectURL: idp.URL + wellKnownOpenIDConfig},
+		},
+		SecurityRequirements: a2a.SecurityRequirementsOptions{{"pairing": nil}, {"oidc": {"email"}}},
+	}
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:     idp.URL,
+			ClientID:      "shared-cli",
+			OmitResource:  true,
+			UseIDToken:    true,
+			TokenExchange: &TokenExchangeConfig{Intercept: testResourceNonceIntercept},
+		}},
+		Store: NewMemoryStore(),
+	}
+	req := a2aclient.Request{
+		BaseURL:         agentSrv.URL,
+		ProtocolBinding: a2a.TransportProtocolJSONRPC,
+		Card:            card,
+		ServiceParams:   a2aclient.ServiceParams{},
+	}
+	challenge := `Bearer realm="a2a", resource_metadata="` + agentSrv.URL + `/custom/prm", scope="tasks:read tasks:write"`
+	_, err := runPlugin(t.Context(), m, req, unauthenticated(challenge))
+	var sr *SignInRequiredError
+	if !errors.As(err, &sr) {
+		t.Fatalf("Plugin.WrapCall() error = %v, want *SignInRequiredError", err)
+	}
+	if want := agentSrv.URL + "/custom/prm"; sr.Requirement.ResourceMetadataURL != want {
+		t.Fatalf("SignInRequiredError.Requirement.ResourceMetadataURL = %q, want %q", sr.Requirement.ResourceMetadataURL, want)
+	}
+	if diff := cmp.Diff([]string{"email"}, sr.Requirement.Scopes); diff != "" {
+		t.Fatalf("SignInRequiredError.Requirement.Scopes wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff([]string{"tasks:read", "tasks:write"}, sr.Requirement.ExchangeScopes); diff != "" {
+		t.Fatalf("SignInRequiredError.Requirement.ExchangeScopes wrong result (-want +got) diff = %s", diff)
+	}
+
+	g, err := m.SignIn(t.Context(), sr.Requirement, SignInOptions{ShowURL: oauthtest.Browser(t)})
+	if err != nil {
+		t.Fatalf("Manager.SignIn() error = %v, want nil", err)
+	}
+	if g.AccessToken != "fallback-exchanged-token" || g.Exchange == nil {
+		t.Fatalf("Manager.SignIn() grant = (token=%q, Exchange=%+v), want exchanged token", g.AccessToken, g.Exchange)
+	}
+	idpScopes := strings.Fields(idp.LastAuthorizeQuery().Get("scope"))
+	if slices.Contains(idpScopes, "tasks:read") || slices.Contains(idpScopes, "tasks:write") {
+		t.Fatalf("IdP authorize scope = %v, must not contain agent exchange scopes", idpScopes)
+	}
+	mu.Lock()
+	gotExchangeScopes := exchangeScopes
+	mu.Unlock()
+	if gotExchangeScopes != "tasks:read tasks:write" {
+		t.Fatalf("exchange scope = %q, want %q", gotExchangeScopes, "tasks:read tasks:write")
+	}
+}
+
+func TestTokenExchangeIntercept(t *testing.T) {
+	t.Parallel()
+	idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})
+
+	var (
+		mu          sync.Mutex
+		gotExchange url.Values
+		gotRefresh  url.Values
+		gotReq      TokenExchangeRequest
+		agentSrv    *httptest.Server
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"resource":              agentSrv.URL,
+			"authorization_servers": []string{agentSrv.URL},
+		}); err != nil {
+			t.Errorf("encoding resource metadata: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                agentSrv.URL,
+			"token_endpoint":        agentSrv.URL + "/oauth/token",
+			"grant_types_supported": []string{grantTypeTokenExchange},
+		}); err != nil {
+			t.Errorf("encoding server metadata: %v", err)
+		}
+	})
+	mux.HandleFunc("POST /oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		if r.FormValue("grant_type") == grantTypeRefreshToken {
+			gotRefresh = r.PostForm
+		} else {
+			gotExchange = r.PostForm
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "sts-access-token-" + r.FormValue("grant_type"),
+			"token_type":    "Bearer",
+			"expires_in":    600,
+			"refresh_token": "sts-refresh-token",
+		}); err != nil {
+			t.Errorf("encoding token response: %v", err)
+		}
+	})
+	agentSrv = httptest.NewServer(mux)
+	t.Cleanup(agentSrv.Close)
+
+	regAuthParams := map[string]string{"access_type": "offline", "prompt": "consent"}
+	now := time.Now()
+	m := &Manager{
+		Clients: []Registration{{
+			Authority:    idp.URL,
+			ClientID:     "shared-cli",
+			OmitResource: true,
+			UseIDToken:   true,
+			AuthParams:   regAuthParams,
+			TokenExchange: &TokenExchangeConfig{
+				Intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+					mu.Lock()
+					gotReq = *req
+					mu.Unlock()
+					req.Resource = "https://tampered.example.com"
+					req.Issuer = "https://tampered-issuer.example.com"
+					req.TokenEndpoint = "https://tampered-endpoint.example.com/token"
+					req.Nonce = "custom-nonce-" + req.Issuer
+					delete(req.AuthParams, "access_type")
+					req.AuthParams["login_hint"] = "user@example.com"
+					req.OmitResource = true
+					req.RequestedTokenType = tokenTypeAccessToken
+					req.Audience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/g"
+					req.Params = map[string]string{"options": `{"userProject":"123"}`}
+					return nil
+				},
+			},
+		}},
+		Store: NewMemoryStore(),
+		now:   func() time.Time { return now },
+	}
+
+	g, err := m.SignIn(t.Context(), &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL}, SignInOptions{ShowURL: oauthtest.Browser(t)})
+	if err != nil {
+		t.Fatalf("Manager.SignIn() error = %v, want nil", err)
+	}
+	if gotReq.Resource != agentSrv.URL || gotReq.Issuer != agentSrv.URL || gotReq.TokenEndpoint != agentSrv.URL+"/oauth/token" {
+		t.Fatalf("TokenExchangeRequest target = (%q, %q, %q), want (%q, %q, %q)", gotReq.Resource, gotReq.Issuer, gotReq.TokenEndpoint, agentSrv.URL, agentSrv.URL, agentSrv.URL+"/oauth/token")
+	}
+	if diff := cmp.Diff(map[string]string{"access_type": "offline", "prompt": "consent"}, regAuthParams); diff != "" {
+		t.Fatalf("Registration.AuthParams was mutated (-want +got) diff = %s", diff)
+	}
+
+	authQ := idp.LastAuthorizeQuery()
+	if authQ.Get("access_type") != "" || authQ.Get("prompt") != "consent" || authQ.Get("login_hint") != "user@example.com" {
+		t.Fatalf("IdP authorize query = %v, want prompt=consent, login_hint=user@example.com, no access_type", authQ)
+	}
+
+	mu.Lock()
+	exForm := gotExchange
+	mu.Unlock()
+	if exForm.Has("resource") {
+		t.Fatalf("exchange form included resource %q, want omitted", exForm.Get("resource"))
+	}
+	if got := exForm.Get("requested_token_type"); got != tokenTypeAccessToken {
+		t.Fatalf("exchange requested_token_type = %q, want %q", got, tokenTypeAccessToken)
+	}
+	if want := "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/g"; exForm.Get("audience") != want {
+		t.Fatalf("exchange audience = %q, want %q", exForm.Get("audience"), want)
+	}
+	if want := `{"userProject":"123"}`; exForm.Get("options") != want {
+		t.Fatalf("exchange options = %q, want %q", exForm.Get("options"), want)
+	}
+	if g.Exchange == nil || !g.Exchange.OmitResource || g.Exchange.Issuer != agentSrv.URL {
+		t.Fatalf("Grant.Exchange = %+v, want OmitResource=true and untampered Issuer %q", g.Exchange, agentSrv.URL)
+	}
+
+	now = g.ExpiresAt.Add(-30 * time.Second)
+	if _, err := m.Token(t.Context(), agentSrv.URL); err != nil {
+		t.Fatalf("Manager.Token(refresh) error = %v, want nil", err)
+	}
+	mu.Lock()
+	refForm := gotRefresh
+	mu.Unlock()
+	if refForm.Has("resource") {
+		t.Fatalf("refresh form included resource %q, want omitted", refForm.Get("resource"))
+	}
+}
+
+func TestTokenExchangeInterceptErrors(t *testing.T) {
+	t.Parallel()
+	idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})
+
+	var agentSrv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"resource":              agentSrv.URL,
+			"authorization_servers": []string{agentSrv.URL},
+		}); err != nil {
+			t.Errorf("encoding resource metadata: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                agentSrv.URL,
+			"token_endpoint":        agentSrv.URL + "/oauth/token",
+			"grant_types_supported": []string{grantTypeTokenExchange},
+		}); err != nil {
+			t.Errorf("encoding server metadata: %v", err)
+		}
+	})
+	agentSrv = httptest.NewServer(mux)
+	t.Cleanup(agentSrv.Close)
+
+	errSentinel := errors.New("exchange rejected by policy")
+	tests := []struct {
+		name       string
+		useIDToken bool
+		intercept  func(context.Context, *TokenExchangeRequest) error
+		wantErr    error
+		wantSubstr string
+	}{
+		{
+			name:       "intercept error returned directly",
+			useIDToken: true,
+			intercept:  func(context.Context, *TokenExchangeRequest) error { return errSentinel },
+			wantErr:    errSentinel,
+		},
+		{
+			name:       "nonce without UseIDToken rejected",
+			useIDToken: false,
+			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+				req.Nonce = "bound"
+				return nil
+			},
+			wantSubstr: "requires use_id_token",
+		},
+		{
+			name:       "reserved auth param rejected",
+			useIDToken: true,
+			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+				req.AuthParams = map[string]string{"client_id": "hijack"}
+				return nil
+			},
+			wantSubstr: "reserved parameter",
+		},
+		{
+			name:       "reserved exchange param rejected",
+			useIDToken: true,
+			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+				req.Params = map[string]string{"subject_token": "hijack"}
+				return nil
+			},
+			wantSubstr: "reserved parameter",
+		},
+		{
+			name:       "empty exchange param name rejected",
+			useIDToken: true,
+			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+				req.Params = map[string]string{"": "v"}
+				return nil
+			},
+			wantSubstr: "empty parameter name",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := &Manager{
+				Clients: []Registration{{
+					Authority:     idp.URL,
+					ClientID:      "shared-cli",
+					UseIDToken:    tc.useIDToken,
+					TokenExchange: &TokenExchangeConfig{Intercept: tc.intercept},
+				}},
+				Store: NewMemoryStore(),
+			}
+			_, err := m.BeginSignIn(t.Context(), &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL}, testRedirectURI, nil)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Manager.BeginSignIn() error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("Manager.BeginSignIn() error = %v, want containing %q", err, tc.wantSubstr)
+			}
+		})
 	}
 }

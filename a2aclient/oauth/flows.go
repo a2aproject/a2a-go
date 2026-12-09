@@ -302,11 +302,29 @@ func (c tokenClient) exchangeToken(ctx context.Context, target *tokenExchangeTar
 		"subject_token":      {subjectToken},
 		"subject_token_type": {subjectTokenType},
 	}
+	if target.RequestedTokenType != "" {
+		form.Set("requested_token_type", target.RequestedTokenType)
+	}
 	if !target.OmitResource && target.Resource != "" {
 		form.Set("resource", target.Resource)
 	}
+	if target.Audience != "" {
+		form.Set("audience", target.Audience)
+	}
 	if len(target.Scopes) > 0 {
 		form.Set("scope", strings.Join(target.Scopes, " "))
+	}
+	if len(target.Params) > 0 {
+		keys := make([]string, 0, len(target.Params))
+		for k := range target.Params {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if k != "" && !reservedExchangeParams[strings.ToLower(k)] {
+				form.Set(k, target.Params[k])
+			}
+		}
 	}
 	t, err := c.exchangeFetcher().token(ctx, target.TokenEndpoint, form)
 	if err != nil {

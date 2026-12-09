@@ -30,6 +30,11 @@ var (
 	// ErrNoDeviceAuthorizationEndpoint is returned when the device authorization
 	// grant is started with an authorization server that does not support it.
 	ErrNoDeviceAuthorizationEndpoint = errors.New("the authorization server has no device authorization endpoint")
+	// ErrBrowserRequired is returned when sign-in requires the authorization code
+	// flow in a browser, such as when [TokenExchangeConfig.Intercept] sets a
+	// non-empty nonce, and [SignInOptions.ShowURL] is not set or the
+	// authorization server has no authorization endpoint.
+	ErrBrowserRequired = errors.New("sign-in requires a browser")
 	// ErrNoRevocationEndpoint is returned when a grant is revoked at an
 	// authorization server that has no revocation endpoint.
 	ErrNoRevocationEndpoint = errors.New("the authorization server has no revocation endpoint")

@@ -15,6 +15,7 @@
 package oauth
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -48,17 +49,53 @@ const (
 	ClientAuthPost ClientAuthMethod = "client_secret_post"
 )
 
+// TokenExchangeRequest holds the discovered token-exchange target and the
+// parameters that [TokenExchangeConfig.Intercept] may customize before signing
+// in and exchanging tokens.
+type TokenExchangeRequest struct {
+	// Resource is the normalized RFC 8707 resource from the target's Protected
+	// Resource Metadata. Read-only.
+	Resource string
+	// Issuer is the issuer identifier of the discovered token-exchange server.
+	// Read-only.
+	Issuer string
+	// TokenEndpoint is the token endpoint of the discovered token-exchange
+	// server. Read-only.
+	TokenEndpoint string
+
+	// Nonce is the OpenID Connect authorization request nonce sent to the
+	// identity provider before token exchange, allowing the exchange server to
+	// bind the ID token to the target. Leaving it empty uses a random nonce.
+	// Setting a non-empty nonce requires [Registration.UseIDToken] and the
+	// authorization code flow (returning [ErrBrowserRequired] otherwise).
+	Nonce string
+	// AuthParams are extra query parameters appended to the identity provider's
+	// authorization URL, initialized from [TokenExchangeConfig.AuthParams] when
+	// non-nil or [Registration.AuthParams] otherwise. Reserved OAuth/OIDC
+	// parameters cannot be set here.
+	AuthParams map[string]string
+	// OmitResource leaves the RFC 8707 resource parameter out of the RFC 8693
+	// token exchange and subsequent refresh requests. Initialized from
+	// [TokenExchangeConfig.OmitResource].
+	OmitResource bool
+	// RequestedTokenType sets the RFC 8693 requested_token_type parameter when
+	// non-empty (for example "urn:ietf:params:oauth:token-type:access_token").
+	RequestedTokenType string
+	// Audience sets the RFC 8693 audience parameter when non-empty.
+	Audience string
+	// Params are extra form parameters sent on the RFC 8693 token exchange
+	// request. Reserved token-exchange parameters cannot be set here.
+	Params map[string]string
+}
+
 // TokenExchangeConfig controls RFC 8693 token exchange when a target resource's
 // Protected Resource Metadata advertises a distinct authorization server
 // supporting urn:ietf:params:oauth:grant-type:token-exchange.
 type TokenExchangeConfig struct {
-	// Noncer, when set, computes the OpenID Connect authorization request nonce
-	// for the target resource (normalized via [NormalizeResource]) before token
-	// exchange, allowing the exchange server to bind the ID token to the
-	// resource. Returning an empty string falls back to a random nonce. A
-	// non-empty nonce requires [Registration.UseIDToken] and the authorization
-	// code flow.
-	Noncer func(resource string) string `json:"-"`
+	// Intercept, when set, is called after discovering a token-exchange server
+	// and before starting sign-in, allowing callers to customize the OIDC nonce,
+	// IdP authorization parameters, and RFC 8693 exchange request per target.
+	Intercept func(ctx context.Context, req *TokenExchangeRequest) error `json:"-"`
 	// AuthParams replaces [Registration.AuthParams] on authorization requests
 	// that will be followed by token exchange, for example omitting
 	// provider-specific offline-access parameters when the IdP refresh token is
@@ -119,6 +156,20 @@ var reservedAuthParams = map[string]bool{
 	"nonce":                 true,
 }
 
+// reservedExchangeParams are form parameters controlled by the RFC 8693 token
+// exchange flow that TokenExchangeRequest.Params may not override.
+var reservedExchangeParams = map[string]bool{
+	"grant_type":           true,
+	"subject_token":        true,
+	"subject_token_type":   true,
+	"requested_token_type": true,
+	"resource":             true,
+	"audience":             true,
+	"scope":                true,
+	"client_id":            true,
+	"client_secret":        true,
+}
+
 // clientChoice is the client used with an authorization server.
 type clientChoice struct {
 	Registration
@@ -148,9 +199,6 @@ func (r Registration) Validate() error {
 		return err
 	}
 	if r.TokenExchange != nil {
-		if r.TokenExchange.Noncer != nil && !r.UseIDToken {
-			return fmt.Errorf("invalid client registration for %s: token_exchange.noncer requires use_id_token", r.Authority)
-		}
 		if err := validateAuthParams(r.Authority, "token_exchange.auth_params", r.TokenExchange.AuthParams); err != nil {
 			return err
 		}
@@ -165,6 +213,18 @@ func validateAuthParams(authority, field string, params map[string]string) error
 		}
 		if reservedAuthParams[strings.ToLower(k)] {
 			return fmt.Errorf("invalid client registration for %s: %s may not override reserved parameter %q", authority, field, k)
+		}
+	}
+	return nil
+}
+
+func validateExchangeParams(authority string, params map[string]string) error {
+	for k := range params {
+		if k == "" {
+			return fmt.Errorf("invalid token exchange for %s: params contains an empty parameter name", authority)
+		}
+		if reservedExchangeParams[strings.ToLower(k)] {
+			return fmt.Errorf("invalid token exchange for %s: params may not override reserved parameter %q", authority, k)
 		}
 	}
 	return nil

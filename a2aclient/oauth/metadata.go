@@ -404,6 +404,11 @@ type tokenExchangeTarget struct {
 	ResourceMetadataURL string
 	OmitResource        bool
 	Scopes              []string
+	RequestedTokenType  string
+	Audience            string
+	Params              map[string]string
+	AuthParams          map[string]string
+	Nonce               string
 }
 
 // hasDistinctTokenExchangeServer reports whether any server in servers other
@@ -454,7 +459,7 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL,
 	}
 	servers, err := f.authorizationServers(ctx, prm)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 	var errs []error
 	for _, issuer := range servers {

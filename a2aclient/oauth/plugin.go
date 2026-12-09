@@ -259,22 +259,33 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 		if req.Card != nil {
 			cardReq, cerr := p.m.cachedCardRequirement(ctx, req.Card, req.BaseURL)
 			switch {
+			case errors.As(cerr, &ac):
+				return nil, fmt.Errorf("%w: %w", ac, err)
 			case errors.As(cerr, &nc):
 				if !challengeNoClient {
 					return nil, fmt.Errorf("%w: %w", nc, err)
 				}
-			case errors.As(cerr, &ac):
-				return nil, fmt.Errorf("%w: %w", ac, err)
 			case cerr == nil && cardReq != nil:
-				if !challengeNoClient || func() bool {
-					_, err := selectClient(p.m.Clients, p.m.DefaultClientID, cardReq.Endpoints)
-					return err == nil
-				}() {
-					if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
+				choice, selErr := selectClient(p.m.Clients, p.m.DefaultClientID, cardReq.Endpoints)
+				if challengeNoClient {
+					if errors.As(selErr, &ac) {
+						return nil, fmt.Errorf("%w: %w", ac, err)
+					}
+					if selErr != nil {
+						break
+					}
+				}
+				if metaURL := bc.Params["resource_metadata"]; metaURL != "" {
+					cardReq.ResourceMetadataURL = metaURL
+				}
+				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
+					if selErr == nil && choice.TokenExchange != nil && p.m.hasTokenExchangeTarget(ctx, cardReq) {
+						cardReq.ExchangeScopes = normalizeScopes(slices.Concat(cardReq.ExchangeScopes, scopes))
+					} else {
 						cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
 					}
-					r = cardReq
 				}
+				r = cardReq
 			}
 		}
 		if r == nil {
