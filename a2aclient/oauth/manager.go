@@ -643,6 +643,17 @@ func (m *Manager) refresh(ctx context.Context, key grantKey, rejected bool, toke
 		}
 		return nil, nil
 	}
+	if errors.Is(err, errNoIDToken) {
+		if !rejected && usable {
+			log.Warn(ctx, "refreshing the OAuth ID token returned no id_token; using the current one", "resource", g.Resource)
+			return g, nil
+		}
+		log.Info(ctx, "the OAuth refresh response returned no id_token; a new authorization is needed", "resource", g.Resource)
+		if err := m.grants().Delete(ctx, key.id()); err != nil {
+			return nil, failure("deleting the unrefreshable grant: %w", err)
+		}
+		return nil, nil
+	}
 	if err != nil {
 		if !rejected && usable {
 			log.Warn(ctx, "refreshing the OAuth access token failed; using the current one", "resource", g.Resource, "error", err)

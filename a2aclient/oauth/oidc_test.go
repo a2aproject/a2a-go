@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2aclient/oauth/oauthtest"
 	"github.com/google/go-cmp/cmp"
 )
@@ -498,5 +500,125 @@ func TestRevokeIDTokenOnlyGrantSkipsEndpoint(t *testing.T) {
 	}
 	if _, err := store.Get(t.Context(), g.ID()); !errors.Is(err, ErrGrantNotFound) {
 		t.Fatalf("Store.Get() after Revoke error = %v, want %v", err, ErrGrantNotFound)
+	}
+}
+
+func TestUseIDTokenRefreshWithoutIDToken(t *testing.T) {
+	t.Parallel()
+	const resource = "https://agent.example.com"
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name          string
+		now           time.Time
+		viaPlugin401  bool
+		wantToken     string
+		wantSignIn    bool
+		wantGrantKept bool
+	}{
+		{
+			name:          "proactive refresh within skew keeps still-valid id_token",
+			now:           base.Add(-30 * time.Second),
+			wantToken:     "hdr.pay.sig",
+			wantGrantKept: true,
+		},
+		{
+			name:       "expired grant requires sign-in and deletes grant",
+			now:        base.Add(time.Minute),
+			wantSignIn: true,
+		},
+		{
+			name:         "rejected grant on 401 requires sign-in and deletes grant",
+			now:          base.Add(-5 * time.Minute),
+			viaPlugin401: true,
+			wantSignIn:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "new-access-token",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+					"refresh_token": "rotated-rt",
+				}); err != nil {
+					t.Errorf("encoding refresh response: %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			store := NewMemoryStore()
+			g := Grant{
+				Issuer:       srv.URL,
+				ClientID:     "cli",
+				Resource:     resource,
+				Scopes:       []string{"openid"},
+				AccessToken:  "hdr.pay.sig",
+				RefreshToken: "rt-1",
+				Refreshable:  true,
+				TokenType:    "Bearer",
+				ExpiresAt:    base,
+				UseIDToken:   true,
+				Endpoints: Endpoints{
+					Issuer:        srv.URL,
+					Authorization: srv.URL + "/auth",
+					Token:         srv.URL + "/token",
+				},
+			}
+			if err := store.Put(t.Context(), g); err != nil {
+				t.Fatalf("Store.Put() error = %v", err)
+			}
+
+			m := &Manager{
+				Clients:    []Registration{{Authority: srv.URL, ClientID: "cli", UseIDToken: true}},
+				Store:      store,
+				HTTPClient: srv.Client(),
+				now:        func() time.Time { return tc.now },
+			}
+
+			var (
+				gotToken string
+				err      error
+			)
+			if tc.viaPlugin401 {
+				req := a2aclient.Request{
+					BaseURL:         resource,
+					ProtocolBinding: a2a.TransportProtocolJSONRPC,
+					ServiceParams:   a2aclient.ServiceParams{},
+				}
+				_, err = runPlugin(t.Context(), m, req, unauthenticated(`Bearer error="invalid_token"`))
+			} else {
+				gotToken, err = m.Token(t.Context(), resource)
+			}
+
+			if tc.wantSignIn {
+				if _, ok := errors.AsType[*SignInRequiredError](err); !ok {
+					t.Fatalf("refresh without id_token error = %v, want *SignInRequiredError", err)
+				}
+				if tc.viaPlugin401 && !errors.Is(err, a2a.ErrUnauthenticated) {
+					t.Fatalf("Plugin.WrapCall() error = %v, want wrapping %v", err, a2a.ErrUnauthenticated)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Manager.Token() error = %v, want nil", err)
+				}
+				if gotToken != tc.wantToken {
+					t.Fatalf("Manager.Token() = %q, want %q", gotToken, tc.wantToken)
+				}
+			}
+
+			_, getErr := store.Get(t.Context(), g.ID())
+			if tc.wantGrantKept {
+				if getErr != nil {
+					t.Fatalf("Store.Get() error = %v, want nil", getErr)
+				}
+			} else if !errors.Is(getErr, ErrGrantNotFound) {
+				t.Fatalf("Store.Get() error = %v, want %v", getErr, ErrGrantNotFound)
+			}
+		})
 	}
 }
