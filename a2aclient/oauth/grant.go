@@ -31,12 +31,15 @@ const refreshSkew = time.Minute
 const maxLifetime = 365 * 24 * time.Hour
 
 // grantKey identifies a grant: the authorization server, the client, the
-// resource and the requested scopes, normalized.
+// resource, the requested scopes, and for exchanged grants the token-exchange
+// server and exchange scopes, normalized.
 type grantKey struct {
-	Issuer   string
-	ClientID string
-	Resource string
-	Scopes   []string
+	Issuer         string
+	ClientID       string
+	Resource       string
+	Scopes         []string
+	ExchangeIssuer string
+	ExchangeScopes []string
 }
 
 // newGrantKey builds a key with normalized resource and sorted, deduplicated scopes.
@@ -47,6 +50,12 @@ func newGrantKey(issuer, clientID, resource string, scopes []string) grantKey {
 		Resource: NormalizeResource(resource),
 		Scopes:   normalizeScopes(scopes),
 	}
+}
+
+func (k grantKey) withExchange(issuer string, scopes []string) grantKey {
+	k.ExchangeIssuer = strings.TrimSuffix(issuer, "/")
+	k.ExchangeScopes = normalizeScopes(scopes)
+	return k
 }
 
 func normalizeScopes(scopes []string) []string {
@@ -66,13 +75,59 @@ func (k grantKey) id() string {
 	for _, s := range k.Scopes {
 		fields = append(fields, strconv.Quote(s))
 	}
+	if k.ExchangeIssuer != "" || len(k.ExchangeScopes) > 0 {
+		fields = append(fields, "exchange", strconv.Quote(k.ExchangeIssuer))
+		for _, s := range k.ExchangeScopes {
+			fields = append(fields, strconv.Quote(s))
+		}
+	}
 	sum := sha256.Sum256([]byte(strings.Join(fields, "\n")))
 	return hex.EncodeToString(sum[:16])
 }
 
 // equal reports whether two keys identify the same grant.
 func (k grantKey) equal(o grantKey) bool {
-	return k.Issuer == o.Issuer && k.ClientID == o.ClientID && k.Resource == o.Resource && slices.Equal(k.Scopes, o.Scopes)
+	return k.Issuer == o.Issuer &&
+		k.ClientID == o.ClientID &&
+		k.Resource == o.Resource &&
+		slices.Equal(k.Scopes, o.Scopes) &&
+		k.ExchangeIssuer == o.ExchangeIssuer &&
+		slices.Equal(k.ExchangeScopes, o.ExchangeScopes)
+}
+
+// ExchangeEndpoints are the endpoints and parameters of an RFC 8693
+// token-exchange server whose tokens a [Grant] holds, used to refresh and
+// revoke them while [Grant.Endpoints] keeps the identity provider's endpoints
+// for re-sign-in.
+type ExchangeEndpoints struct {
+	// Issuer is the issuer identifier of the token-exchange server.
+	Issuer string `json:"issuer,omitempty"`
+	// Token is the token endpoint used to refresh an exchanged grant.
+	Token string `json:"token,omitempty"`
+	// Revocation is the revocation endpoint used to revoke an exchanged grant.
+	Revocation string `json:"revocation,omitempty"`
+	// Resource is the normalized RFC 8707 resource sent to the token-exchange
+	// server, sent again on refresh unless OmitResource is set.
+	Resource string `json:"resource,omitempty"`
+	// OmitResource reports that token exchange omitted the RFC 8707 resource
+	// indicator, so refreshes omit it too.
+	OmitResource bool `json:"omit_resource,omitempty"`
+	// ResourceMetadataURL is the explicit RFC 9728 Protected Resource Metadata
+	// URL used when discovering this token-exchange server, preserved for
+	// re-sign-in.
+	ResourceMetadataURL string `json:"resource_metadata_url,omitempty"`
+	// Scopes are the scopes requested from the token-exchange server.
+	Scopes []string `json:"scopes,omitempty"`
+	// GrantedScopes are the scopes the token-exchange server reported granting;
+	// empty when it did not say, which means the requested Scopes.
+	GrantedScopes []string `json:"granted_scopes,omitempty"`
+}
+
+func (e *ExchangeEndpoints) scopes() []string {
+	if len(e.GrantedScopes) > 0 {
+		return e.GrantedScopes
+	}
+	return e.Scopes
 }
 
 // Grant is a stored authorization: the tokens and the endpoints to refresh and
@@ -106,8 +161,9 @@ type Grant struct {
 	// ExpiresAt is when the access token expires; zero when the server did not
 	// say.
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
-	// Endpoints are those of the server that issued the grant, used to refresh
-	// and revoke it.
+	// Endpoints are those of the authorization server the grant was obtained
+	// from, used to refresh and revoke it unless Exchange is set, and to
+	// re-sign-in.
 	Endpoints Endpoints `json:"endpoints"`
 	// CreatedAt is when the grant was obtained.
 	CreatedAt time.Time `json:"created_at,omitzero"`
@@ -121,11 +177,17 @@ type Grant struct {
 	// UseIDToken reports that AccessToken holds an OpenID Connect id_token, so
 	// refreshes extract id_token and its JWT exp claim rather than access_token.
 	UseIDToken bool `json:"use_id_token,omitempty"`
+	// Exchange, when non-nil, records the RFC 8693 token-exchange server whose
+	// token is stored in AccessToken; refreshes and revocations use Exchange's
+	// endpoints instead of Endpoints without sending the identity provider's
+	// client credentials.
+	Exchange *ExchangeEndpoints `json:"exchange,omitempty"`
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,
-// resource and requested scopes, normalized. Grants with the same ID replace
-// each other. It stays the same when the grant is refreshed.
+// resource, requested scopes, and (when Exchange is set) exchange issuer and
+// exchange scopes, normalized. Grants with the same ID replace each other. It
+// stays the same when the grant is refreshed.
 func (g Grant) ID() string {
 	return g.key().id()
 }
@@ -139,7 +201,11 @@ func (g Grant) Covers(target string) bool {
 
 // key returns the normalized identity of the grant.
 func (g *Grant) key() grantKey {
-	return newGrantKey(g.Issuer, g.ClientID, g.Resource, g.Scopes)
+	k := newGrantKey(g.Issuer, g.ClientID, g.Resource, g.Scopes)
+	if g.Exchange != nil {
+		k = k.withExchange(g.Exchange.Issuer, g.Exchange.Scopes)
+	}
+	return k
 }
 
 // setKey sets the identity of the grant.
@@ -152,6 +218,12 @@ func (g *Grant) clone() *Grant {
 	c := *g
 	c.Scopes = slices.Clone(g.Scopes)
 	c.GrantedScopes = slices.Clone(g.GrantedScopes)
+	if g.Exchange != nil {
+		ex := *g.Exchange
+		ex.Scopes = slices.Clone(g.Exchange.Scopes)
+		ex.GrantedScopes = slices.Clone(g.Exchange.GrantedScopes)
+		c.Exchange = &ex
+	}
 	return &c
 }
 
@@ -181,7 +253,12 @@ func (g *Grant) header() string {
 
 // requirement rebuilds the requirement the grant was obtained for.
 func (g *Grant) requirement() *Requirement {
-	return &Requirement{Endpoints: g.Endpoints, Resource: g.Resource, Scopes: g.Scopes}
+	r := &Requirement{Endpoints: g.Endpoints, Resource: g.Resource, Scopes: slices.Clone(g.Scopes)}
+	if g.Exchange != nil {
+		r.ResourceMetadataURL = g.Exchange.ResourceMetadataURL
+		r.ExchangeScopes = slices.Clone(g.Exchange.Scopes)
+	}
+	return r
 }
 
 func (g *Grant) apply(t *tokenResponse, now time.Time) {

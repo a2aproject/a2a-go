@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -29,6 +30,11 @@ var (
 	// ErrNoDeviceAuthorizationEndpoint is returned when the device authorization
 	// grant is started with an authorization server that does not support it.
 	ErrNoDeviceAuthorizationEndpoint = errors.New("the authorization server has no device authorization endpoint")
+	// ErrBrowserRequired is returned when sign-in requires the authorization code
+	// flow in a browser, such as when [TokenExchangeConfig.Intercept] sets a
+	// non-empty nonce, and [SignInOptions.ShowURL] is not set or the
+	// authorization server has no authorization endpoint.
+	ErrBrowserRequired = errors.New("sign-in requires a browser")
 	// ErrNoRevocationEndpoint is returned when a grant is revoked at an
 	// authorization server that has no revocation endpoint.
 	ErrNoRevocationEndpoint = errors.New("the authorization server has no revocation endpoint")
@@ -80,8 +86,12 @@ func (e *SignInRequiredError) Error() string {
 		return "sign-in required"
 	}
 	msg := fmt.Sprintf("%s requires signing in at %s", e.Requirement.Resource, e.Requirement.Endpoints.Issuer)
-	if len(e.Requirement.Scopes) > 0 {
-		msg += " for scopes " + strings.Join(e.Requirement.Scopes, " ")
+	scopes := e.Requirement.Scopes
+	if len(e.Requirement.ExchangeScopes) > 0 {
+		scopes = normalizeScopes(slices.Concat(scopes, e.Requirement.ExchangeScopes))
+	}
+	if len(scopes) > 0 {
+		msg += " for scopes " + strings.Join(scopes, " ")
 	}
 	if e.Reason != "" {
 		msg += ": " + e.Reason

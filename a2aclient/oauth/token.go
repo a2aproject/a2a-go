@@ -38,6 +38,9 @@ const (
 	grantTypeAuthorizationCode = "authorization_code"
 	grantTypeRefreshToken      = "refresh_token"
 	grantTypeDeviceCode        = "urn:ietf:params:oauth:grant-type:device_code"
+	grantTypeTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
+	tokenTypeIDToken           = "urn:ietf:params:oauth:token-type:id_token"
+	tokenTypeAccessToken       = "urn:ietf:params:oauth:token-type:access_token"
 
 	maxResponseBytes = 1 << 20
 )
