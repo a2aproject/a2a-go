@@ -63,16 +63,20 @@ type TokenExchangeRequest struct {
 	// server. Read-only.
 	TokenEndpoint string
 
+	// Scopes are the scopes requested on the RFC 8693 token exchange request,
+	// initialized from [Requirement.ExchangeScopes].
+	Scopes []string
 	// Nonce is the OpenID Connect authorization request nonce sent to the
 	// identity provider before token exchange, allowing the exchange server to
 	// bind the ID token to the target. Leaving it empty uses a random nonce.
-	// Setting a non-empty nonce requires [Registration.UseIDToken] and the
-	// authorization code flow (returning [ErrBrowserRequired] otherwise).
+	// Setting a non-empty nonce requires [Registration.UseIDToken] or
+	// [TokenExchangeConfig.UseIDToken] and the authorization code flow
+	// (returning [ErrBrowserRequired] otherwise).
 	Nonce string
 	// AuthParams are extra query parameters appended to the identity provider's
-	// authorization URL, initialized from [TokenExchangeConfig.AuthParams] when
-	// non-nil or [Registration.AuthParams] otherwise. Reserved OAuth/OIDC
-	// parameters cannot be set here.
+	// authorization URL, initialized as a non-nil map from
+	// [TokenExchangeConfig.AuthParams] when non-nil or [Registration.AuthParams]
+	// otherwise. Reserved OAuth/OIDC parameters cannot be set here.
 	AuthParams map[string]string
 	// OmitResource leaves the RFC 8707 resource parameter out of the RFC 8693
 	// token exchange and subsequent refresh requests. Initialized from
@@ -84,8 +88,13 @@ type TokenExchangeRequest struct {
 	// Audience sets the RFC 8693 audience parameter when non-empty.
 	Audience string
 	// Params are extra form parameters sent on the RFC 8693 token exchange
-	// request. Reserved token-exchange parameters cannot be set here.
+	// request, initialized as a non-nil map. Reserved token-exchange parameters
+	// cannot be set here.
 	Params map[string]string
+	// Skip, when set to true by [TokenExchangeConfig.Intercept], declines token
+	// exchange for this target and proceeds with direct sign-in at the identity
+	// provider.
+	Skip bool
 }
 
 // TokenExchangeConfig controls RFC 8693 token exchange when a target resource's
@@ -94,8 +103,14 @@ type TokenExchangeRequest struct {
 type TokenExchangeConfig struct {
 	// Intercept, when set, is called after discovering a token-exchange server
 	// and before starting sign-in, allowing callers to customize the OIDC nonce,
-	// IdP authorization parameters, and RFC 8693 exchange request per target.
+	// IdP authorization parameters, and RFC 8693 exchange request per target, or
+	// set Skip to decline token exchange.
 	Intercept func(ctx context.Context, req *TokenExchangeRequest) error `json:"-"`
+	// UseIDToken exchanges the identity provider's OpenID Connect id_token
+	// rather than its access_token without enabling [Registration.UseIDToken]
+	// for direct calls. When set, token-exchange sign-ins ensure the "openid"
+	// scope is requested and verify a JWT nonce on authorization-code sign-in.
+	UseIDToken bool `json:"use_id_token,omitempty"`
 	// AuthParams replaces [Registration.AuthParams] on authorization requests
 	// that will be followed by token exchange, for example omitting
 	// provider-specific offline-access parameters when the IdP refresh token is

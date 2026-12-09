@@ -137,7 +137,7 @@ func (p *plugin) WrapCall(next a2aclient.CallHandler) a2aclient.CallHandler {
 			if err == nil || !more {
 				return
 			}
-			yield(nil, p.afterRetry(retry, err))
+			yield(nil, p.afterRetry(retry, req.BaseURL, err))
 		}
 	}
 }
@@ -213,7 +213,7 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 	chs := challengesOf(err)
 	bc, bearer := bearerChallenge(chs)
 	if g != nil && insufficientScope(err, bc, bearer) {
-		return nil, rejectedGrantError(g, chs, err)
+		return nil, rejectedGrantError(g, req.BaseURL, chs, err)
 	}
 	if !errors.Is(err, a2a.ErrUnauthenticated) || !bearer {
 		// Without a Bearer challenge nothing says OAuth would help, as when
@@ -235,19 +235,23 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 		case rerr != nil:
 			return nil, rerr
 		case refreshed == nil:
-			return nil, rejectedGrantError(g, chs, err)
+			return nil, rejectedGrantError(g, req.BaseURL, chs, err)
 		}
 		return refreshed, nil
 	}
 	if checkTokenDestination(req.BaseURL, req.ProtocolBinding) != nil {
 		return nil, err
 	}
-	var r *Requirement
-	var derr error
+	var (
+		disc challengeDiscovery
+		r    *Requirement
+		derr error
+	)
 	if target, perr := url.Parse(req.BaseURL); perr == nil && checkSecureURL(req.BaseURL) == nil {
 		// Protected Resource Metadata discovery needs an https, or loopback
 		// http, URL; a gRPC address falls straight through to the card scheme.
-		r, derr = p.m.requirementForChallenge(ctx, target, chs)
+		disc, derr = p.m.discoverChallenge(ctx, target, chs)
+		r = disc.req
 	}
 	var nc *NoClientError
 	var ac *AmbiguousClientError
@@ -279,7 +283,8 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 					cardReq.ResourceMetadataURL = metaURL
 				}
 				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
-					if selErr == nil && choice.TokenExchange != nil && p.m.hasTokenExchangeTarget(ctx, cardReq) {
+					if selErr == nil && choice.TokenExchange != nil && disc.prm != nil &&
+						hasDistinctTokenExchangeServer(ctx, p.m.fetcher().forAgent(req.BaseURL), disc.prm.AuthorizationServers, disc.serverMDs, cardReq.Endpoints.Issuer) {
 						cardReq.ExchangeScopes = normalizeScopes(slices.Concat(cardReq.ExchangeScopes, scopes))
 					} else {
 						cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
@@ -311,11 +316,11 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 }
 
 // afterRetry returns the error of a call repeated with g.
-func (p *plugin) afterRetry(g *Grant, err error) error {
+func (p *plugin) afterRetry(g *Grant, baseURL string, err error) error {
 	chs := challengesOf(err)
 	bc, bearer := bearerChallenge(chs)
 	if insufficientScope(err, bc, bearer) || (bearer && errors.Is(err, a2a.ErrUnauthenticated)) {
-		return rejectedGrantError(g, chs, err)
+		return rejectedGrantError(g, baseURL, chs, err)
 	}
 	return err
 }
@@ -346,11 +351,14 @@ func challengesOf(err error) []challenge {
 
 // rejectedGrantError reports that the agent refused a call that carried g: it
 // asks for the scopes of an insufficient_scope challenge too.
-func rejectedGrantError(g *Grant, chs []challenge, err error) *SignInRequiredError {
+func rejectedGrantError(g *Grant, baseURL string, chs []challenge, err error) *SignInRequiredError {
 	r := g.requirement()
 	bc, ok := bearerChallenge(chs)
 	if ok && bc.Params["resource_metadata"] != "" {
 		r.ResourceMetadataURL = bc.Params["resource_metadata"]
+		if target := NormalizeResource(baseURL); target != "" && target != r.Resource {
+			r.Resource = target
+		}
 	}
 	if !ok || bc.Params["error"] != "insufficient_scope" {
 		return &SignInRequiredError{Requirement: r, Reason: "the agent rejected the stored grant", Err: err}

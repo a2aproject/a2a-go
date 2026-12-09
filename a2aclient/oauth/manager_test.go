@@ -1688,7 +1688,7 @@ func TestManagerStepUp(t *testing.T) {
 			if err != nil || g1 == nil {
 				t.Fatalf("Manager.Grant() = %v, %v", g1, err)
 			}
-			ir := rejectedGrantError(g1, parseChallenges([]string{`Bearer error="insufficient_scope", scope="b"`}), errors.New("401"))
+			ir := rejectedGrantError(g1, g1.Resource, parseChallenges([]string{`Bearer error="insufficient_scope", scope="b"`}), errors.New("401"))
 			key2, _, err := m.key(ir.Requirement, nil)
 			if err != nil {
 				t.Fatal(err)

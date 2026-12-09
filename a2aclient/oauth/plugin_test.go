@@ -1080,6 +1080,14 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 			wantClass: "no client",
 		},
 		{
+			name:      "PRM AS without registered client surfaces AmbiguousClientError when card has duplicate clients",
+			baseURL:   dualGrantSrv.URL,
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "client-1"}, {Authority: oidcAS.URL, ClientID: "client-2"}},
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, dualGrantSrv.URL+wellKnownResourceMetadata),
+			wantClass: "ambiguous client",
+		},
+		{
 			name:      "plain Bearer challenge without metadata falls back to card OIDC scheme and merges scope",
 			card:      card,
 			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},

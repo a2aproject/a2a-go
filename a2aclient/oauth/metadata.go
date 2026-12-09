@@ -402,6 +402,7 @@ type tokenExchangeTarget struct {
 	TokenEndpoint       string
 	RevocationEndpoint  string
 	ResourceMetadataURL string
+	UseIDToken          bool
 	OmitResource        bool
 	Scopes              []string
 	RequestedTokenType  string
@@ -411,33 +412,81 @@ type tokenExchangeTarget struct {
 	Nonce               string
 }
 
-// hasDistinctTokenExchangeServer reports whether any server in servers other
-// than idpIssuer advertises RFC 8693 token exchange with a usable token endpoint.
-func hasDistinctTokenExchangeServer(ctx context.Context, f fetcher, servers []string, idpIssuer string) bool {
-	for _, issuer := range servers {
-		if idpIssuer != "" && sameIssuer(issuer, idpIssuer) {
-			continue
-		}
-		meta, err := f.serverMetadata(ctx, issuer)
-		if err != nil || meta == nil {
-			continue
-		}
-		if idpIssuer != "" && sameIssuer(meta.Issuer, idpIssuer) {
-			continue
-		}
-		if slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) && meta.TokenEndpoint != "" && f.checkURL(meta.TokenEndpoint) == nil {
+func containsIssuer(servers []string, issuer string) bool {
+	if issuer == "" {
+		return false
+	}
+	for _, s := range servers {
+		if sameIssuer(s, issuer) {
 			return true
 		}
 	}
 	return false
 }
 
+// matchTokenExchangeServer returns the metadata of the first server in servers
+// distinct from idpIssuer that advertises RFC 8693 token exchange with a usable
+// token endpoint. When idpIssuer is already listed in servers, other servers
+// that also advertise an interactive authorization_endpoint are skipped so
+// alternative direct IdPs (such as Keycloak or Okta) are not mistaken for
+// token-exchange servers for idpIssuer. Entries in cachedMDs are reused without
+// re-fetching.
+func matchTokenExchangeServer(ctx context.Context, f fetcher, servers []string, cachedMDs map[string]*authServerMetadata, idpIssuer string) (*authServerMetadata, error) {
+	idpInPRM := containsIssuer(servers, idpIssuer)
+	var errs []error
+	for _, issuer := range servers {
+		if idpIssuer != "" && sameIssuer(issuer, idpIssuer) {
+			continue
+		}
+		meta := cachedMDs[issuer]
+		if meta == nil {
+			var err error
+			meta, err = f.serverMetadata(ctx, issuer)
+			if errors.Is(err, errNoServerMetadata) {
+				continue
+			}
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if meta == nil {
+				continue
+			}
+		}
+		if idpIssuer != "" && sameIssuer(meta.Issuer, idpIssuer) {
+			continue
+		}
+		if !slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) || meta.TokenEndpoint == "" {
+			continue
+		}
+		if idpInPRM && meta.AuthorizationEndpoint != "" {
+			continue
+		}
+		if err := f.checkURL(meta.TokenEndpoint); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return meta, nil
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return nil, nil
+}
+
+// hasDistinctTokenExchangeServer reports whether any server in servers other
+// than idpIssuer qualifies as an RFC 8693 token-exchange server.
+func hasDistinctTokenExchangeServer(ctx context.Context, f fetcher, servers []string, cachedMDs map[string]*authServerMetadata, idpIssuer string) bool {
+	meta, err := matchTokenExchangeServer(ctx, f, servers, cachedMDs, idpIssuer)
+	return err == nil && meta != nil
+}
+
 // tokenExchangeTarget probes resource's RFC 9728 Protected Resource Metadata
 // (using metadataURL when given, else well-known locations) and RFC 8414
 // Authorization Server Metadata for RFC 8693 token exchange support on an
 // authorization server distinct from idpIssuer. It returns (nil, nil) when no
-// metadata is published or none of the servers advertise token exchange, and a
-// non-nil error on network, server, or cancellation failures.
+// metadata is published or none of the servers qualify for token exchange, and
+// a non-nil error on network, server, or cancellation failures.
 func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL, idpIssuer string) (*tokenExchangeTarget, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -461,46 +510,19 @@ func (f fetcher) tokenExchangeTarget(ctx context.Context, resource, metadataURL,
 	if err != nil {
 		return nil, err
 	}
-	var errs []error
-	for _, issuer := range servers {
-		if idpIssuer != "" && sameIssuer(issuer, idpIssuer) {
-			continue
-		}
-		meta, err := f.serverMetadata(ctx, issuer)
-		if errors.Is(err, errNoServerMetadata) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if meta == nil {
-			continue
-		}
-		if idpIssuer != "" && sameIssuer(meta.Issuer, idpIssuer) {
-			continue
-		}
-		if !slices.Contains(meta.GrantTypesSupported, grantTypeTokenExchange) || meta.TokenEndpoint == "" {
-			continue
-		}
-		if err := f.checkURL(meta.TokenEndpoint); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		rev := meta.RevocationEndpoint
-		if rev != "" && f.checkURL(rev) != nil {
-			rev = ""
-		}
-		return &tokenExchangeTarget{
-			Issuer:              meta.Issuer,
-			Resource:            NormalizeResource(prm.Resource),
-			TokenEndpoint:       meta.TokenEndpoint,
-			RevocationEndpoint:  rev,
-			ResourceMetadataURL: metadataURL,
-		}, nil
+	meta, err := matchTokenExchangeServer(ctx, f, servers, nil, idpIssuer)
+	if err != nil || meta == nil {
+		return nil, err
 	}
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
+	rev := meta.RevocationEndpoint
+	if rev != "" && f.checkURL(rev) != nil {
+		rev = ""
 	}
-	return nil, nil
+	return &tokenExchangeTarget{
+		Issuer:              meta.Issuer,
+		Resource:            NormalizeResource(prm.Resource),
+		TokenEndpoint:       meta.TokenEndpoint,
+		RevocationEndpoint:  rev,
+		ResourceMetadataURL: metadataURL,
+	}, nil
 }

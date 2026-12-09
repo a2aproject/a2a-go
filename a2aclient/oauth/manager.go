@@ -342,21 +342,36 @@ func (m *Manager) resolveInlineIssuer(ctx context.Context, declared Endpoints) (
 	return c.value, c.err
 }
 
+type challengeDiscovery struct {
+	req       *Requirement
+	prm       *protectedResourceMetadata
+	serverMDs map[string]*authServerMetadata
+}
+
 // requirementForChallenge follows the Bearer challenges of a 401 response for
 // target to its Protected Resource Metadata and an authorization server, as
 // described at [Manager.Discover]. It returns (nil, nil) when the resource
 // publishes no metadata.
 func (m *Manager) requirementForChallenge(ctx context.Context, target *url.URL, chs []challenge) (*Requirement, error) {
+	disc, err := m.discoverChallenge(ctx, target, chs)
+	return disc.req, err
+}
+
+func (m *Manager) discoverChallenge(ctx context.Context, target *url.URL, chs []challenge) (challengeDiscovery, error) {
 	f := m.fetcher().forAgent(target.String())
 	ct, err := f.discoverFromChallenge(ctx, target, chs)
 	if errors.Is(err, errNoResourceMetadata) {
-		return nil, nil
+		return challengeDiscovery{}, nil
 	}
 	if err != nil {
-		return nil, failure("discovering authorization for %s: %w", target.Redacted(), err)
+		return challengeDiscovery{}, failure("discovering authorization for %s: %w", target.Redacted(), err)
 	}
 	log.Debug(ctx, "found protected resource metadata", "resource", ct.resource.Resource, "authorization_servers", ct.resource.AuthorizationServers)
 	bc, _ := bearerChallenge(chs)
+	disc := challengeDiscovery{
+		prm:       ct.resource,
+		serverMDs: make(map[string]*authServerMetadata, len(ct.resource.AuthorizationServers)),
+	}
 	var errs []error
 	var noClient []string
 	for _, issuer := range ct.resource.AuthorizationServers {
@@ -365,6 +380,7 @@ func (m *Manager) requirementForChallenge(ctx context.Context, target *url.URL, 
 			errs = append(errs, err)
 			continue
 		}
+		disc.serverMDs[issuer] = md
 		e, err := md.usableEndpoints()
 		if err := errors.Join(err, f.checkEndpoints(e)); err != nil {
 			errs = append(errs, err)
@@ -377,24 +393,25 @@ func (m *Manager) requirementForChallenge(ctx context.Context, target *url.URL, 
 				noClient = append(noClient, issuer)
 				continue
 			}
-			return nil, clientError(err)
+			return disc, clientError(err)
 		}
 		req := &Requirement{
 			Endpoints:           e,
 			Resource:            NormalizeResource(ct.resource.Resource),
 			ResourceMetadataURL: bc.Params["resource_metadata"],
 		}
-		if choice.TokenExchange != nil && hasDistinctTokenExchangeServer(ctx, f, ct.resource.AuthorizationServers, e.Issuer) {
+		if choice.TokenExchange != nil && hasDistinctTokenExchangeServer(ctx, f, ct.resource.AuthorizationServers, disc.serverMDs, e.Issuer) {
 			req.ExchangeScopes = normalizeScopes(ct.scopes)
 		} else {
 			req.Scopes = ct.scopes
 		}
-		return req, nil
+		disc.req = req
+		return disc, nil
 	}
 	if len(noClient) > 0 {
-		return nil, &NoClientError{Issuers: noClient}
+		return disc, &NoClientError{Issuers: noClient}
 	}
-	return nil, failure("no usable authorization server for %s: %w", ct.resource.Resource, errors.Join(errs...))
+	return disc, failure("no usable authorization server for %s: %w", ct.resource.Resource, errors.Join(errs...))
 }
 
 // wantsBearer reports whether a 401 may be OAuth-protected: it offers a Bearer
@@ -586,23 +603,34 @@ func resolveGrant(ctx context.Context, grants []Grant, target string, match func
 }
 
 // widest returns the grant whose requested scopes include those of every other
-// grant in gs, when all of them are for the same issuer, client and resource,
-// as after the user signed in again for more scopes; otherwise nil.
+// grant in gs, when all of them are for the same issuer, client, resource and
+// exchange server, as after the user signed in again for more scopes; otherwise
+// nil.
 func widest(gs []*Grant) *Grant {
 	w := gs[0]
 	for _, g := range gs[1:] {
-		if containsAll(g.Scopes, w.Scopes) {
+		if supersedes(g.key(), w.key()) {
 			w = g
 		}
 	}
 	wk := w.key()
 	for _, g := range gs {
-		k := g.key()
-		if k.Issuer != wk.Issuer || k.ClientID != wk.ClientID || k.Resource != wk.Resource || !containsAll(wk.Scopes, k.Scopes) {
+		if !supersedes(wk, g.key()) {
 			return nil
 		}
 	}
 	return w
+}
+
+// supersedes reports whether a covers at least every scope b covers for the
+// same issuer, client, resource, and exchange server.
+func supersedes(a, b grantKey) bool {
+	return a.Issuer == b.Issuer &&
+		a.ClientID == b.ClientID &&
+		a.Resource == b.Resource &&
+		a.ExchangeIssuer == b.ExchangeIssuer &&
+		containsAll(a.Scopes, b.Scopes) &&
+		containsAll(a.ExchangeScopes, b.ExchangeScopes)
 }
 
 func containsAll(have, want []string) bool {
@@ -772,7 +800,7 @@ func (m *Manager) pruneNarrower(ctx context.Context, key grantKey) error {
 	}
 	for _, g := range grants {
 		k := g.key()
-		if k.equal(key) || k.Issuer != key.Issuer || k.ClientID != key.ClientID || k.Resource != key.Resource || !containsAll(key.Scopes, k.Scopes) {
+		if k.equal(key) || !supersedes(key, k) {
 			continue
 		}
 		if err := m.grants().Delete(ctx, k.id()); err != nil {

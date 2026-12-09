@@ -31,12 +31,15 @@ const refreshSkew = time.Minute
 const maxLifetime = 365 * 24 * time.Hour
 
 // grantKey identifies a grant: the authorization server, the client, the
-// resource and the requested scopes, normalized.
+// resource, the requested scopes, and for exchanged grants the token-exchange
+// server and exchange scopes, normalized.
 type grantKey struct {
-	Issuer   string
-	ClientID string
-	Resource string
-	Scopes   []string
+	Issuer         string
+	ClientID       string
+	Resource       string
+	Scopes         []string
+	ExchangeIssuer string
+	ExchangeScopes []string
 }
 
 // newGrantKey builds a key with normalized resource and sorted, deduplicated scopes.
@@ -47,6 +50,12 @@ func newGrantKey(issuer, clientID, resource string, scopes []string) grantKey {
 		Resource: NormalizeResource(resource),
 		Scopes:   normalizeScopes(scopes),
 	}
+}
+
+func (k grantKey) withExchange(issuer string, scopes []string) grantKey {
+	k.ExchangeIssuer = strings.TrimSuffix(issuer, "/")
+	k.ExchangeScopes = normalizeScopes(scopes)
+	return k
 }
 
 func normalizeScopes(scopes []string) []string {
@@ -66,13 +75,24 @@ func (k grantKey) id() string {
 	for _, s := range k.Scopes {
 		fields = append(fields, strconv.Quote(s))
 	}
+	if k.ExchangeIssuer != "" || len(k.ExchangeScopes) > 0 {
+		fields = append(fields, "exchange", strconv.Quote(k.ExchangeIssuer))
+		for _, s := range k.ExchangeScopes {
+			fields = append(fields, strconv.Quote(s))
+		}
+	}
 	sum := sha256.Sum256([]byte(strings.Join(fields, "\n")))
 	return hex.EncodeToString(sum[:16])
 }
 
 // equal reports whether two keys identify the same grant.
 func (k grantKey) equal(o grantKey) bool {
-	return k.Issuer == o.Issuer && k.ClientID == o.ClientID && k.Resource == o.Resource && slices.Equal(k.Scopes, o.Scopes)
+	return k.Issuer == o.Issuer &&
+		k.ClientID == o.ClientID &&
+		k.Resource == o.Resource &&
+		slices.Equal(k.Scopes, o.Scopes) &&
+		k.ExchangeIssuer == o.ExchangeIssuer &&
+		slices.Equal(k.ExchangeScopes, o.ExchangeScopes)
 }
 
 // ExchangeEndpoints are the endpoints and parameters of an RFC 8693
@@ -165,8 +185,9 @@ type Grant struct {
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,
-// resource and requested scopes, normalized. Grants with the same ID replace
-// each other. It stays the same when the grant is refreshed.
+// resource, requested scopes, and (when Exchange is set) exchange issuer and
+// exchange scopes, normalized. Grants with the same ID replace each other. It
+// stays the same when the grant is refreshed.
 func (g Grant) ID() string {
 	return g.key().id()
 }
@@ -180,7 +201,11 @@ func (g Grant) Covers(target string) bool {
 
 // key returns the normalized identity of the grant.
 func (g *Grant) key() grantKey {
-	return newGrantKey(g.Issuer, g.ClientID, g.Resource, g.Scopes)
+	k := newGrantKey(g.Issuer, g.ClientID, g.Resource, g.Scopes)
+	if g.Exchange != nil {
+		k = k.withExchange(g.Exchange.Issuer, g.Exchange.Scopes)
+	}
+	return k
 }
 
 // setKey sets the identity of the grant.

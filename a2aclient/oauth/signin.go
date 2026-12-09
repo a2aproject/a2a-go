@@ -99,6 +99,7 @@ func (m *Manager) SignIn(ctx context.Context, req *Requirement, opts SignInOptio
 		if err != nil {
 			return nil, err
 		}
+		key = ensureOpenIDScope(key, target)
 		if target != nil && target.Nonce != "" {
 			if opts.ShowURL != nil && req.Endpoints.Authorization != "" {
 				return m.signInWithBrowserFunc(ctx, opts, func(redirectURI string) (*PendingSignIn, error) {
@@ -191,11 +192,12 @@ func (m *Manager) signInWithDevice(ctx context.Context, req *Requirement, opts S
 	if err != nil {
 		return nil, err
 	}
-	da, err := tc.StartDeviceAuthorization(ctx, req.Endpoints, key, choice.OmitResource)
+	omitResource := choice.OmitResource || target != nil
+	da, err := tc.StartDeviceAuthorization(ctx, req.Endpoints, key, omitResource)
 	if err != nil {
 		return nil, err
 	}
-	da.UseIDToken = choice.UseIDToken
+	da.UseIDToken = choice.UseIDToken || (target != nil && target.UseIDToken)
 	da.ExchangeTarget = target
 	opts.ShowCode(DeviceCode{
 		UserCode:                da.UserCode,
@@ -246,14 +248,23 @@ func (m *Manager) BeginSignIn(ctx context.Context, req *Requirement, redirectURI
 	if err != nil {
 		return nil, err
 	}
+	key = ensureOpenIDScope(key, target)
 	return m.beginSignInWithTarget(ctx, req, redirectURI, key, choice, target)
+}
+
+func ensureOpenIDScope(key grantKey, target *tokenExchangeTarget) grantKey {
+	if target == nil || !target.UseIDToken || slices.Contains(key.Scopes, "openid") {
+		return key
+	}
+	scopes := append(slices.Clone(key.Scopes), "openid")
+	return newGrantKey(key.Issuer, key.ClientID, key.Resource, scopes)
 }
 
 func (m *Manager) beginSignInWithTarget(ctx context.Context, req *Requirement, redirectURI string, key grantKey, choice clientChoice, target *tokenExchangeTarget) (*PendingSignIn, error) {
 	log.Debug(ctx, "starting the authorization code flow", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
 	reqOpts := authRequestOptions{
-		OmitResource: choice.OmitResource,
-		UseIDToken:   choice.UseIDToken,
+		OmitResource: choice.OmitResource || target != nil,
+		UseIDToken:   choice.UseIDToken || (target != nil && target.UseIDToken),
 		AuthParams:   choice.AuthParams,
 	}
 	if target != nil {
@@ -270,14 +281,6 @@ func (m *Manager) beginSignInWithTarget(ctx context.Context, req *Requirement, r
 	return &PendingSignIn{URL: ar.URL, State: ar.State, ar: ar}, nil
 }
 
-func (m *Manager) hasTokenExchangeTarget(ctx context.Context, req *Requirement) bool {
-	if req.Resource == "" {
-		return false
-	}
-	target, err := m.fetcher().tokenExchangeTarget(ctx, req.Resource, req.ResourceMetadataURL, req.Endpoints.Issuer)
-	return err == nil && target != nil
-}
-
 func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, choice clientChoice) (*tokenExchangeTarget, error) {
 	if choice.TokenExchange == nil || req.Resource == "" {
 		return nil, nil
@@ -289,28 +292,36 @@ func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, ch
 	if target == nil {
 		return nil, nil
 	}
-	if _, err := exchangeAuthFor(m.Clients, target.Issuer); err != nil {
-		return nil, clientError(err)
-	}
+	useIDToken := choice.UseIDToken || choice.TokenExchange.UseIDToken
 	authParams := choice.AuthParams
 	if choice.TokenExchange.AuthParams != nil {
 		authParams = choice.TokenExchange.AuthParams
 	}
+	target.UseIDToken = useIDToken
 	target.OmitResource = choice.TokenExchange.OmitResource
 	target.Scopes = slices.Clone(req.ExchangeScopes)
 	target.AuthParams = maps.Clone(authParams)
 	if choice.TokenExchange.Intercept != nil {
+		exAuthParams := maps.Clone(authParams)
+		if exAuthParams == nil {
+			exAuthParams = map[string]string{}
+		}
 		exReq := &TokenExchangeRequest{
 			Resource:      target.Resource,
 			Issuer:        target.Issuer,
 			TokenEndpoint: target.TokenEndpoint,
-			AuthParams:    maps.Clone(authParams),
+			Scopes:        slices.Clone(target.Scopes),
+			AuthParams:    exAuthParams,
 			OmitResource:  target.OmitResource,
+			Params:        map[string]string{},
 		}
 		if err := choice.TokenExchange.Intercept(ctx, exReq); err != nil {
 			return nil, err
 		}
-		if exReq.Nonce != "" && !choice.UseIDToken {
+		if exReq.Skip {
+			return nil, nil
+		}
+		if exReq.Nonce != "" && !useIDToken {
 			return nil, failure("invalid token exchange for %s: nonce requires use_id_token", choice.Authority)
 		}
 		if err := validateAuthParams(choice.Authority, "token_exchange.auth_params", exReq.AuthParams); err != nil {
@@ -319,6 +330,7 @@ func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, ch
 		if err := validateExchangeParams(choice.Authority, exReq.Params); err != nil {
 			return nil, failure("%w", err)
 		}
+		target.Scopes = normalizeScopes(exReq.Scopes)
 		target.Nonce = exReq.Nonce
 		target.OmitResource = exReq.OmitResource
 		target.RequestedTokenType = exReq.RequestedTokenType
@@ -329,6 +341,9 @@ func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, ch
 		} else {
 			target.AuthParams = map[string]string{}
 		}
+	}
+	if _, err := exchangeAuthFor(m.Clients, target.Issuer); err != nil {
+		return nil, clientError(err)
 	}
 	return target, nil
 }
