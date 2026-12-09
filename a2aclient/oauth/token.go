@@ -189,6 +189,9 @@ func (f fetcher) token(ctx context.Context, endpoint string, form url.Values) (*
 	return &t, nil
 }
 
+// errNoIDToken reports that a token response omitted id_token.
+var errNoIDToken = errors.New("returned no id_token")
+
 // idToken calls the token endpoint, requires an id_token, and parses its JWT
 // nonce and expiry claims.
 func (f fetcher) idToken(ctx context.Context, endpoint string, form url.Values) (*tokenResponse, string, time.Time, error) {
@@ -197,7 +200,7 @@ func (f fetcher) idToken(ctx context.Context, endpoint string, form url.Values) 
 		return nil, "", time.Time{}, err
 	}
 	if t.IDToken == "" {
-		return nil, "", time.Time{}, fmt.Errorf("token endpoint %s returned no id_token", endpoint)
+		return nil, "", time.Time{}, fmt.Errorf("token endpoint %s %w", endpoint, errNoIDToken)
 	}
 	nonce, expiry, err := parseIDTokenClaims(t.IDToken)
 	if err != nil {
