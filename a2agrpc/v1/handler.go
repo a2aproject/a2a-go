@@ -303,19 +303,10 @@ func (h *Handler) DeleteTaskPushNotificationConfig(ctx context.Context, pbReq *a
 // fromProtoLiveRequest converts an uplink request. A request which can't be handled is rejected with a
 // [live.Rejection].
 func fromProtoLiveRequest(pbReq *a2apb.StreamRequest) (*a2a.StreamRequest, error) {
-	referenceID := pbReq.GetRequest().GetMessage().GetMessageId()
-	// TODO(polchernikova): support artifact updates once the userArtifacts capability is implemented.
-	if updates := pbReq.GetRequest().GetArtifactUpdates(); len(updates) > 0 {
-		if referenceID == "" {
-			referenceID = updates[0].GetArtifact().GetArtifactId()
-		}
-		err := fmt.Errorf("artifact updates are not supported: %w", a2a.ErrUnsupportedOperation)
-		return nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID, err)}
-	}
 	req, err := pbconv.FromProtoStreamRequest(pbReq)
 	if err != nil {
 		err = fmt.Errorf("failed to convert request: %v: %w", err, a2a.ErrInvalidParams)
-		return nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID, err)}
+		return nil, &live.Rejection{Event: a2a.NewStreamError("", pbReq.GetRequest().GetMessage().GetMessageId(), err)}
 	}
 	return req, nil
 }
