@@ -252,24 +252,35 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 	var nc *NoClientError
 	var ac *AmbiguousClientError
 	switch {
-	case errors.As(derr, &nc), errors.As(derr, &ac):
+	case errors.As(derr, &ac):
 		return nil, fmt.Errorf("%w: %w", derr, err)
 	case derr != nil || r == nil:
+		challengeNoClient := errors.As(derr, &nc)
 		if req.Card != nil {
 			cardReq, cerr := p.m.cachedCardRequirement(ctx, req.Card, req.BaseURL)
 			switch {
 			case errors.As(cerr, &nc):
-				return nil, fmt.Errorf("%w: %w", nc, err)
+				if !challengeNoClient {
+					return nil, fmt.Errorf("%w: %w", nc, err)
+				}
 			case errors.As(cerr, &ac):
 				return nil, fmt.Errorf("%w: %w", ac, err)
 			case cerr == nil && cardReq != nil:
-				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
-					cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
+				if !challengeNoClient || func() bool {
+					_, err := selectClient(p.m.Clients, p.m.DefaultClientID, cardReq.Endpoints)
+					return err == nil
+				}() {
+					if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
+						cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))
+					}
+					r = cardReq
 				}
-				r = cardReq
 			}
 		}
 		if r == nil {
+			if challengeNoClient {
+				return nil, fmt.Errorf("%w: %w", derr, err)
+			}
 			if derr != nil {
 				log.Debug(ctx, "not using OAuth for an unauthenticated call", "url", redactURL(req.BaseURL), "error", derr)
 			}

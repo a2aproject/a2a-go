@@ -1012,6 +1012,18 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 	agentSrv = httptest.NewServer(mux)
 	t.Cleanup(agentSrv.Close)
 
+	gatewayAS := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{})
+	var dualGrantSrv *httptest.Server
+	dualMux := http.NewServeMux()
+	dualMux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, dualGrantSrv.URL, gatewayAS.URL); err != nil {
+			t.Errorf("writing resource metadata: %v", err)
+		}
+	})
+	dualGrantSrv = httptest.NewServer(dualMux)
+	t.Cleanup(dualGrantSrv.Close)
+
 	card := &a2a.AgentCard{
 		Name: "optional-oidc",
 		SecuritySchemes: a2a.NamedSecuritySchemes{
@@ -1050,6 +1062,22 @@ func TestPluginOptionalCardFallbackOn401(t *testing.T) {
 			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
 			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, agentSrv.URL+wellKnownResourceMetadata),
 			wantClass: "sign-in required",
+		},
+		{
+			name:      "PRM AS without registered client falls back to card OIDC scheme with registered client",
+			baseURL:   dualGrantSrv.URL,
+			card:      card,
+			clients:   []Registration{{Authority: oidcAS.URL, ClientID: "test-client"}},
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, dualGrantSrv.URL+wellKnownResourceMetadata),
+			wantClass: "sign-in required",
+		},
+		{
+			name:      "PRM AS without registered client surfaces NoClientError when card has no client either",
+			baseURL:   dualGrantSrv.URL,
+			card:      card,
+			clients:   nil,
+			challenge: fmt.Sprintf(`Bearer realm="a2a", resource_metadata=%q`, dualGrantSrv.URL+wellKnownResourceMetadata),
+			wantClass: "no client",
 		},
 		{
 			name:      "plain Bearer challenge without metadata falls back to card OIDC scheme and merges scope",
