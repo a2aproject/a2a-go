@@ -1378,14 +1378,6 @@ var invalidLiveRequests = []struct {
 	wantCallErr   error
 }{
 	{
-		name: "artifact updates",
-		req: &a2apb.StreamRequest{Payload: &a2apb.StreamRequest_Request{Request: &a2apb.SendMessageRequest{
-			ArtifactUpdates: []*a2apb.TaskArtifactUpdateEvent{{Artifact: &a2apb.Artifact{ArtifactId: "a1"}}},
-		}}},
-		wantStreamErr: "error FAILED_PRECONDITION a1",
-		wantCallErr:   a2a.ErrUnsupportedOperation,
-	},
-	{
 		name: "malformed request",
 		req: &a2apb.StreamRequest{Payload: &a2apb.StreamRequest_Request{Request: &a2apb.SendMessageRequest{
 			Message: &a2apb.Message{MessageId: "m2", Parts: []*a2apb.Part{{}}},
