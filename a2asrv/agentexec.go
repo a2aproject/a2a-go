@@ -172,7 +172,7 @@ type factory struct {
 var _ taskexec.Factory = (*factory)(nil)
 
 // CreateExecutor creates a new task executor for the given task ID and request parameters.
-func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2a.SendMessageRequest) (taskexec.Executor, taskexec.Processor, taskexec.Cleaner, error) {
+func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2a.SendMessageRequest, inbox *taskexec.Inbox[*taskexec.Input]) (taskexec.Executor, taskexec.Processor, taskexec.Cleaner, error) {
 	execCtx, err := f.loadExecutionContext(ctx, tid, params)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load exec ctx: %w", err)
@@ -183,14 +183,13 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx.ServiceParams = callCtx.ServiceParams()
 		execCtx.ctx.Tenant = callCtx.Tenant()
 	}
+	execCtx.ctx.Inputs = noInputs
+	if inbox != nil {
+		execCtx.ctx.Inputs = executionInputs{inbox}
+	}
 
-	if params.Config != nil && params.Config.PushConfig != nil {
-		if f.pushConfigStore == nil || f.pushDelivery == nil {
-			return nil, nil, nil, fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
-		}
-		if _, err := f.pushConfigStore.Save(ctx, tid, withCallerProtocolVersion(ctx, params.Config.PushConfig)); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to save push config for task %s: %w", tid, err)
-		}
+	if err := savePushConfig(ctx, f.pushConfigStore, f.pushDelivery, tid, params); err != nil {
+		return nil, nil, nil, err
 	}
 
 	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer)
@@ -206,7 +205,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		}
 	}
 
-	executor := &executor{agent: f.agent, execCtx: execCtx.ctx, interceptors: f.interceptors, appended: appended}
+	executor := &executor{agent: f.agent, execCtx: execCtx.ctx, interceptors: f.interceptors}
 	processor := newProcessor(
 		updateManager,
 		f.pushConfigStore,
@@ -214,7 +213,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx,
 		f.taskStore,
 	)
-	processor.appended, processor.appendedVersion = appended, appendedVersion
+	processor.appended, processor.appendedVersion, processor.inbox = appended, appendedVersion, inbox
 	return executor, processor, &cleaner{cleaners: f.cleaners, execCtx: execCtx.ctx}, nil
 }
 
@@ -249,6 +248,19 @@ func (f *factory) appendMessage(ctx context.Context, tid a2a.TaskID, params *a2a
 	return appended, appendedVersion, nil
 }
 
+func savePushConfig(ctx context.Context, store push.ConfigStore, delivery push.DeliveryHandler, tid a2a.TaskID, params *a2a.SendMessageRequest) error {
+	if params.Config == nil || params.Config.PushConfig == nil {
+		return nil
+	}
+	if store == nil || delivery == nil {
+		return fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
+	}
+	if _, err := store.Save(ctx, tid, withCallerProtocolVersion(ctx, params.Config.PushConfig)); err != nil {
+		return fmt.Errorf("failed to save push config for task %s: %w", tid, err)
+	}
+	return nil
+}
+
 type executionContext struct {
 	ctx           *ExecutorContext
 	task          *taskstore.StoredTask
@@ -281,18 +293,13 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 		return nil, fmt.Errorf("bug: nil task returned instead of ErrTaskNotFound")
 	}
 
-	if message.ContextID != "" && message.ContextID != storedTask.ContextID {
-		return nil, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
-	}
-
 	// The message is already recorded if we're retrying the execution.
-	appendMessage := !messageRecorded(storedTask, message.ID)
+	appendMessage, err := checkFollowUp(storedTask, params)
+	if err != nil {
+		return nil, err
+	}
 	if !appendMessage {
 		log.Debug(ctx, "history update skipped because message was already recorded")
-	} else if message.TaskID != "" {
-		if err := taskexec.CheckGeneration(tid, params, storedTask.Generation); err != nil {
-			return nil, err
-		}
 	}
 
 	if storedTask.Status.State.Terminal() {
@@ -312,6 +319,21 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 		task:          taskStoreTask,
 		appendMessage: appendMessage,
 	}, nil
+}
+
+// checkFollowUp validates a message sent to an existing task. It returns false if the message is already recorded.
+func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, error) {
+	msg := params.Message
+	if msg.ContextID != "" && msg.ContextID != task.ContextID {
+		return false, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
+	}
+	if messageRecorded(task, msg.ID) {
+		return false, nil
+	}
+	if msg.TaskID == "" {
+		return true, nil
+	}
+	return true, taskexec.CheckGeneration(task.ID, params, task.Generation)
 }
 
 func messageRecorded(task *a2a.Task, msgID string) bool {
@@ -352,6 +374,7 @@ func (f *factory) CreateCanceler(ctx context.Context, params *a2a.CancelTaskRequ
 		StoredTask: task,
 		ContextID:  task.ContextID,
 		Metadata:   params.Metadata,
+		Inputs:     noInputs,
 	}
 	if callCtx, ok := CallContextFrom(ctx); ok {
 		execCtx.User = callCtx.User
@@ -380,19 +403,12 @@ type executor struct {
 	agent        AgentExecutor
 	execCtx      *ExecutorContext
 	interceptors []ExecutorContextInterceptor
-	appended     a2a.Event
 }
 
 var _ taskexec.Executor = (*executor)(nil)
 
 // Execute invokes the agent execution logic and writes events to the provided writer.
 func (e *executor) Execute(ctx context.Context, q eventpipe.Writer) error {
-	if e.appended != nil {
-		if err := q.Write(ctx, e.appended); err != nil {
-			return err
-		}
-	}
-
 	var err error
 	for _, interceptor := range e.interceptors {
 		ctx, err = interceptor.Intercept(ctx, e.execCtx)
@@ -485,6 +501,8 @@ type processor struct {
 	// appended is the stored client message event which the processor broadcasts and pushes.
 	appended        a2a.Event
 	appendedVersion taskstore.TaskVersion
+	// inbox receives the recorded inputs. It is nil if live input is off.
+	inbox *taskexec.Inbox[*taskexec.Input]
 }
 
 var _ taskexec.Processor = (*processor)(nil)
@@ -499,10 +517,18 @@ func newProcessor(updateManager *taskupdate.Manager, pushStore push.ConfigStore,
 	}
 }
 
+// Prelude implements taskexec.Processor interface method. It is the stored client message event.
+func (p *processor) Prelude() a2a.Event {
+	return p.appended
+}
+
 // Process implements taskexec.Processor interface method.
 // A (nil, nil) result means the processing should continue.
 // A non-nill result becomes the result of the execution.
 func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.ProcessorResult, error) {
+	if in, ok := event.(*taskexec.Input); ok {
+		return p.processInput(ctx, in)
+	}
 	if p.appended != nil && event == p.appended {
 		if err := p.sendPushNotifications(ctx, p.appended); err != nil {
 			return p.setTaskFailed(ctx, err)
@@ -561,6 +587,49 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 	}
 	result.EventOverride = emitted
 	return result, nil
+}
+
+// processInput records a client input sent while the agent works and queues it in the inbox of the execution.
+// A rejection is reported only to the sender of the input.
+func (p *processor) processInput(ctx context.Context, in *taskexec.Input) (*taskexec.ProcessorResult, error) {
+	recorded, version, err := p.recordInput(ctx, in)
+	if err != nil {
+		in.Reject(err)
+		return &taskexec.ProcessorResult{}, nil
+	}
+	if recorded != nil {
+		in.Generation = eventGeneration(recorded)
+		p.inbox.Write(in)
+	}
+	in.Accept()
+	// Like a follow-up message, the event is not sent in the legacy mode.
+	if recorded == nil || taskupdate.LegacyMessageUpdate(ctx) {
+		return &taskexec.ProcessorResult{}, nil
+	}
+	if err := p.sendPushNotifications(ctx, recorded); err != nil {
+		return p.setTaskFailed(ctx, err)
+	}
+	return &taskexec.ProcessorResult{TaskVersion: version, EventOverride: recorded}, nil
+}
+
+// recordInput returns a nil event if the message was already recorded, for example when a client sends it again after
+// reconnecting. The agent has it already or gets it with unread input, so it is accepted without being queued.
+func (p *processor) recordInput(ctx context.Context, in *taskexec.Input) (a2a.Event, taskstore.TaskVersion, error) {
+	current, err := p.loadResult(ctx)
+	if err != nil {
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load a task: %w", err)
+	}
+	task, ok := current.ExecutionResult.(*a2a.Task)
+	if !ok {
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: loaded %T instead of a task", current.ExecutionResult)
+	}
+	if record, err := checkFollowUp(task, in.Request); err != nil || !record {
+		return nil, taskstore.TaskVersionMissing, err
+	}
+	if err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request); err != nil {
+		return nil, taskstore.TaskVersionMissing, err
+	}
+	return p.updateManager.AppendMessage(ctx, in.Request.Message)
 }
 
 // ProcessError implements taskexec.ProcessError interface method.

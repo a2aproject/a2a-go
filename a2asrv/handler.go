@@ -105,6 +105,7 @@ type defaultRequestHandler struct {
 
 	agentInactivityTimeout time.Duration
 	longPollTimeout        time.Duration
+	liveInput              bool
 
 	authenticatedCardProducer ExtendedAgentCardProducer
 }
@@ -293,6 +294,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 			PanicHandler:           h.panicHandler,
 			AgentInactivityTimeout: h.agentInactivityTimeout,
 		})
+		h.liveInput = false // not supported in cluster mode yet
 	} else {
 		if h.queueManager == nil {
 			h.queueManager = eventqueue.NewInMemoryManager()
@@ -304,6 +306,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 			TaskStore:              h.taskStore,
 			PanicHandler:           h.panicHandler,
 			AgentInactivityTimeout: h.agentInactivityTimeout,
+			LiveInput:              h.liveInput,
 		})
 	}
 
