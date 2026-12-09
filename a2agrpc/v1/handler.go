@@ -304,6 +304,7 @@ func (h *Handler) DeleteTaskPushNotificationConfig(ctx context.Context, pbReq *a
 // [live.Rejection].
 func fromProtoLiveRequest(pbReq *a2apb.StreamRequest) (*a2a.StreamRequest, error) {
 	referenceID := pbReq.GetRequest().GetMessage().GetMessageId()
+	// TODO(polchernikova): support artifact updates once the userArtifacts capability is implemented.
 	if updates := pbReq.GetRequest().GetArtifactUpdates(); len(updates) > 0 {
 		if referenceID == "" {
 			referenceID = updates[0].GetArtifact().GetArtifactId()
