@@ -26,20 +26,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 )
 
-// SendLiveMessage implements RequestHandler.
-func (h *defaultRequestHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
-	return func(yield func(a2a.Event, error) bool) {
-		if !callerSupports11(ctx) {
-			yield(nil, fmt.Errorf("SendLiveMessage requires A2A 1.1 or later: %w", a2a.ErrVersionNotSupported))
-			return
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		s := &liveSession{h: h, yield: yield, rejections: make(chan *a2a.StreamError), starts: make(chan *a2a.StreamError), watching: make(chan struct{})}
-		s.run(ctx, cancel, readUplink(ctx, uplink))
-	}
-}
-
 var errLiveInputUnavailable = a2a.NewError(a2a.ErrUnavailable, "the agent is not accepting input at the moment")
 
 // liveRejection is passed to the handler in place of an uplink request rejected by a [CallInterceptor].
@@ -145,7 +131,8 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 				return
 			}
 		case rejection := <-s.rejections:
-			if s.busy = false; !s.yield(rejection, nil) || (uplinkClosed && s.idle()) {
+			s.busy = false
+			if !s.yield(rejection, nil) || (uplinkClosed && s.idle()) {
 				return
 			}
 		case rejection := <-s.starts:
@@ -153,7 +140,8 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 			if rejection == nil {
 				continue
 			}
-			if s.busy = s.busy && s.wasBusy; !s.yield(rejection, nil) {
+			s.busy = s.busy && s.wasBusy
+			if !s.yield(rejection, nil) {
 				return
 			}
 		case item, ok := <-in:
@@ -192,20 +180,20 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) (<-chan 
 		s.taskID = req.Subscribe.ID
 		return s.pump(ctx, nil, nil), nil
 	}
-	sub, err := s.h.handleSendMessage(ctx, req.Request)
+	execution, err := s.h.handleSendMessage(ctx, req.Request)
 	if err != nil {
 		return nil, err
 	}
-	s.taskID, s.busy, s.config = sub.TaskID(), true, req.Request.Config
-	return s.pump(ctx, sub, req.Request), nil
+	s.taskID, s.busy, s.config = execution.TaskID(), true, req.Request.Config
+	return s.pump(ctx, execution, req.Request), nil
 }
 
 // pump delivers the events of the opening execution, if any, and then the events of the task across executions.
-func (s *liveSession) pump(ctx context.Context, sub taskexec.Subscription, req *a2a.SendMessageRequest) <-chan downlinkItem {
+func (s *liveSession) pump(ctx context.Context, execution taskexec.Subscription, req *a2a.SendMessageRequest) <-chan downlinkItem {
 	events := make(chan downlinkItem)
 	go func() {
 		defer close(events)
-		opening := sub != nil
+		opening := execution != nil
 		send := func(event a2a.Event, err error) bool {
 			select {
 			case events <- downlinkItem{event: event, err: err, opening: opening}:
@@ -215,9 +203,9 @@ func (s *liveSession) pump(ctx context.Context, sub taskexec.Subscription, req *
 			}
 		}
 		last := a2a.TaskGeneration(-1) // a subscription opens with a snapshot, even of a task without a generation
-		if sub != nil {
+		if execution != nil {
 			var ok bool
-			if last, ok = s.sendExecution(ctx, sub, req, send); !ok {
+			if last, ok = s.sendExecution(ctx, execution, req, send); !ok {
 				return
 			}
 			opening = false
@@ -236,7 +224,7 @@ func (s *liveSession) pump(ctx context.Context, sub taskexec.Subscription, req *
 // sendExecution sends the events of the execution started by the opening request. A new task opens the stream with
 // the agent's first event. An existing task opens it with a snapshot loaded after the first event of the execution,
 // so that the snapshot includes the request. It returns the generation of the last sent event.
-func (s *liveSession) sendExecution(ctx context.Context, sub taskexec.Subscription, req *a2a.SendMessageRequest, send func(a2a.Event, error) bool) (a2a.TaskGeneration, bool) {
+func (s *liveSession) sendExecution(ctx context.Context, execution taskexec.Subscription, req *a2a.SendMessageRequest, send func(a2a.Event, error) bool) (a2a.TaskGeneration, bool) {
 	var last a2a.TaskGeneration
 	sendSnapshot := func() bool {
 		stored, err := s.h.taskStore.Get(ctx, s.taskID)
@@ -247,7 +235,7 @@ func (s *liveSession) sendExecution(ctx context.Context, sub taskexec.Subscripti
 		return send(stored.Task, nil) && !stored.Task.Status.State.Terminal()
 	}
 	opened := req.Message.TaskID == ""
-	for event, err := range sub.Events(ctx) {
+	for event, err := range execution.Events(ctx) {
 		if err != nil {
 			send(nil, err)
 			return 0, false
@@ -257,7 +245,8 @@ func (s *liveSession) sendExecution(ctx context.Context, sub taskexec.Subscripti
 			if _, ok := event.(*a2a.Task); ok {
 				continue
 			}
-			if opened = true; !sendSnapshot() {
+			opened = true
+			if !sendSnapshot() {
 				return 0, false
 			}
 		}
@@ -366,7 +355,7 @@ func (s *liveSession) handle(ctx context.Context, item uplinkItem) bool {
 // It runs outside the main loop, because starting an execution can wait for the running one to end, and the main
 // loop delivers its events. An error before the request was applied is reported as a rejection of the request.
 func (s *liveSession) drain(ctx context.Context, req *a2a.SendMessageRequest, referenceID string) {
-	sub, err := s.h.handleSendMessage(ctx, req)
+	execution, err := s.h.handleSendMessage(ctx, req)
 	if errors.Is(err, taskexec.ErrExecutionInProgress) || errors.Is(err, taskexec.ErrCancelationInProgress) || errors.Is(err, workqueue.ErrLeaseAlreadyTaken) {
 		err = errLiveInputUnavailable
 	}
@@ -381,7 +370,7 @@ func (s *liveSession) drain(ctx context.Context, req *a2a.SendMessageRequest, re
 	if err != nil {
 		return
 	}
-	for event, err := range sub.Events(ctx) {
+	for event, err := range execution.Events(ctx) {
 		if err == nil {
 			if _, snapshot := event.(*a2a.Task); !snapshot {
 				return

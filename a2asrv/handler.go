@@ -476,6 +476,20 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 	}
 }
 
+// SendLiveMessage implements RequestHandler.
+func (h *defaultRequestHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if !callerSupports11(ctx) {
+			yield(nil, fmt.Errorf("SendLiveMessage requires A2A 1.1 or later: %w", a2a.ErrVersionNotSupported))
+			return
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s := &liveSession{h: h, yield: yield, rejections: make(chan *a2a.StreamError), starts: make(chan *a2a.StreamError), watching: make(chan struct{})}
+		s.run(ctx, cancel, readUplink(ctx, uplink))
+	}
+}
+
 func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
 	subscription, err := h.handleSendMessage(ctx, req)
 	if err != nil {
