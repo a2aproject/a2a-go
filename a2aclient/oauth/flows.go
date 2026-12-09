@@ -259,7 +259,7 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 	form.Set("code_verifier", ar.Verifier)
 	f := c.authFetcher(ar.Key.ClientID)
 	if ar.UseIDToken {
-		t, nonce, expiry, err := f.idToken(ctx, ar.Endpoints.Token, form)
+		t, nonce, expiry, err := f.idToken(ctx, ar.Endpoints.Token, ar.Key.Issuer, ar.Key.ClientID, c.clock(), form)
 		if err != nil {
 			return nil, err
 		}
@@ -400,7 +400,7 @@ func (c tokenClient) PollDeviceAuthorization(ctx context.Context, da *deviceAuth
 			err    error
 		)
 		if da.UseIDToken {
-			t, _, expiry, err = f.idToken(pollCtx, da.Endpoints.Token, form)
+			t, _, expiry, err = f.idToken(pollCtx, da.Endpoints.Token, da.Key.Issuer, da.Key.ClientID, c.clock(), form)
 		} else {
 			t, err = f.token(pollCtx, da.Endpoints.Token, form)
 		}
@@ -455,7 +455,7 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 	form.Set("refresh_token", g.RefreshToken)
 	f := c.authFetcher(g.ClientID)
 	if g.UseIDToken {
-		t, _, expiry, err := f.idToken(ctx, g.Endpoints.Token, form)
+		t, _, expiry, err := f.idToken(ctx, g.Endpoints.Token, g.Issuer, g.ClientID, c.clock(), form)
 		if err != nil {
 			return nil, err
 		}

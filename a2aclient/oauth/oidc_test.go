@@ -200,7 +200,7 @@ func TestDeviceFlowWithClientSecretAndIDToken(t *testing.T) {
 	}
 }
 
-func TestExchangeCodeRejectsBadIDToken(t *testing.T) {
+func TestExchangeCodeIDTokenValidation(t *testing.T) {
 	t.Parallel()
 	makeJWT := func(claims map[string]any) string {
 		h, _ := json.Marshal(map[string]string{"alg": "RS256"})
@@ -209,35 +209,101 @@ func TestExchangeCodeRejectsBadIDToken(t *testing.T) {
 			base64.RawURLEncoding.EncodeToString(p) + "." +
 			base64.RawURLEncoding.EncodeToString([]byte("sig"))
 	}
+	futureExp := time.Now().Add(time.Hour).Unix()
 
 	tests := []struct {
 		name     string
-		response map[string]any
+		response func(issuer, nonce string) map[string]any
 		wantErr  string
 	}{
 		{
-			name:     "missing id_token",
-			response: map[string]any{"access_token": "at", "token_type": "Bearer"},
-			wantErr:  "returned no id_token",
+			name: "missing id_token",
+			response: func(string, string) map[string]any {
+				return map[string]any{"access_token": "at", "token_type": "Bearer"}
+			},
+			wantErr: "returned no id_token",
 		},
 		{
-			name:     "non-JWT id_token",
-			response: map[string]any{"id_token": "not-a-jwt"},
-			wantErr:  "not a JWT",
+			name: "non-JWT id_token",
+			response: func(string, string) map[string]any {
+				return map[string]any{"id_token": "not-a-jwt"}
+			},
+			wantErr: "not a JWT",
 		},
 		{
-			name:     "nonce mismatch",
-			response: map[string]any{"id_token": makeJWT(map[string]any{"nonce": "wrong", "exp": time.Now().Add(time.Hour).Unix()})},
-			wantErr:  "nonce does not match",
+			name: "issuer mismatch",
+			response: func(_, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": "https://other.example.com", "aud": "c", "nonce": nonce, "exp": futureExp})}
+			},
+			wantErr: "issuer",
+		},
+		{
+			name: "audience mismatch",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": "other-client", "nonce": nonce, "exp": futureExp})}
+			},
+			wantErr: "audience",
+		},
+		{
+			name: "multi-audience without azp rejected",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": []string{"c", "other"}, "nonce": nonce, "exp": futureExp})}
+			},
+			wantErr: "missing azp",
+		},
+		{
+			name: "azp mismatch rejected",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": []string{"c", "other"}, "azp": "other", "nonce": nonce, "exp": futureExp})}
+			},
+			wantErr: "azp",
+		},
+		{
+			name: "multi-audience with matching azp accepted",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": []string{"c", "other"}, "azp": "c", "nonce": nonce, "exp": futureExp})}
+			},
+		},
+		{
+			name: "missing exp rejected",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": "c", "nonce": nonce})}
+			},
+			wantErr: "valid exp",
+		},
+		{
+			name: "overflowing exp rejected",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": "c", "nonce": nonce, "exp": 1e30})}
+			},
+			wantErr: "valid exp",
+		},
+		{
+			name: "expired id_token rejected",
+			response: func(issuer, nonce string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": "c", "nonce": nonce, "exp": time.Now().Add(-time.Minute).Unix()})}
+			},
+			wantErr: "expired",
+		},
+		{
+			name: "nonce mismatch",
+			response: func(issuer, _ string) map[string]any {
+				return map[string]any{"id_token": makeJWT(map[string]any{"iss": issuer, "aud": "c", "nonce": "wrong", "exp": futureExp})}
+			},
+			wantErr: "nonce does not match",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var (
+				srv   *httptest.Server
+				nonce string
+			)
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				if err := json.NewEncoder(w).Encode(tc.response); err != nil {
+				if err := json.NewEncoder(w).Encode(tc.response(srv.URL, nonce)); err != nil {
 					t.Errorf("encoding response: %v", err)
 				}
 			}))
@@ -250,7 +316,14 @@ func TestExchangeCodeRejectsBadIDToken(t *testing.T) {
 			if err != nil {
 				t.Fatalf("newAuthorizationRequestWithOptions() error = %v", err)
 			}
+			nonce = ar.Nonce
 			_, err = (tokenClient{httpClient: srv.Client()}).ExchangeCode(t.Context(), ar, "code")
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("tokenClient.ExchangeCode() error = %v, want nil", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("tokenClient.ExchangeCode() error = %v, want containing %q", err, tc.wantErr)
 			}

@@ -189,9 +189,29 @@ func (f fetcher) token(ctx context.Context, endpoint string, form url.Values) (*
 // errNoIDToken reports that a token response omitted id_token.
 var errNoIDToken = errors.New("returned no id_token")
 
-// idToken calls the token endpoint, requires an id_token, and parses its JWT
-// nonce and expiry claims.
-func (f fetcher) idToken(ctx context.Context, endpoint string, form url.Values) (*tokenResponse, string, time.Time, error) {
+type audClaim []string
+
+func (a *audClaim) UnmarshalJSON(b []byte) error {
+	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
+		*a = nil
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(b, &single); err == nil {
+		*a = audClaim{single}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(b, &multi); err != nil {
+		return err
+	}
+	*a = audClaim(multi)
+	return nil
+}
+
+// idToken calls the token endpoint, requires an id_token, and validates its
+// JWT claims per OIDC Core 1.0 §3.1.3.7.
+func (f fetcher) idToken(ctx context.Context, endpoint, issuer, clientID string, now time.Time, form url.Values) (*tokenResponse, string, time.Time, error) {
 	var t tokenResponse
 	if err := f.postForm(ctx, endpoint, form, &t); err != nil {
 		return nil, "", time.Time{}, err
@@ -199,14 +219,14 @@ func (f fetcher) idToken(ctx context.Context, endpoint string, form url.Values) 
 	if t.IDToken == "" {
 		return nil, "", time.Time{}, fmt.Errorf("token endpoint %s %w", endpoint, errNoIDToken)
 	}
-	nonce, expiry, err := parseIDTokenClaims(t.IDToken)
+	nonce, expiry, err := parseIDTokenClaims(t.IDToken, issuer, clientID, now)
 	if err != nil {
 		return nil, "", time.Time{}, fmt.Errorf("parsing id_token from %s: %w", endpoint, err)
 	}
 	return &t, nonce, expiry, nil
 }
 
-func parseIDTokenClaims(raw string) (string, time.Time, error) {
+func parseIDTokenClaims(raw, issuer, clientID string, now time.Time) (string, time.Time, error) {
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
 		return "", time.Time{}, errors.New("not a JWT")
@@ -216,15 +236,35 @@ func parseIDTokenClaims(raw string) (string, time.Time, error) {
 		return "", time.Time{}, fmt.Errorf("decoding JWT payload: %w", err)
 	}
 	var payload struct {
-		Nonce string  `json:"nonce"`
-		Exp   float64 `json:"exp"`
+		Iss   string   `json:"iss"`
+		Aud   audClaim `json:"aud"`
+		Azp   string   `json:"azp"`
+		Nonce string   `json:"nonce"`
+		Exp   float64  `json:"exp"`
 	}
 	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
 		return "", time.Time{}, fmt.Errorf("unmarshaling JWT payload: %w", err)
 	}
-	var expiry time.Time
-	if payload.Exp > 0 && !math.IsNaN(payload.Exp) && !math.IsInf(payload.Exp, 0) {
-		expiry = time.Unix(int64(payload.Exp), 0).UTC()
+	if issuer != "" && !sameIssuer(payload.Iss, issuer) {
+		return "", time.Time{}, fmt.Errorf("id_token issuer %q does not match %q", payload.Iss, issuer)
+	}
+	if clientID != "" {
+		if !slices.Contains(payload.Aud, clientID) {
+			return "", time.Time{}, fmt.Errorf("id_token audience %v does not contain client %q", []string(payload.Aud), clientID)
+		}
+		if len(payload.Aud) > 1 && payload.Azp == "" {
+			return "", time.Time{}, errors.New("id_token with multiple audiences is missing azp")
+		}
+		if payload.Azp != "" && payload.Azp != clientID {
+			return "", time.Time{}, fmt.Errorf("id_token azp %q does not match client %q", payload.Azp, clientID)
+		}
+	}
+	if payload.Exp <= 0 || math.IsNaN(payload.Exp) || math.IsInf(payload.Exp, 0) || payload.Exp > float64(1<<53) {
+		return "", time.Time{}, errors.New("id_token is missing a valid exp claim")
+	}
+	expiry := time.Unix(int64(payload.Exp), 0).UTC()
+	if !now.Before(expiry) {
+		return "", time.Time{}, errors.New("id_token is expired")
 	}
 	return payload.Nonce, expiry, nil
 }
