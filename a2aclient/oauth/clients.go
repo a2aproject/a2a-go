@@ -39,13 +39,13 @@ const (
 type ClientAuthMethod string
 
 const (
-	// ClientAuthPost sends client_id and client_secret in the form body. It is
-	// the default when ClientSecret is set and ClientAuthMethod is empty.
-	ClientAuthPost ClientAuthMethod = "client_secret_post"
 	// ClientAuthBasic sends client_id and client_secret in an HTTP Basic
 	// Authorization header (URL-encoded per RFC 6749 §2.3.1) and omits them
-	// from the form body.
+	// from the form body. It is the default when ClientSecret is set and
+	// ClientAuthMethod is empty.
 	ClientAuthBasic ClientAuthMethod = "client_secret_basic"
+	// ClientAuthPost sends client_id and client_secret in the form body.
+	ClientAuthPost ClientAuthMethod = "client_secret_post"
 )
 
 // Registration is a client registration from configuration.
@@ -59,8 +59,8 @@ type Registration struct {
 	// clients whose server requires one alongside PKCE (such as Google). It is
 	// never written to the grant store.
 	ClientSecret string `json:"client_secret,omitempty"`
-	// ClientAuthMethod selects how ClientSecret is sent: [ClientAuthPost]
-	// (default) or [ClientAuthBasic]. Requires ClientSecret to be set.
+	// ClientAuthMethod selects how ClientSecret is sent: [ClientAuthBasic]
+	// (default) or [ClientAuthPost]. Requires ClientSecret to be set.
 	ClientAuthMethod ClientAuthMethod `json:"client_auth_method,omitempty"`
 	// Scopes are requested when the agent names none.
 	Scopes []string `json:"scopes,omitempty"`

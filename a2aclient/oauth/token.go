@@ -87,7 +87,7 @@ func (a clientAuth) active() bool {
 }
 
 func (a clientAuth) apply(form url.Values, header http.Header) {
-	if a.clientSecret != "" && a.method == ClientAuthBasic {
+	if a.clientSecret != "" && a.method != ClientAuthPost {
 		form.Del("client_id")
 		form.Del("client_secret")
 		creds := url.QueryEscape(a.clientID) + ":" + url.QueryEscape(a.clientSecret)
