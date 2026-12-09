@@ -411,7 +411,7 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 }
 
 func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
-	t.Setenv("A2AGODEBUG", "messageupdateevent=0")
+	t.Setenv("A2AGODEBUG", "nomessageupdateevent=1")
 
 	tid := a2a.NewTaskID()
 	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
