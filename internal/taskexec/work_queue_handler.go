@@ -92,7 +92,7 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 		if payload.ExecuteRequest == nil {
 			return nil, fmt.Errorf("execution request not set: %w", workqueue.ErrMalformedPayload)
 		}
-		executor, processor, localCleaner, err := b.factory.CreateExecutor(ctx, payload.TaskID, payload.ExecuteRequest)
+		executor, processor, localCleaner, err := b.factory.CreateExecutor(ctx, payload.TaskID, payload.ExecuteRequest, nil)
 		if err != nil {
 			if errors.Is(err, a2a.ErrTaskGenerationMismatch) {
 				log.Info(ctx, "skipping execution due to task generation mismatch", "error", err)
@@ -145,7 +145,7 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 	}()
 
 	handler := &executionHandler{
-		agentEvents:       pipe.Reader,
+		agentEvents:       &preludeReader{Reader: pipe.Reader, prelude: eventProcessor.Prelude()},
 		handledEventQueue: queue,
 		handleEventFn:     eventProcessor.Process,
 		handleErrorFn:     eventProcessor.ProcessError,

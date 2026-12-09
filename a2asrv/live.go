@@ -41,21 +41,20 @@ type downlinkItem struct {
 }
 
 // liveSession binds a live stream to a task. The first request opens the stream, later requests start new
-// executions of the task. Task events are delivered across executions until the task reaches a terminal state.
+// executions of the task or, with live input, are delivered to the running one. Task events are delivered across
+// executions until the task reaches a terminal state.
 type liveSession struct {
-	h          *defaultRequestHandler
-	yield      func(a2a.Event, error) bool
-	taskID     a2a.TaskID
-	tenant     string
-	state      a2a.TaskState
-	busy       bool // a request was accepted and the agent has not reported a status since
-	config     *a2a.SendMessageConfig
-	rejections chan *a2a.StreamError
-	// starts receives the result of starting the execution of a later request: nil or its rejection. The uplink is
-	// not read while starting, and busy is restored to wasBusy if the request is rejected.
+	h      *defaultRequestHandler
+	yield  func(a2a.Event, error) bool
+	taskID a2a.TaskID
+	tenant string
+	state  a2a.TaskState
+	busy   bool // the opening request was accepted and the agent has not reported a status since
+	config *a2a.SendMessageConfig
+	// starts receives the result of offering a later request: nil or its rejection. The uplink is not read while
+	// starting.
 	starts   chan *a2a.StreamError
 	starting bool
-	wasBusy  bool
 	// watching is closed once the task watch is registered, so that executions started after it are delivered in full.
 	watching chan struct{}
 }
@@ -120,18 +119,9 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 			if !opened {
 				opened, uplink = true, requests
 			}
-		case rejection := <-s.rejections:
-			s.busy = false
-			if !s.yield(rejection, nil) {
-				return
-			}
 		case rejection := <-s.starts:
 			s.starting = false
-			if rejection == nil {
-				continue
-			}
-			s.busy = s.busy && s.wasBusy
-			if !s.yield(rejection, nil) {
+			if rejection != nil && !s.yield(rejection, nil) {
 				return
 			}
 		case item, ok := <-in:
@@ -139,8 +129,9 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 				uplink = nil
 				continue
 			}
-			// A request sent in response to an interrupted state waits for the opening execution to end.
-			if !s.isWatching() && s.idle() && item.err == nil {
+			// Without live input, a request sent in response to an interrupted state waits for the opening execution
+			// to end.
+			if !s.h.liveInput && !s.isWatching() && s.idle() && item.err == nil {
 				pending, uplink, watching = item, nil, s.watching
 				continue
 			}
@@ -168,7 +159,7 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) (<-chan 
 		s.taskID = req.Subscribe.ID
 		return s.pump(ctx, nil, nil), nil
 	}
-	execution, err := s.h.handleSendMessage(ctx, req.Request)
+	execution, err := s.offer(ctx, req.Request)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +293,8 @@ func (s *liveSession) idle() bool {
 	return s.state.Terminal() || !s.busy && (s.state == a2a.TaskStateInputRequired || s.state == a2a.TaskStateAuthRequired)
 }
 
-// handle starts an execution for a later request. Input is not accepted while an execution is running.
+// handle offers a later request to the task. Without live input, input is not accepted while an execution is
+// running.
 func (s *liveSession) handle(ctx context.Context, item uplinkItem) bool {
 	var rejection *live.Rejection
 	if errors.As(item.err, &rejection) {
@@ -335,49 +327,50 @@ func (s *liveSession) handle(ctx context.Context, item uplinkItem) bool {
 		copied.Message = &withTask
 		sendReq = &copied
 	}
-	if !s.isWatching() { // the execution started by the opening request is running
+	if !s.h.liveInput && !s.isWatching() { // the execution started by the opening request is running
 		return s.yield(s.reject(req, errLiveInputUnavailable), nil)
 	}
-	s.wasBusy, s.busy, s.starting = s.busy, true, true
+	s.starting = true
 	go s.drain(ctx, sendReq, referenceID(req))
 	return true
 }
 
-// drain starts the execution of a later request and consumes its events, which are delivered by the task watch.
-// It runs outside the main loop, because starting an execution can wait for the running one to end, and the main
-// loop delivers its events. An error before the request was applied is reported as a rejection of the request.
+// drain offers a later request to the task and waits until it was applied. The events are delivered by the task
+// watch. It runs outside the main loop, because offering a request can wait for the running execution to process it
+// or to end, and the main loop delivers its events. An error before the request was applied is reported as a
+// rejection of the request.
 func (s *liveSession) drain(ctx context.Context, req *a2a.SendMessageRequest, referenceID string) {
-	execution, err := s.h.handleSendMessage(ctx, req)
+	execution, err := s.offer(ctx, req)
 	if errors.Is(err, taskexec.ErrExecutionInProgress) || errors.Is(err, taskexec.ErrCancelationInProgress) || errors.Is(err, workqueue.ErrLeaseAlreadyTaken) {
 		err = errLiveInputUnavailable
 	}
-	var started *a2a.StreamError
-	if err != nil {
-		started = a2a.NewStreamError(s.taskID, referenceID, err)
-	}
-	select {
-	case s.starts <- started:
-	case <-ctx.Done():
-	}
-	if err != nil {
-		return
-	}
-	for event, err := range execution.Events(ctx) {
-		if err == nil {
-			if _, snapshot := event.(*a2a.Task); !snapshot {
-				return
+	if err == nil {
+		for event, evErr := range execution.Events(ctx) {
+			if _, snapshot := event.(*a2a.Task); evErr != nil || !snapshot {
+				err = evErr
+				break
 			}
-			continue
 		}
+	}
+	var rejection *a2a.StreamError
+	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
-		select {
-		case s.rejections <- a2a.NewStreamError(s.taskID, referenceID, err):
-		case <-ctx.Done():
-		}
-		return
+		rejection = a2a.NewStreamError(s.taskID, referenceID, err)
 	}
+	select {
+	case s.starts <- rejection:
+	case <-ctx.Done():
+	}
+}
+
+// offer delivers the request to the running execution of the task with live input, or starts an execution.
+func (s *liveSession) offer(ctx context.Context, req *a2a.SendMessageRequest) (taskexec.Subscription, error) {
+	if err := validateSendMessageRequest(req); err != nil {
+		return nil, err
+	}
+	return s.h.execManager.Offer(ctx, req)
 }
 
 func (s *liveSession) reject(req *a2a.StreamRequest, err error) *a2a.StreamError {

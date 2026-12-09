@@ -3526,7 +3526,7 @@ func TestCreateExecutor_HistoryUpdateConcurrentModification(t *testing.T) {
 	f := &factory{taskStore: store, materializer: defaultMaterializer}
 
 	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("work"))
-	_, _, _, err := f.CreateExecutor(t.Context(), task.ID, &a2a.SendMessageRequest{Message: msg})
+	_, _, _, err := f.CreateExecutor(t.Context(), task.ID, &a2a.SendMessageRequest{Message: msg}, nil)
 	if !errors.Is(err, taskstore.ErrConcurrentModification) {
 		t.Fatalf("CreateExecutor() error = %v, want %v", err, taskstore.ErrConcurrentModification)
 	}

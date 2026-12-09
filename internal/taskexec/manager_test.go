@@ -34,15 +34,15 @@ import (
 )
 
 type testFactory struct {
-	CreateExecutorFn func(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error)
+	CreateExecutorFn func(context.Context, a2a.TaskID, *a2a.SendMessageRequest, *Inbox[*Input]) (Executor, Processor, Cleaner, error)
 	CreateCancelerFn func(context.Context, *a2a.CancelTaskRequest) (Canceler, Processor, Cleaner, error)
 }
 
 var _ Factory = (*testFactory)(nil)
 
-func (f *testFactory) CreateExecutor(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error) {
+func (f *testFactory) CreateExecutor(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, inbox *Inbox[*Input]) (Executor, Processor, Cleaner, error) {
 	if f.CreateExecutorFn != nil {
-		return f.CreateExecutorFn(ctx, tid, req)
+		return f.CreateExecutorFn(ctx, tid, req, inbox)
 	}
 	return nil, nil, nil, fmt.Errorf("not implemented")
 }
@@ -56,7 +56,7 @@ func (f *testFactory) CreateCanceler(ctx context.Context, req *a2a.CancelTaskReq
 
 func newStaticFactory(executor *testExecutor, canceler *testCanceler) Factory {
 	return &testFactory{
-		CreateExecutorFn: func(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error) {
+		CreateExecutorFn: func(context.Context, a2a.TaskID, *a2a.SendMessageRequest, *Inbox[*Input]) (Executor, Processor, Cleaner, error) {
 			if executor == nil {
 				return nil, nil, nil, fmt.Errorf("executor was not provided")
 			}
@@ -94,6 +94,10 @@ type testProcessor struct {
 }
 
 var _ Processor = (*testProcessor)(nil)
+
+func (e *testProcessor) Prelude() a2a.Event {
+	return nil
+}
 
 func (e *testProcessor) Process(ctx context.Context, event a2a.Event) (*ProcessorResult, error) {
 	e.callCount.Add(1)
@@ -809,7 +813,7 @@ func TestManager_CancelerPanicFailsConcurrentCancelation(t *testing.T) {
 			canceler.panicValue = "canceler panic"
 			cleaner := &recordingCleaner{}
 			factory := &testFactory{
-				CreateExecutorFn: func(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error) {
+				CreateExecutorFn: func(context.Context, a2a.TaskID, *a2a.SendMessageRequest, *Inbox[*Input]) (Executor, Processor, Cleaner, error) {
 					return executor, executor, executor, nil
 				},
 				CreateCancelerFn: func(context.Context, *a2a.CancelTaskRequest) (Canceler, Processor, Cleaner, error) {

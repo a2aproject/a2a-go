@@ -59,6 +59,9 @@ type ExecutorContext struct {
 	ServiceParams *ServiceParams
 	// Tenant is an optional ID of the agent owner.
 	Tenant string
+	// Inputs is the inbox of the client input accepted while the execution runs (see [WithLiveInput]). Use
+	// [NewClientInputPipe] to set it when calling an executor directly.
+	Inputs ClientInputs
 }
 
 var _ a2a.TaskInfoProvider = (*ExecutorContext)(nil)

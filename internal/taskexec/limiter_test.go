@@ -131,7 +131,7 @@ func TestManager_ExecuteRateLimit(t *testing.T) {
 			manager := NewLocalManager(LocalManagerConfig{
 				ConcurrencyConfig: tc.config,
 				Factory: &testFactory{
-					CreateExecutorFn: func(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error) {
+					CreateExecutorFn: func(context.Context, a2a.TaskID, *a2a.SendMessageRequest, *Inbox[*Input]) (Executor, Processor, Cleaner, error) {
 						executor := <-nextExecutorChan
 						return executor, executor, executor, nil
 					},

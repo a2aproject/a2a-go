@@ -58,6 +58,7 @@ type localManager struct {
 	store             taskstore.Store
 	panicHandler      PanicHandlerFn
 	inactivityTimeout time.Duration
+	liveInput         bool
 
 	mu           sync.Mutex
 	executions   map[a2a.TaskID]*localExecution
@@ -79,6 +80,10 @@ type localExecution struct {
 	pipe         *eventpipe.Local
 	queueManager eventqueue.Manager
 	store        taskstore.Store
+	// inbox holds the inputs recorded while the execution runs. It is nil if live input is off.
+	inbox *Inbox[*Input]
+	// quotaCtx is the context with which the concurrency slot was acquired.
+	quotaCtx context.Context
 
 	// exiting flag is set to true after we know the execution is about to finish.
 	// a fast client might attempt to send a follow-up before the execution gets unregistered.
@@ -101,6 +106,8 @@ type LocalManagerConfig struct {
 	// configured duration. The terminating cause is [ErrAgentInactivityTimeout].
 	// A value of 0 disables the watcher, preserving prior behavior.
 	AgentInactivityTimeout time.Duration
+	// LiveInput makes Offer deliver requests to running executions.
+	LiveInput bool
 }
 
 // NewLocalManager is a [localManager] constructor function.
@@ -111,6 +118,7 @@ func NewLocalManager(cfg LocalManagerConfig) Manager {
 		store:             cfg.TaskStore,
 		panicHandler:      cfg.PanicHandler,
 		inactivityTimeout: cfg.AgentInactivityTimeout,
+		liveInput:         cfg.LiveInput,
 		limiter:           newConcurrencyLimiter(cfg.ConcurrencyConfig),
 		executions:        make(map[a2a.TaskID]*localExecution),
 		cancelations:      make(map[a2a.TaskID]*cancelation),
@@ -339,6 +347,10 @@ func (m *localManager) createExecution(ctx context.Context, tid a2a.TaskID, req 
 	}
 
 	execution := newLocalExecution(m.queueManager, m.store, tid, req)
+	execution.quotaCtx = ctx
+	if m.liveInput {
+		execution.inbox = NewInbox[*Input]()
+	}
 	m.executions[tid] = execution
 	m.notifyWatchersLocked(ctx, tid, true)
 
@@ -385,10 +397,105 @@ func (m *localManager) cleanupExecution(ctx context.Context, execution *localExe
 	execution.pipe.Close()
 
 	m.mu.Lock()
-	m.limiter.releaseQuotaLocked(ctx)
 	delete(m.executions, execution.tid)
 	execution.result.signalDone()
+	if !m.startUnreadLocked(ctx, execution) {
+		m.limiter.releaseQuotaLocked(execution.quotaCtx)
+	}
 	m.mu.Unlock()
+}
+
+// startUnreadLocked starts the next execution from the inputs which the agent did not read.
+func (m *localManager) startUnreadLocked(ctx context.Context, execution *localExecution) bool {
+	if execution.inbox == nil {
+		return false
+	}
+	execution.inbox.Close()
+	unread := execution.inbox.Pending()
+	if len(unread) == 0 {
+		return false
+	}
+	_, canceling := m.cancelations[execution.tid]
+	if task, ok := execution.result.value.(*a2a.Task); !ok || task.Status.State.Terminal() || canceling {
+		log.Info(ctx, "unread client input dropped", "count", len(unread))
+		return false
+	}
+	first := unread[0]
+	req := *first.Request
+	if req.Config != nil && req.Config.PushConfig != nil {
+		config := *req.Config
+		config.PushConfig = nil // saved when the input was recorded
+		req.Config = &config
+	}
+	next := newLocalExecution(m.queueManager, m.store, execution.tid, &req)
+	next.inbox, next.quotaCtx = NewInbox(unread[1:]...), execution.quotaCtx
+	m.executions[next.tid] = next
+	m.notifyWatchersLocked(first.Ctx, next.tid, true)
+	go func() {
+		queue, err := m.queueManager.CreateWriter(first.Ctx, next.tid)
+		if err != nil {
+			next.result.setError(fmt.Errorf("failed to create a queue: %w", err))
+			m.cleanupExecution(first.Ctx, next)
+			return
+		}
+		m.handleExecution(first.Ctx, next, queue)
+	}()
+	return true
+}
+
+// Offer implements [Manager.Offer]. A request is delivered by writing an [Input] to the event pipe of the running
+// execution. If the execution ends before the input was processed, the request is offered again.
+func (m *localManager) Offer(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	if !m.liveInput {
+		return m.Execute(ctx, req)
+	}
+	tid := req.Message.TaskID
+	for {
+		m.mu.Lock()
+		execution := m.executions[tid]
+		m.mu.Unlock()
+		if execution == nil {
+			sub, err := m.Execute(ctx, req)
+			if errors.Is(err, ErrExecutionInProgress) {
+				continue
+			}
+			return sub, err
+		}
+		in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
+		if err := execution.pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		select {
+		case <-in.done:
+		case <-execution.result.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-in.done:
+			if in.err != nil {
+				return nil, in.err
+			}
+			return deliveredSubscription{tid: tid}, nil
+		default:
+		}
+	}
+}
+
+// deliveredSubscription is returned for a request delivered to a running execution. Its events are delivered to
+// the subscribers of the execution.
+type deliveredSubscription struct {
+	tid a2a.TaskID
+}
+
+var _ Subscription = deliveredSubscription{}
+
+func (s deliveredSubscription) TaskID() a2a.TaskID {
+	return s.tid
+}
+
+func (deliveredSubscription) Events(context.Context) iter.Seq2[a2a.Event, error] {
+	return func(func(a2a.Event, error) bool) {}
 }
 
 // Uses an errogroup to start two goroutines.
@@ -398,7 +505,7 @@ func (m *localManager) cleanupExecution(ctx context.Context, execution *localExe
 func (m *localManager) handleExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer) {
 	defer m.cleanupExecution(ctx, execution)
 
-	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req)
+	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req, execution.inbox)
 	if err != nil {
 		log.Error(ctx, "executor setup failed", err)
 		execution.result.setError(fmt.Errorf("executor setup failed: %w", err))
@@ -406,10 +513,14 @@ func (m *localManager) handleExecution(ctx context.Context, execution *localExec
 	}
 
 	handler := &executionHandler{
-		agentEvents:       execution.pipe.Reader,
+		agentEvents:       &preludeReader{Reader: execution.pipe.Reader, prelude: processor.Prelude()},
 		handledEventQueue: eventBroadcast,
 		handleEventFn: func(ctx context.Context, e a2a.Event) (*ProcessorResult, error) {
 			result, err := processor.Process(ctx, e)
+			// An input doesn't change whether the agent is about to finish.
+			if _, input := e.(*Input); input && err == nil && result.ExecutionResult == nil {
+				return result, nil
+			}
 			execution.exiting.Store(err != nil || result.ExecutionResult != nil || a2aevent.IsFinal(e))
 			return result, err
 		},

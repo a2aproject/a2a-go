@@ -105,6 +105,7 @@ type defaultRequestHandler struct {
 
 	agentInactivityTimeout time.Duration
 	longPollTimeout        time.Duration
+	liveInput              bool
 
 	authenticatedCardProducer ExtendedAgentCardProducer
 }
@@ -293,6 +294,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 			PanicHandler:           h.panicHandler,
 			AgentInactivityTimeout: h.agentInactivityTimeout,
 		})
+		h.liveInput = false // not supported in cluster mode yet
 	} else {
 		if h.queueManager == nil {
 			h.queueManager = eventqueue.NewInMemoryManager()
@@ -304,6 +306,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 			TaskStore:              h.taskStore,
 			PanicHandler:           h.panicHandler,
 			AgentInactivityTimeout: h.agentInactivityTimeout,
+			LiveInput:              h.liveInput,
 		})
 	}
 
@@ -486,7 +489,7 @@ func (h *defaultRequestHandler) SendLiveMessage(ctx context.Context, uplink iter
 		}
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		s := &liveSession{h: h, yield: yield, rejections: make(chan *a2a.StreamError), starts: make(chan *a2a.StreamError), watching: make(chan struct{})}
+		s := &liveSession{h: h, yield: yield, starts: make(chan *a2a.StreamError), watching: make(chan struct{})}
 		s.run(ctx, cancel, readUplink(ctx, uplink))
 	}
 }
@@ -537,19 +540,26 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 }
 
 func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.SendMessageRequest) (taskexec.Subscription, error) {
-	switch {
-	case req == nil:
-		return nil, fmt.Errorf("SendMessageRequest is required: %w", a2a.ErrInvalidParams)
-	case req.Message == nil:
-		return nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
-	case req.Message.ID == "":
-		return nil, fmt.Errorf("message ID is required: %w", a2a.ErrInvalidParams)
-	case len(req.Message.Parts) == 0:
-		return nil, fmt.Errorf("message parts is required: %w", a2a.ErrInvalidParams)
-	case req.Message.Role == "":
-		return nil, fmt.Errorf("message role is required: %w", a2a.ErrInvalidParams)
+	if err := validateSendMessageRequest(req); err != nil {
+		return nil, err
 	}
 	return h.execManager.Execute(ctx, req)
+}
+
+func validateSendMessageRequest(req *a2a.SendMessageRequest) error {
+	switch {
+	case req == nil:
+		return fmt.Errorf("SendMessageRequest is required: %w", a2a.ErrInvalidParams)
+	case req.Message == nil:
+		return fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
+	case req.Message.ID == "":
+		return fmt.Errorf("message ID is required: %w", a2a.ErrInvalidParams)
+	case len(req.Message.Parts) == 0:
+		return fmt.Errorf("message parts is required: %w", a2a.ErrInvalidParams)
+	case req.Message.Role == "":
+		return fmt.Errorf("message role is required: %w", a2a.ErrInvalidParams)
+	}
+	return nil
 }
 
 // GetTaskPushConfig implements RequestHandler.
