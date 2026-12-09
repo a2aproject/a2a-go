@@ -163,6 +163,12 @@ func (m *Manager) tokens() tokenClient {
 	return tokenClient{httpClient: m.HTTPClient, now: m.now, sleep: m.sleep}
 }
 
+func (m *Manager) tokensFor(issuer, clientID string) tokenClient {
+	tc := m.tokens()
+	tc.auth = clientAuthFor(m.Clients, issuer, clientID)
+	return tc
+}
+
 func (m *Manager) clock() time.Time {
 	if m.now != nil {
 		return m.now()
@@ -361,7 +367,8 @@ func wantsBearer(chs []challenge) bool {
 }
 
 // key returns the grant key and client for a requirement. Scopes come from
-// override, else the requirement, else the client registration.
+// override, else the requirement, else the client registration; "openid" is
+// added when the registration has UseIDToken set.
 func (m *Manager) key(req *Requirement, override []string) (grantKey, clientChoice, error) {
 	choice, err := selectClient(m.Clients, m.DefaultClientID, req.Endpoints)
 	if err != nil {
@@ -373,6 +380,9 @@ func (m *Manager) key(req *Requirement, override []string) (grantKey, clientChoi
 	}
 	if len(scopes) == 0 {
 		scopes = choice.Scopes
+	}
+	if choice.UseIDToken && !slices.Contains(scopes, "openid") {
+		scopes = append(slices.Clone(scopes), "openid")
 	}
 	return newGrantKey(req.Endpoints.Issuer, choice.ClientID, req.Resource, scopes), choice, nil
 }
@@ -625,11 +635,22 @@ func (m *Manager) refresh(ctx context.Context, key grantKey, rejected bool, toke
 		}
 	}
 	log.Debug(ctx, "refreshing the OAuth access token", "resource", g.Resource)
-	refreshed, err := m.tokens().Refresh(ctx, g)
+	refreshed, err := m.tokensFor(g.Issuer, g.ClientID).Refresh(ctx, g)
 	if isOAuthError(err, "invalid_grant") {
 		log.Info(ctx, "the OAuth refresh token was rejected; a new authorization is needed", "resource", g.Resource)
 		if err := m.grants().Delete(ctx, key.id()); err != nil {
 			return nil, failure("deleting the rejected grant: %w", err)
+		}
+		return nil, nil
+	}
+	if errors.Is(err, errNoIDToken) {
+		if !rejected && usable {
+			log.Warn(ctx, "refreshing the OAuth ID token returned no id_token; using the current one", "resource", g.Resource)
+			return g, nil
+		}
+		log.Info(ctx, "the OAuth refresh response returned no id_token; a new authorization is needed", "resource", g.Resource)
+		if err := m.grants().Delete(ctx, key.id()); err != nil {
+			return nil, failure("deleting the unrefreshable grant: %w", err)
 		}
 		return nil, nil
 	}
@@ -706,8 +727,10 @@ func (m *Manager) pruneNarrower(ctx context.Context, key grantKey) error {
 // read from the store. The grant is removed even when revocation fails, so the
 // client stops using it either way; the error then says why the server did not
 // revoke it, and is [ErrNoRevocationEndpoint] when the server does not support
-// revocation. A grant without tokens, such as one the server already
-// invalidated, is removed with an error saying there was nothing to revoke.
+// revocation. An ID-token-only grant without a refresh token is removed locally
+// without calling the revocation endpoint. A grant without tokens, such as one
+// the server already invalidated, is removed with an error saying there was
+// nothing to revoke.
 func (m *Manager) Revoke(ctx context.Context, g Grant) error {
 	key := g.key()
 	stored, err := m.get(ctx, key)
@@ -717,7 +740,7 @@ func (m *Manager) Revoke(ctx context.Context, g Grant) error {
 	case !errors.Is(err, ErrGrantNotFound):
 		return failure("reading the grant store: %w", err)
 	}
-	revokeErr := m.tokens().Revoke(ctx, &g)
+	revokeErr := m.tokensFor(g.Issuer, g.ClientID).Revoke(ctx, &g)
 	// The grant is removed even when the caller's context ran out during the
 	// revocation, so the wait for the lock is detached from it.
 	unlock, err := m.lock(context.WithoutCancel(ctx))

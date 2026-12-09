@@ -163,17 +163,19 @@ func (m *Manager) signInWithDevice(ctx context.Context, req *Requirement, opts S
 		return nil, err
 	}
 	log.Debug(ctx, "starting the device authorization grant", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
-	da, err := m.tokens().StartDeviceAuthorization(ctx, req.Endpoints, key, choice.OmitResource)
+	tc := m.tokensFor(key.Issuer, key.ClientID)
+	da, err := tc.StartDeviceAuthorization(ctx, req.Endpoints, key, choice.OmitResource)
 	if err != nil {
 		return nil, err
 	}
+	da.UseIDToken = choice.UseIDToken
 	opts.ShowCode(DeviceCode{
 		UserCode:                da.UserCode,
 		VerificationURI:         da.VerificationURI,
 		VerificationURIComplete: da.VerificationURIComplete,
 		ExpiresAt:               da.ExpiresAt,
 	})
-	g, err := m.tokens().PollDeviceAuthorization(ctx, da)
+	g, err := tc.PollDeviceAuthorization(ctx, da)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +215,11 @@ func (m *Manager) BeginSignIn(ctx context.Context, req *Requirement, redirectURI
 		return nil, err
 	}
 	log.Debug(ctx, "starting the authorization code flow", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
-	ar, err := newAuthorizationRequest(req.Endpoints, key, redirectURI, choice.OmitResource)
+	ar, err := newAuthorizationRequestWithOptions(req.Endpoints, key, redirectURI, authRequestOptions{
+		OmitResource: choice.OmitResource,
+		UseIDToken:   choice.UseIDToken,
+		AuthParams:   choice.AuthParams,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +257,7 @@ func checkRedirectPath(path string) error {
 
 // exchange exchanges an authorization code for a grant and stores it.
 func (m *Manager) exchange(ctx context.Context, ar *authorizationRequest, code string) (*Grant, error) {
-	g, err := m.tokens().ExchangeCode(ctx, ar, code)
+	g, err := m.tokensFor(ar.Key.Issuer, ar.Key.ClientID).ExchangeCode(ctx, ar, code)
 	if err != nil {
 		return nil, err
 	}

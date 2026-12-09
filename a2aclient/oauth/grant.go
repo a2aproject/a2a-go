@@ -118,6 +118,9 @@ type Grant struct {
 	// resource indicator (see [Registration.OmitResource]), so it is refreshed
 	// without it too. Resource still names the resource.
 	OmitResource bool `json:"omit_resource,omitempty"`
+	// UseIDToken reports that AccessToken holds an OpenID Connect id_token, so
+	// refreshes extract id_token and its JWT exp claim rather than access_token.
+	UseIDToken bool `json:"use_id_token,omitempty"`
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,
@@ -193,6 +196,23 @@ func (g *Grant) apply(t *tokenResponse, now time.Time) {
 	g.TokenType = t.TokenType
 	g.ExpiresAt = time.Time{}
 	if t.ExpiresIn > 0 {
+		g.ExpiresAt = now.Add(t.ExpiresIn.seconds()).UTC()
+	}
+}
+
+func (g *Grant) applyIDToken(t *tokenResponse, now, expiry time.Time) {
+	g.AccessToken = t.IDToken
+	g.UseIDToken = true
+	if t.RefreshToken != "" {
+		g.RefreshToken = t.RefreshToken
+	}
+	g.Refreshable = g.RefreshToken != ""
+	if t.Scope != "" {
+		g.GrantedScopes = normalizeScopes(strings.Fields(t.Scope))
+	}
+	g.TokenType = "Bearer"
+	g.ExpiresAt = expiry
+	if g.ExpiresAt.IsZero() && t.ExpiresIn > 0 {
 		g.ExpiresAt = now.Add(t.ExpiresIn.seconds()).UTC()
 	}
 }
