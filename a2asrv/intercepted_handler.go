@@ -197,7 +197,8 @@ func (h *InterceptedHandler) interceptRequest(ctx context.Context, callCtx *Call
 			accepted, _ = r.Payload.(*a2a.StreamRequest)
 		}
 	}
-	// Executions read the call context concurrently, so interceptors of a later request get a copy of it.
+	// Executions read the call context concurrently, so interceptors of a later request get a copy of it. The
+	// extensions they activate are added to the call context.
 	reqCallCtx := &CallContext{
 		method:              callCtx.method,
 		svcParams:           callCtx.svcParams,
@@ -207,6 +208,11 @@ func (h *InterceptedHandler) interceptRequest(ctx context.Context, callCtx *Call
 		tenant:              callCtx.tenant,
 	}
 	ctx = context.WithValue(ctx, callContextKeyType{}, reqCallCtx)
+	defer func() {
+		for _, uri := range reqCallCtx.Extensions().ActivatedURIs() {
+			callCtx.Extensions().Activate(&a2a.AgentExtension{URI: uri})
+		}
+	}()
 	for result, err := range wrapCall(h, accept)(ctx, reqCallCtx, Request{Payload: req}) {
 		if err != nil {
 			return true, nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}

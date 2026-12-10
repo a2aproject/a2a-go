@@ -31,16 +31,36 @@ type taskWatcher struct {
 	tid   a2a.TaskID
 	last  a2a.TaskGeneration
 	yield func(a2a.Event, error) bool
+	// first is the snapshot loaded when the watch was registered, so that it doesn't include the events of
+	// executions started after the watch. They are delivered as events.
+	first    *taskstore.StoredTask
+	firstErr error
+}
+
+// newTaskWatcher loads the first snapshot. The reader or the signal used to learn about new events must be created
+// before.
+func newTaskWatcher(ctx context.Context, store taskstore.Store, tid a2a.TaskID, after a2a.TaskGeneration) *taskWatcher {
+	w := &taskWatcher{store: store, tid: tid, last: after}
+	w.first, w.firstErr = store.Get(ctx, tid)
+	return w
 }
 
 // yieldSnapshot yields the stored task if it is newer than the last yielded event. The reader or the signal used
 // to learn about new events must be created before, so that no event is lost between the snapshot and them.
-// It returns false if the watch must stop.
-func (w *taskWatcher) yieldSnapshot(ctx context.Context) bool {
-	stored, err := w.store.Get(ctx, w.tid)
+// The snapshot is not yielded if an item is waiting in next, because the reader of an execution started after the
+// last reader closed delivers all its events. It returns false if the watch must stop.
+func (w *taskWatcher) yieldSnapshot(ctx context.Context, next <-chan watchItem) bool {
+	stored, err := w.first, w.firstErr
+	if stored == nil && err == nil {
+		stored, err = w.store.Get(ctx, w.tid)
+	}
+	w.first = nil
 	if err != nil {
 		w.yield(nil, fmt.Errorf("task snapshot loading failed: %w", err))
 		return false
+	}
+	if len(next) > 0 {
+		return true
 	}
 	task := stored.Task
 	if task.Generation > w.last {
@@ -56,7 +76,7 @@ func (w *taskWatcher) yieldSnapshot(ctx context.Context) bool {
 // the stored task snapshot is yielded first. It returns false if the watch must stop and true if the queue was closed
 // or timed out, because a task can wait for input longer than the inactivity timeout.
 func (w *taskWatcher) yieldQueue(ctx context.Context, queue eventqueue.Reader, snapshot bool) bool {
-	if snapshot && !w.yieldSnapshot(ctx) {
+	if snapshot && !w.yieldSnapshot(ctx, nil) {
 		return false
 	}
 	for {

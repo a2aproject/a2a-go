@@ -159,23 +159,26 @@ func (m *localManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTask
 // it starts. The returned sequence must be iterated to release the registration.
 func (m *localManager) Watch(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) iter.Seq2[a2a.Event, error] {
 	watcher, queue, err := m.addWatcher(ctx, taskID)
+	w := newTaskWatcher(ctx, m.store, taskID, after)
 	return func(yield func(a2a.Event, error) bool) {
 		defer m.removeWatcher(ctx, taskID, watcher)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		w := &taskWatcher{store: m.store, tid: taskID, last: after, yield: yield}
+		w.yield = yield
 		snapshot := true
 		for {
+			var next <-chan watchItem
 			if queue != nil {
 				ok := w.yieldQueue(ctx, queue, snapshot)
 				closeWatchQueue(ctx, queue)
 				if !ok {
 					return
 				}
+				next = watcher.next
 			}
-			if !w.yieldSnapshot(ctx) {
+			if !w.yieldSnapshot(ctx, next) {
 				return
 			}
 			select {

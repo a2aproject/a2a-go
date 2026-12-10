@@ -175,8 +175,9 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 // timeout, and is then replaced. The returned sequence must be iterated to close the reader.
 func (m *distributedManager) Watch(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) iter.Seq2[a2a.Event, error] {
 	queue, err := m.queueManager.CreateReader(ctx, taskID)
+	w := newTaskWatcher(ctx, m.taskStore, taskID, after)
 	return func(yield func(a2a.Event, error) bool) {
-		w := &taskWatcher{store: m.taskStore, tid: taskID, last: after, yield: yield}
+		w.yield = yield
 		for {
 			if err != nil {
 				yield(nil, fmt.Errorf("failed to get event queue: %w", err))

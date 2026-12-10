@@ -54,6 +54,7 @@ type liveSession struct {
 	h          *defaultRequestHandler
 	yield      func(a2a.Event, error) bool
 	taskID     a2a.TaskID
+	tenant     string
 	state      a2a.TaskState
 	busy       bool // a request was accepted and the agent has not reported a status since
 	config     *a2a.SendMessageConfig
@@ -173,6 +174,7 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) (<-chan 
 	if err := validateStreamRequest(req); err != nil {
 		return nil, err
 	}
+	s.tenant = req.Tenant
 	if req.Subscribe != nil {
 		if req.Subscribe.ID == "" {
 			return nil, fmt.Errorf("missing TaskID: %w", a2a.ErrInvalidParams)
@@ -184,6 +186,7 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) (<-chan 
 	if err != nil {
 		return nil, err
 	}
+	taskexec.SkipActiveSnapshot(execution) // the snapshot can include the request, and is ignored anyway
 	s.taskID, s.busy, s.config = execution.TaskID(), true, req.Request.Config
 	return s.pump(ctx, execution, req.Request), nil
 }
@@ -331,6 +334,9 @@ func (s *liveSession) handle(ctx context.Context, item uplinkItem) bool {
 	}
 	if req.Subscribe != nil {
 		return s.yield(s.reject(req, fmt.Errorf("subscribe is only valid as the first request: %w", a2a.ErrInvalidParams)), nil)
+	}
+	if req.Tenant != "" && req.Tenant != s.tenant {
+		return s.yield(s.reject(req, fmt.Errorf("the stream is bound to tenant %q: %w", s.tenant, a2a.ErrInvalidParams)), nil)
 	}
 	sendReq := req.Request
 	if msg := sendReq.Message; msg != nil && msg.TaskID != s.taskID {
