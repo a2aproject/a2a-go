@@ -334,7 +334,7 @@ func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2
 	ctx, cancel := context.WithTimeout(ctx, h.longPollTimeout)
 	defer cancel()
 
-	sub, err := h.execManager.Resubscribe(ctx, taskID)
+	sub, err := h.execManager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: taskID})
 	if err != nil {
 		log.Debug(ctx, "long-poll resubscribe failed", "error", err)
 		return
@@ -441,7 +441,14 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 			return
 		}
 
-		subscription, err := h.execManager.Resubscribe(ctx, req.ID)
+		subReq := req
+		if req.LastSeenGeneration != nil && !callerSupports11(ctx) {
+			cp := *req
+			cp.LastSeenGeneration = nil
+			subReq = &cp
+		}
+
+		subscription, err := h.execManager.Resubscribe(ctx, subReq)
 		if err != nil {
 			storedTask, getErr := h.taskStore.Get(ctx, req.ID)
 			if getErr != nil || storedTask == nil {

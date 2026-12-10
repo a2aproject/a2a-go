@@ -38,6 +38,7 @@ func TestRemoteSubscription_Events(t *testing.T) {
 		snapshotVersion   taskstore.TaskVersion
 		cancel            bool
 		cancelFromVersion taskstore.TaskVersion
+		lastSeen          *a2a.TaskGeneration
 		events            []a2a.Event
 		eventVersions     []taskstore.TaskVersion
 		wantEvents        []a2a.Event
@@ -137,6 +138,28 @@ func TestRemoteSubscription_Events(t *testing.T) {
 			wantEvents: []a2a.Event{&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}},
 		},
 		{
+			name:            "snapshot at last seen generation is skipped",
+			snapshot:        &a2a.Task{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			snapshotVersion: taskstore.TaskVersion(2),
+			lastSeen:        new(a2a.TaskGeneration(2)),
+			events: []a2a.Event{
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+			},
+			eventVersions: []taskstore.TaskVersion{taskstore.TaskVersion(2), taskstore.TaskVersion(3)},
+			wantEvents:    []a2a.Event{&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}},
+		},
+		{
+			name:     "snapshot without generation is emitted",
+			snapshot: &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			lastSeen: new(a2a.TaskGeneration(0)),
+			events:   []a2a.Event{&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}},
+			wantEvents: []a2a.Event{
+				&a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+			},
+		},
+		{
 			name:     "user message from history update is skipped",
 			snapshot: &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
 			events: []a2a.Event{
@@ -218,6 +241,7 @@ func TestRemoteSubscription_Events(t *testing.T) {
 			if tc.cancel {
 				sub = newRemoteCancelSubscription(queue, store, tid, tc.cancelFromVersion)
 			}
+			sub.lastSeenGen = tc.lastSeen
 			var gotEvents []a2a.Event
 			var gotErr error
 			for event, err := range sub.Events(t.Context()) {

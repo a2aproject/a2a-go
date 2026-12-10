@@ -72,7 +72,7 @@ func TestClusterFrontend_GetExecution(t *testing.T) {
 				WorkQueue:    testutil.NewTestWorkQueue(),
 			})
 
-			_, err := frontend.Resubscribe(t.Context(), tc.taskID)
+			_, err := frontend.Resubscribe(t.Context(), &a2a.SubscribeToTaskRequest{ID: tc.taskID})
 			if err != nil && tc.wantSuccess {
 				t.Errorf("GetExecution() error = %v, want %v", err, tc.wantSuccess)
 			}
@@ -286,7 +286,7 @@ func TestClusterFrontend_SummaryReads(t *testing.T) {
 		{
 			name: "Resubscribe",
 			call: func(ctx context.Context, m Manager) error {
-				_, err := m.Resubscribe(ctx, taskSeed.ID)
+				_, err := m.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: taskSeed.ID})
 				return err
 			},
 		},

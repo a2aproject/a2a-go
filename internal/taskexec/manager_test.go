@@ -525,7 +525,7 @@ func TestManager_FanOutExecutionEvents(t *testing.T) {
 			for consumerI := range consumerCount {
 				go func() {
 					defer waitStopped.Done()
-					sub, err := manager.Resubscribe(t.Context(), subscription.TaskID())
+					sub, err := manager.Resubscribe(t.Context(), &a2a.SubscribeToTaskRequest{ID: subscription.TaskID()})
 					if err != nil {
 						t.Errorf("manager.Resubscribe() error = %v", err)
 						return
@@ -566,6 +566,63 @@ func TestManager_FanOutExecutionEvents(t *testing.T) {
 
 			waitStopped.Wait()
 		})
+	}
+}
+
+func TestManager_ResubscribeWithLastSeenGeneration(t *testing.T) {
+	tests := []struct {
+		name         string
+		lastSeen     a2a.TaskGeneration
+		state        a2a.TaskState
+		wantSnapshot bool
+		wantFinal    bool
+	}{
+		{name: "matching", lastSeen: 2, state: a2a.TaskStateWorking, wantFinal: true},
+		{name: "stale", lastSeen: 1, state: a2a.TaskStateWorking, wantSnapshot: true, wantFinal: true},
+		{name: "matching terminal", lastSeen: 2, state: a2a.TaskStateCompleted, wantSnapshot: true},
+	}
+	for _, clusterMode := range []clusterMode{false, true} {
+		for _, tc := range tests {
+			t.Run(clusterMode.newTestName(tc.name), func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+
+				executor := newExecutor()
+				manager, taskStore := clusterMode.newStaticManager(executor, nil)
+				subscription, err := manager.Execute(ctx, clusterMode.newTestSendMessageRequest())
+				if err != nil {
+					t.Fatalf("manager.Execute() error = %v", err)
+				}
+				snapshot := &a2a.Task{ID: subscription.TaskID(), Generation: 2, Status: a2a.TaskStatus{State: tc.state}}
+				_ = taskStore.WithTasks(t, snapshot)
+				_, _ = consumeEvents(t, subscription)
+				<-executor.executeCalled
+
+				resubscription, err := manager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: subscription.TaskID(), LastSeenGeneration: &tc.lastSeen})
+				if err != nil {
+					t.Fatalf("manager.Resubscribe() error = %v", err)
+				}
+				gotEvents, gotErr := consumeEvents(t, resubscription)
+
+				final := &a2a.Task{ID: subscription.TaskID(), Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}
+				executor.nextEventTerminal = true
+				executor.mustWrite(t, final)
+
+				var want []a2a.Event
+				if tc.wantSnapshot {
+					want = append(want, snapshot)
+				}
+				if tc.wantFinal {
+					want = append(want, final)
+				}
+				if diff := cmp.Diff(want, <-gotEvents); diff != "" {
+					t.Fatalf("resubscription.Events() wrong result (-want +got) diff = %s", diff)
+				}
+				if err := <-gotErr; err != nil {
+					t.Fatalf("resubscription.Events() error = %v, want nil", err)
+				}
+			})
+		}
 	}
 }
 
@@ -958,7 +1015,7 @@ func TestManager_GetExecution(t *testing.T) {
 	}
 
 	tid := subscription.TaskID()
-	if _, err := manager.Resubscribe(ctx, tid); err != nil {
+	if _, err := manager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: tid}); err != nil {
 		t.Fatalf("manager.Resubscribe() to active execution failed: %v", err)
 	}
 
@@ -966,7 +1023,7 @@ func TestManager_GetExecution(t *testing.T) {
 	executor.mustWrite(t, &a2a.Task{ID: tid})
 	<-executionResult
 
-	if _, err := manager.Resubscribe(ctx, tid); err == nil {
+	if _, err := manager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: tid}); err == nil {
 		t.Fatal("manager.Resubscribe() succeeded for finished execution, want error")
 	}
 }

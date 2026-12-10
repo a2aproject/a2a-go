@@ -71,6 +71,8 @@ There are two subscription types:
 
 **`remoteSubscription`** (used by `distributedManager`): similar but always starts with a task snapshot from the store and has **no promise fallback** since the execution may be on a different node. It stops on `IsFinal` (`IsTerminal` or `INPUT_REQUIRED`), because it can't observe a remote agent returning. On queue read errors, it returns the error directly.
 
+Resubscribe subscriptions (both types) don't emit a non-terminal snapshot whose non-zero generation equals `SubscribeToTaskRequest.LastSeenGeneration`; its version is still used for dedup.
+
 `GetTask` with `CurrentGeneration` long-polls through `Resubscribe`: it stops at the first event with a newer generation (or on timeout) and reloads the task from the store. In local mode a task without an active execution returns immediately.
 
 ## Local Mode
@@ -256,7 +258,7 @@ The event flow through the pipeline is identical to local mode. The difference i
 3. Creates a cancel `remoteSubscription` (`newRemoteCancelSubscription`) and iterates events until it finds a final event. The subscription emits the task snapshot only if it is terminal, and skips events not newer than the version loaded in step 1. A non-terminal snapshot is not emitted, because `IsFinal` treats `INPUT_REQUIRED` as final and the snapshot would be returned as a cancelation refusal.
 4. Returns the terminal task, or on error falls back to loading the latest task from the store.
 
-The version used for filtering is loaded before the cancel request is written, because a fast worker may persist a refusal before the subscription loads its snapshot. Execute and Resubscribe subscriptions still emit the snapshot first.
+The version used for filtering is loaded before the cancel request is written, because a fast worker may persist a refusal before the subscription loads its snapshot. Execute subscriptions still emit the snapshot first.
 
 Unlike `localManager`, there is no in-process coalescing of duplicate cancels, no check for active executions, and no promise-based result sharing. The work queue and OCC handle coordination.
 

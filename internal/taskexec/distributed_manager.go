@@ -70,15 +70,17 @@ func NewDistributedManager(cfg DistributedManagerConfig) Manager {
 	return frontend
 }
 
-func (m *distributedManager) Resubscribe(ctx context.Context, taskID a2a.TaskID) (Subscription, error) {
-	if _, err := taskstore.GetView(ctx, m.taskStore, taskID, a2a.TaskViewSummary); err != nil {
+func (m *distributedManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTaskRequest) (Subscription, error) {
+	if _, err := taskstore.GetView(ctx, m.taskStore, req.ID, a2a.TaskViewSummary); err != nil {
 		return nil, a2a.ErrTaskNotFound
 	}
-	queue, err := m.queueManager.CreateReader(ctx, taskID)
+	queue, err := m.queueManager.CreateReader(ctx, req.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get event queue: %w", err)
 	}
-	return newRemoteSubscription(queue, m.taskStore, taskID), nil
+	subscription := newRemoteSubscription(queue, m.taskStore, req.ID)
+	subscription.lastSeenGen = req.LastSeenGeneration
+	return subscription, nil
 }
 
 func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
