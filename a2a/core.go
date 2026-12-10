@@ -94,6 +94,7 @@ func (*Task) isEvent()                    {}
 func (*TaskStatusUpdateEvent) isEvent()   {}
 func (*TaskArtifactUpdateEvent) isEvent() {}
 func (*TaskMessageUpdateEvent) isEvent()  {}
+func (*StreamError) isEvent()             {}
 
 // StreamResponse is a wrapper around Event that can be sent over a streaming connection.
 // with a single field matching the event type name.
@@ -103,6 +104,7 @@ type StreamResponse struct {
 }
 
 type event struct {
+	// TODO(polchernikova): add the "error" case for StreamError with the JSON-RPC and REST live bindings (blocked on A2A#2415).
 	Message        *Message                 `json:"message,omitempty"`
 	Task           *Task                    `json:"task,omitempty"`
 	StatusUpdate   *TaskStatusUpdateEvent   `json:"statusUpdate,omitempty"`
@@ -789,6 +791,52 @@ func (e *TaskMessageUpdateEvent) TaskInfo() TaskInfo {
 	return TaskInfo{TaskID: e.TaskID, ContextID: e.ContextID}
 }
 
+var _ Event = (*StreamError)(nil)
+
+// StreamError is a non-fatal rejection of a single client request on a live stream. It does not change the task
+// and is delivered only to the caller which sent the rejected request.
+type StreamError struct {
+	// TaskID is the ID of the task the rejected request applied to, if known.
+	TaskID TaskID
+
+	// Err identifies the rejection reason, e.g. [ErrInvalidParams] or [ErrUnavailable].
+	// It is sent as the status code of the equivalent unary operation, e.g. "INVALID_ARGUMENT".
+	Err error
+
+	// Message is a human-readable description of the rejection.
+	Message string
+
+	// ReferenceID is the ID of the rejected message or artifact.
+	ReferenceID string
+
+	// Metadata is an optional metadata for extensions.
+	Metadata map[string]any
+}
+
+// NewStreamError creates a StreamError which rejects the request referenced by referenceID with err.
+func NewStreamError(taskID TaskID, referenceID string, err error) *StreamError {
+	var msg string
+	if err != nil {
+		msg = err.Error()
+	}
+	return &StreamError{TaskID: taskID, Err: err, Message: msg, ReferenceID: referenceID}
+}
+
+// Meta implements MetadataCarrier.
+func (e *StreamError) Meta() map[string]any {
+	return e.Metadata
+}
+
+// SetMeta implements MetadataCarrier.
+func (e *StreamError) SetMeta(k string, v any) {
+	setMeta(&e.Metadata, k, v)
+}
+
+// TaskInfo implements TaskInfoProvider.
+func (e *StreamError) TaskInfo() TaskInfo {
+	return TaskInfo{TaskID: e.TaskID}
+}
+
 // ContentParts is an array of content parts that form the message body or an artifact.
 type ContentParts []*Part
 
@@ -1188,6 +1236,28 @@ type SubscribeToTaskRequest struct {
 
 	// LastSeenGeneration is a hint to resume streaming after this generation.
 	LastSeenGeneration *TaskGeneration `json:"lastSeenGeneration,omitempty" yaml:"lastSeenGeneration,omitempty" mapstructure:"lastSeenGeneration,omitempty"`
+}
+
+// StreamRequest is a client request on a live stream. Exactly one of Request and Subscribe must be set.
+type StreamRequest struct {
+	// Tenant is an optional ID of the agent owner.
+	Tenant string `json:"tenant,omitempty" yaml:"tenant,omitempty" mapstructure:"tenant,omitempty"`
+
+	// Request sends input to the task. It opens the stream if it is the first request.
+	Request *SendMessageRequest `json:"request,omitempty" yaml:"request,omitempty" mapstructure:"request,omitempty"`
+
+	// Subscribe attaches the stream to an existing task. It is only valid as the first request.
+	Subscribe *SubscribeToTaskRequest `json:"subscribe,omitempty" yaml:"subscribe,omitempty" mapstructure:"subscribe,omitempty"`
+}
+
+// NewLiveMessage creates a StreamRequest which sends the message.
+func NewLiveMessage(msg *Message) *StreamRequest {
+	return &StreamRequest{Request: &SendMessageRequest{Message: msg}}
+}
+
+// NewLiveSubscribe creates a StreamRequest which attaches the stream to the task.
+func NewLiveSubscribe(taskID TaskID) *StreamRequest {
+	return &StreamRequest{Subscribe: &SubscribeToTaskRequest{ID: taskID}}
 }
 
 func jsonKeys(data []byte) []string {

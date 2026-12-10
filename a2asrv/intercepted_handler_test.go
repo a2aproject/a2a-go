@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
@@ -696,6 +697,7 @@ func TestInterceptedHandler_AdaptsResultsToClientVersion(t *testing.T) {
 			&a2a.TaskStatusUpdateEvent{TaskID: "task", ContextID: "ctx", Status: status, Generation: 4, Timestamp: ts},
 			&a2a.TaskArtifactUpdateEvent{TaskID: "task", ContextID: "ctx", Artifact: &a2a.Artifact{ID: "art", StartGeneration: 5, UpdatedAt: ts}, Generation: 5},
 			&a2a.TaskMessageUpdateEvent{TaskID: "task", ContextID: "ctx", Message: msg, Generation: 6, Timestamp: ts},
+			a2a.NewStreamError("task", msg.ID, a2a.ErrUnavailable),
 		}
 	}
 	hiddenTask := &a2a.Task{ID: "task", ContextID: "ctx", Status: status, History: []*a2a.Message{msg}, Artifacts: []*a2a.Artifact{{ID: "art"}}}
@@ -765,14 +767,14 @@ func TestInterceptedHandler_AdaptsResultsToClientVersion(t *testing.T) {
 				}
 				gotEvents = append(gotEvents, event)
 			}
-			if diff := cmp.Diff(tc.wantEvents, gotEvents); diff != "" {
+			if diff := cmp.Diff(tc.wantEvents, gotEvents, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("handler.SendStreamingMessage() wrong result (-want +got) diff = %s", diff)
 			}
 
 			if diff := cmp.Diff(newTask(), task); diff != "" {
 				t.Fatalf("handler.GetTask() modified the handler result (-want +got) diff = %s", diff)
 			}
-			if diff := cmp.Diff(newEvents(), events); diff != "" {
+			if diff := cmp.Diff(newEvents(), events, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("handler.SendStreamingMessage() modified the handler events (-want +got) diff = %s", diff)
 			}
 		})

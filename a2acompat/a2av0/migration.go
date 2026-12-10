@@ -85,7 +85,8 @@ func (s *srvInterceptorAdapter) Before(ctx context.Context, callCtx *a2asrv.Call
 }
 
 func (s *srvInterceptorAdapter) After(ctx context.Context, callCtx *a2asrv.CallContext, resp *a2asrv.Response) error {
-	if _, ok := resp.Payload.(*a2a.TaskMessageUpdateEvent); ok {
+	switch resp.Payload.(type) {
+	case *a2a.TaskMessageUpdateEvent, *a2a.StreamError:
 		return nil // no legacy equivalent
 	}
 	_, legacyCallCtx := toLegacyCallContext(ctx, callCtx)
@@ -146,7 +147,8 @@ func (s *clientInterceptorAdapter) Before(ctx context.Context, req *a2aclient.Re
 }
 
 func (s *clientInterceptorAdapter) After(ctx context.Context, resp *a2aclient.Response) error {
-	if _, ok := resp.Payload.(*a2a.TaskMessageUpdateEvent); ok {
+	switch resp.Payload.(type) {
+	case *a2a.TaskMessageUpdateEvent, *a2a.StreamError:
 		return nil // no legacy equivalent
 	}
 	legacyResp, err := toLegacyClientResponse(resp)

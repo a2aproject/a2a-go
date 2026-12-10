@@ -233,6 +233,7 @@ var errorMappings = []struct {
 	{a2a.ErrUnauthenticated, http.StatusUnauthorized, "UNAUTHENTICATED"},
 	{a2a.ErrUnauthorized, http.StatusForbidden, "PERMISSION_DENIED"},
 	{a2a.ErrTaskGenerationMismatch, http.StatusConflict, "ABORTED"},
+	{a2a.ErrUnavailable, http.StatusServiceUnavailable, "UNAVAILABLE"},
 
 	{context.Canceled, 499, "CANCELLED"},
 	{context.DeadlineExceeded, http.StatusGatewayTimeout, "DEADLINE_EXCEEDED"},

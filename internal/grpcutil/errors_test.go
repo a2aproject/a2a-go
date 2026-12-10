@@ -248,6 +248,11 @@ func TestGRPCErrorRoundTrip(t *testing.T) {
 			wantCode:   codes.Aborted,
 		},
 		{
+			name:       "Unavailable",
+			inputError: a2a.NewError(a2a.ErrUnavailable, "unavailable"),
+			wantCode:   codes.Unavailable,
+		},
+		{
 			name:       "InternalError",
 			inputError: a2a.NewError(a2a.ErrInternalError, "internal error"),
 			wantCode:   codes.Internal,
@@ -402,6 +407,11 @@ func TestFromGRPCErrorEdgeCases(t *testing.T) {
 			name: "Unknown code -> ErrInternalError",
 			err:  status.Error(codes.Unknown, "unknown"),
 			want: a2a.NewError(a2a.ErrInternalError, "unknown"),
+		},
+		{
+			name: "Unavailable code without reason -> ErrInternalError",
+			err:  status.Error(codes.Unavailable, "conn lost"),
+			want: a2a.NewError(a2a.ErrInternalError, "conn lost"),
 		},
 	}
 

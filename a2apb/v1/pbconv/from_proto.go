@@ -21,6 +21,9 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2apb/v1"
+	"github.com/a2aproject/a2a-go/v2/internal/grpcutil"
+	rpccode "google.golang.org/genproto/googleapis/rpc/code"
+	"google.golang.org/grpc/codes"
 	structpb "google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -421,12 +424,44 @@ func FromProtoStreamResponse(resp *a2apb.StreamResponse) (a2a.Event, error) {
 			Generation: a2a.TaskGeneration(p.MessageUpdate.GetGeneration()),
 			Timestamp:  fromProtoTimestamp(p.MessageUpdate.GetTimestamp()),
 		}, nil
+	case *a2apb.StreamResponse_Error:
+		return &a2a.StreamError{
+			TaskID:      a2a.TaskID(p.Error.GetTaskId()),
+			Err:         grpcutil.ErrorFromCode(codes.Code(rpccode.Code_value[p.Error.GetCode()])),
+			Message:     p.Error.GetMessage(),
+			ReferenceID: p.Error.GetReferenceId(),
+			Metadata:    fromProtoMap(p.Error.GetMetadata()),
+		}, nil
 	default:
 		if resp.Payload == nil && len(resp.ProtoReflect().GetUnknown()) == 0 {
 			return nil, fmt.Errorf("stream response has no payload")
 		}
 		return nil, fmt.Errorf("%w: %T", ErrUnsupportedStreamResponse, resp.Payload)
 	}
+}
+
+// FromProtoStreamRequest converts a [a2apb.StreamRequest] to a [a2a.StreamRequest].
+// Neither payload is set if the request has none or has one this version doesn't know.
+func FromProtoStreamRequest(req *a2apb.StreamRequest) (*a2a.StreamRequest, error) {
+	if req == nil {
+		return nil, nil
+	}
+	result := &a2a.StreamRequest{Tenant: req.GetTenant()}
+	switch p := req.Payload.(type) {
+	case *a2apb.StreamRequest_Request:
+		sendReq, err := FromProtoSendMessageRequest(p.Request)
+		if err != nil {
+			return nil, err
+		}
+		result.Request = sendReq
+	case *a2apb.StreamRequest_Subscribe:
+		subReq, err := FromProtoSubscribeToTaskRequest(p.Subscribe)
+		if err != nil {
+			return nil, err
+		}
+		result.Subscribe = subReq
+	}
+	return result, nil
 }
 
 func fromProtoMessages(pMsgs []*a2apb.Message) ([]*a2a.Message, error) {

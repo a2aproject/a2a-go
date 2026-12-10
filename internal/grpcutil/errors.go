@@ -47,6 +47,7 @@ var errorMappings = []struct {
 	{codes.Unauthenticated, a2a.ErrUnauthenticated},
 	{codes.PermissionDenied, a2a.ErrUnauthorized},
 	{codes.Aborted, a2a.ErrTaskGenerationMismatch},
+	{codes.Unavailable, a2a.ErrUnavailable},
 	{codes.Canceled, context.Canceled},
 	{codes.DeadlineExceeded, context.DeadlineExceeded},
 
@@ -63,6 +64,26 @@ var errorMappings = []struct {
 	{codes.FailedPrecondition, a2a.ErrVersionNotSupported},
 	{codes.InvalidArgument, a2a.ErrParseError},
 	{codes.Internal, a2a.ErrServerError},
+}
+
+// CodeFromError returns the gRPC code of the first mapping err matches, or codes.Internal.
+func CodeFromError(err error) codes.Code {
+	for _, mapping := range errorMappings {
+		if errors.Is(err, mapping.err) {
+			return mapping.code
+		}
+	}
+	return codes.Internal
+}
+
+// ErrorFromCode returns the a2a error of the first mapping with the code, or a2a.ErrInternalError.
+func ErrorFromCode(code codes.Code) error {
+	for _, mapping := range errorMappings {
+		if mapping.code == code {
+			return mapping.err
+		}
+	}
+	return a2a.ErrInternalError
 }
 
 // ToGRPCError translates a2a errors into gRPC status errors.
@@ -218,13 +239,8 @@ func FromGRPCError(err error) error {
 				break
 			}
 		}
-	} else {
-		for _, mapping := range errorMappings {
-			if s.Code() == mapping.code {
-				baseErr = mapping.err
-				break
-			}
-		}
+	} else if s.Code() != codes.Unavailable { // UNAVAILABLE without an A2A reason comes from the gRPC runtime, e.g. a lost connection.
+		baseErr = ErrorFromCode(s.Code())
 	}
 
 	errOut := a2a.NewError(baseErr, s.Message())
