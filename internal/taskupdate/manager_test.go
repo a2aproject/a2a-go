@@ -691,12 +691,11 @@ func TestManager_PartialMaterializer_TerminalStateUpdateNotAllowed(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			task := newSubmittedTask()
-			store := testutil.NewTestTaskStore()
-			m, err := NewManager(store, task.TaskInfo(), nil, nil, taskstore.NewNoOpUpdateMaterializer())
+			store := testutil.NewTestTaskStore().WithTasks(t, task)
+			m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, taskstore.NewNoOpUpdateMaterializer())
 			if err != nil {
 				t.Fatalf("NewManager() error = %v", err)
 			}
-			mustProcess(t, m, task)
 			mustProcess(t, m, tc.terminalEvent(task))
 
 			_, _, err = m.Process(t.Context(), a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
@@ -1215,10 +1214,14 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 				t.Fatalf("m.Process() wrong Artifacts (-want +got) diff = %s", diff)
 			}
 
+			followUp, err := NewManager(tc.store, task.TaskInfo(), tc.store.MustGet(t, task.ID), nil, tc.materializer)
+			if err != nil {
+				t.Fatalf("NewManager() error = %v", err)
+			}
 			replacement := *task
 			replacement.Status = a2a.TaskStatus{State: a2a.TaskStateCompleted}
 			replacement.Timeline = nil
-			emitted, _, err := m.Process(t.Context(), &replacement)
+			emitted, _, err := followUp.Process(t.Context(), &replacement)
 			if err != nil {
 				t.Fatalf("m.Process() error = %v, want nil", err)
 			}
@@ -1234,6 +1237,88 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 			}
 			if diff := cmp.Diff(createdTask.CreatedAt, got.CreatedAt); diff != "" {
 				t.Fatalf("store.Get() CreatedAt changed (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestManager_AppendMessage(t *testing.T) {
+	testCases := []struct {
+		name    string
+		godebug string
+	}{
+		{name: "message update event"},
+		{name: "message for nomessageupdateevent=1", godebug: "nomessageupdateevent=1"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("A2AGODEBUG", tc.godebug)
+			task := newSubmittedTask()
+			task.Generation, task.UpdatedAt = 1, &a2a.Timestamp{Time: time.Now().Add(time.Hour).UTC()}
+			m, store := newUpdaterWithStoredTask(t, task)
+			var gotStoreEvent a2a.Event
+			store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+				gotStoreEvent = req.Event
+				return store.InMemory.Update(ctx, req)
+			}
+			msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("hi"))
+
+			emitted, _, err := m.AppendMessage(t.Context(), msg)
+			if err != nil {
+				t.Fatalf("m.AppendMessage() error = %v, want nil", err)
+			}
+
+			wantEvent := &a2a.TaskMessageUpdateEvent{TaskID: task.ID, ContextID: task.ContextID, Message: msg, Generation: 2, Timestamp: task.UpdatedAt}
+			if diff := cmp.Diff(wantEvent, emitted); diff != "" {
+				t.Fatalf("m.AppendMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			var wantStoreEvent a2a.Event = wantEvent
+			if tc.godebug != "" {
+				wantStoreEvent = msg
+			}
+			if diff := cmp.Diff(wantStoreEvent, gotStoreEvent); diff != "" {
+				t.Fatalf("store.Update() wrong event (-want +got) diff = %s", diff)
+			}
+			want := *task
+			want.History = []*a2a.Message{msg}
+			want.Generation = 2
+			want.Timeline = []*a2a.TimelineEntry{{Message: msg, Generation: 2, Timestamp: task.UpdatedAt}}
+			if diff := cmp.Diff(&want, store.MustGet(t, task.ID).Task); diff != "" {
+				t.Fatalf("store.Get() wrong task (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestManager_MidStreamTask(t *testing.T) {
+	testCases := []struct {
+		name    string
+		godebug string
+		first   bool
+		state   a2a.TaskState
+		wantErr error
+	}{
+		{name: "first event", first: true},
+		{name: "after first event", wantErr: a2a.ErrInvalidAgentResponse},
+		{name: "canceled task after first event", state: a2a.TaskStateCanceled},
+		{name: "after first event for midstreamtask=1", godebug: "midstreamtask=1"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("A2AGODEBUG", tc.godebug)
+			task := newSubmittedTask()
+			m, _ := newUpdaterWithStoredTask(t, task)
+			if !tc.first {
+				mustProcess(t, m, a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil))
+			}
+
+			next := *task
+			if tc.state != "" {
+				next.Status.State = tc.state
+			}
+			_, _, err := m.Process(t.Context(), &next)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("m.Process() error = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}

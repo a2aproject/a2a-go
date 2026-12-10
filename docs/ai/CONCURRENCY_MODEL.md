@@ -30,10 +30,10 @@ The central design pattern is **producer-consumer**: the agent produces events, 
 
 The `factory` struct creates matched pairs of producers and consumers:
 
-- **`CreateExecutor`** (line 139): loads or creates a task from the store, appends the user message to history, and returns an `executor` + `processor` pair.
+- **`CreateExecutor`** (line 139): loads or creates a task from the store, appends the user message to an existing task through `taskupdate.Manager.AppendMessage` (stored as a `TaskMessageUpdateEvent`; the executor writes that event to the pipe first and the processor only broadcasts it; a concurrent cancel that writes to the pipe before `Execute` starts can precede it, so it may come after later generations or be dropped), and returns an `executor` + `processor` pair.
 - **`CreateCanceler`** (line 252): loads the task from the store, validates it's in a cancelable state, and returns a `canceler` + `processor` pair.
 
-Both methods load the task from the store at creation time. The version number at load time becomes the baseline for optimistic concurrency control (OCC).
+Both methods load the task from the store at creation time. The version number at load time (for a follow-up message, the version after storing it) becomes the baseline for optimistic concurrency control (OCC).
 
 The factory is used identically by both local and distributed modes.
 

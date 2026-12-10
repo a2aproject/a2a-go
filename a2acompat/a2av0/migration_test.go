@@ -25,6 +25,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
@@ -486,5 +487,43 @@ func TestServerInterceptor_ListTaskPushConfigsError(t *testing.T) {
 	}
 	if resp != nil {
 		t.Fatalf("ListTaskPushConfigs() = %v, want nil", resp)
+	}
+}
+
+func TestInterceptors_SkipMessageUpdateEvent(t *testing.T) {
+	t.Parallel()
+	event := a2a.NewMessageUpdateEvent(a2a.TaskInfo{TaskID: "t1", ContextID: "c1"}, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")))
+
+	if err := NewServerInterceptor(legacysrv.PassthroughCallInterceptor{}).After(t.Context(), nil, &a2asrv.Response{Payload: event}); err != nil {
+		t.Fatalf("serverInterceptor.After() error = %v, want nil", err)
+	}
+	if err := NewClientInterceptor(legacyclient.PassthroughInterceptor{}).After(t.Context(), &a2aclient.Response{Payload: event}); err != nil {
+		t.Fatalf("clientInterceptor.After() error = %v, want nil", err)
+	}
+}
+
+type eventRecordingTaskStore struct {
+	legacysrv.TaskStore
+	event a2alegacy.Event
+}
+
+func (s *eventRecordingTaskStore) Save(ctx context.Context, task *a2alegacy.Task, event a2alegacy.Event, prev *a2alegacy.Task, prevVersion a2alegacy.TaskVersion) (a2alegacy.TaskVersion, error) {
+	s.event = event
+	return prevVersion + 1, nil
+}
+
+func TestTaskStore_UpdateWithMessageUpdateEvent(t *testing.T) {
+	t.Parallel()
+	legacyStore := &eventRecordingTaskStore{}
+	task := &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("hi"))
+
+	req := &taskstore.UpdateRequest{Task: task, Event: a2a.NewMessageUpdateEvent(task, msg), PrevTask: task, PrevVersion: 1}
+	if _, err := NewTaskStore(legacyStore).Update(t.Context(), req); err != nil {
+		t.Fatalf("store.Update() error = %v, want nil", err)
+	}
+
+	if diff := cmp.Diff(a2alegacy.Event(FromV1Message(msg)), legacyStore.event); diff != "" {
+		t.Fatalf("legacyStore.Save() wrong event (-want +got) diff = %s", diff)
 	}
 }

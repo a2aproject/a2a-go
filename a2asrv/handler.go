@@ -217,6 +217,7 @@ type ClusterConfig struct {
 }
 
 // WithClusterMode is an experimental feature where work queue is used to distribute tasks across multiple instances.
+// Rolling upgrades from earlier SDK versions need A2AGODEBUG=nomessageupdateevent=1 (see [taskstore.UpdateRequest.Event]).
 func WithClusterMode(config ClusterConfig) RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
 		h.workQueue = config.WorkQueue
@@ -587,8 +588,11 @@ func (h *defaultRequestHandler) CreateTaskPushConfig(ctx context.Context, req *a
 func adaptToPushVersion(next push.DeliveryHandler) push.DeliveryHandler {
 	return func(ctx context.Context, d *push.Delivery) (*push.DeliveryResult, error) {
 		event, ok := compat.ToVersion(d.Event, d.Config.ProtocolVersion)
+		if !ok {
+			return &push.DeliveryResult{}, nil
+		}
 		converted := *d
-		converted.Event, converted.Skip = event, d.Skip || !ok
+		converted.Event = event
 		return next(ctx, &converted)
 	}
 }
@@ -634,9 +638,10 @@ func (h *defaultRequestHandler) GetExtendedAgentCard(ctx context.Context, req *a
 }
 
 func shouldInterruptNonStreaming(req *a2a.SendMessageRequest, event a2a.Event) (a2a.TaskID, bool) {
-	// ReturnImmediately clients receive a result on the first task event
+	// ReturnImmediately clients receive a result on the first task event produced by the agent
 	if req.Config != nil && req.Config.ReturnImmediately {
-		if _, ok := event.(*a2a.Message); ok {
+		switch event.(type) {
+		case *a2a.Message, *a2a.TaskMessageUpdateEvent:
 			return "", false
 		}
 		taskInfo := event.TaskInfo()

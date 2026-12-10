@@ -59,6 +59,12 @@ func TestApplyUpdate(t *testing.T) {
 			wantErrContain: "only user messages can be applied",
 		},
 		{
+			name:           "agent message update cannot be applied",
+			base:           newTask(tip, a2a.TaskStateWorking),
+			event:          a2a.NewMessageUpdateEvent(tip, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("hi"))),
+			wantErrContain: "only user messages can be applied",
+		},
+		{
 			name:           "completed task rejects messages",
 			base:           newTask(tip, a2a.TaskStateCompleted),
 			event:          a2a.NewMessageForTask(a2a.MessageRoleUser, tip, a2a.NewTextPart("hi")),
@@ -454,6 +460,16 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 			want: func(task *a2a.Task) *a2a.Task {
 				task.Status = completed
 				task.Timeline = append(task.Timeline, &a2a.TimelineEntry{Status: &completed, Generation: 2, Timestamp: ts2})
+				task.Generation, task.UpdatedAt = 2, ts2
+				return task
+			},
+		},
+		{
+			name:  "message update appends history and timeline entry",
+			event: &a2a.TaskMessageUpdateEvent{TaskID: ti.TaskID, ContextID: ti.ContextID, Message: userEntry.Message, Generation: 2, Timestamp: ts2},
+			want: func(task *a2a.Task) *a2a.Task {
+				task.History = []*a2a.Message{userEntry.Message}
+				task.Timeline = append(task.Timeline, &a2a.TimelineEntry{Message: userEntry.Message, Generation: 2, Timestamp: ts2})
 				task.Generation, task.UpdatedAt = 2, ts2
 				return task
 			},
