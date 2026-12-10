@@ -441,7 +441,14 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 			return
 		}
 
-		subscription, err := h.execManager.Resubscribe(ctx, req)
+		subReq := req
+		if req.LastSeenGeneration != nil && !callerSupports11(ctx) {
+			cp := *req
+			cp.LastSeenGeneration = nil
+			subReq = &cp
+		}
+
+		subscription, err := h.execManager.Resubscribe(ctx, subReq)
 		if err != nil {
 			storedTask, getErr := h.taskStore.Get(ctx, req.ID)
 			if getErr != nil || storedTask == nil {

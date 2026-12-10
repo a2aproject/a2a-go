@@ -2110,6 +2110,91 @@ func TestRequestHandler_ResubscribeToTask_Success(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_SubscribeToTask_LastSeenGeneration(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		version      string
+		wantSnapshot bool
+	}{
+		{name: "1.1 skips matching snapshot", version: "1.1", wantSnapshot: false},
+		{name: "1.0 ignores lastSeenGeneration", version: "1.0", wantSnapshot: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			firstConsumed := make(chan a2a.TaskID, 1)
+			subscribed := make(chan struct{})
+			release := make(chan struct{})
+			var watching atomic.Bool
+			var subOnce sync.Once
+			ts := testutil.NewTestTaskStore()
+			ts.GetFunc = func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+				stored, err := ts.InMemory.Get(ctx, taskID)
+				if watching.Load() {
+					subOnce.Do(func() { close(subscribed) })
+				}
+				return stored, err
+			}
+			agent := &mockAgentExecutor{
+				ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					return func(yield func(a2a.Event, error) bool) {
+						if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+							return
+						}
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return
+						}
+						yield(newFinalTaskStatusUpdate(execCtx, a2a.TaskStateCompleted, "Done!"), nil)
+					}
+				},
+			}
+			handler := NewHandler(agent, WithTaskStore(ts))
+
+			sendDone := make(chan struct{})
+			go func() {
+				defer close(sendDone)
+				var once sync.Once
+				for ev, err := range handler.SendStreamingMessage(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))}) {
+					if err == nil {
+						once.Do(func() { firstConsumed <- ev.TaskInfo().TaskID })
+					}
+				}
+			}()
+			t.Cleanup(func() { <-sendDone })
+			tid := <-firstConsumed
+
+			ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tc.version}}))
+			gen := a2a.TaskGeneration(1)
+			eventsCh := make(chan []a2a.Event, 1)
+			errCh := make(chan error, 1)
+			watching.Store(true)
+			go func() {
+				evs, err := collectEvents(handler.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{ID: tid, LastSeenGeneration: &gen}))
+				errCh <- err
+				eventsCh <- evs
+			}()
+
+			<-subscribed
+			close(release)
+			if err := <-errCh; err != nil {
+				t.Fatalf("handler.SubscribeToTask() error = %v, want nil", err)
+			}
+			got := <-eventsCh
+			if len(got) == 0 {
+				t.Fatal("handler.SubscribeToTask() returned no events")
+			}
+			_, gotSnapshot := got[0].(*a2a.Task)
+			if gotSnapshot != tc.wantSnapshot {
+				t.Fatalf("handler.SubscribeToTask() first event is *a2a.Task = %v, want %v (events: %#v)", gotSnapshot, tc.wantSnapshot, got)
+			}
+		})
+	}
+}
+
 func TestRequestHandler_SubscribeToTask_NotFound(t *testing.T) {
 	ctx := t.Context()
 	taskID := a2a.NewTaskID()
