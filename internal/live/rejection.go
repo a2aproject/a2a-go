@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package live provides types shared by the live stream handler and its transports.
+// Package live provides types shared by the live stream handler, its transports and work queues.
 package live
 
 import "github.com/a2aproject/a2a-go/v2/a2a"

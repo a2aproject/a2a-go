@@ -195,34 +195,23 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 		}
 
 		snapshotVersion := taskstore.TaskVersionMissing
+		var snapshot *a2a.Task
+		if storedTask != nil {
+			snapshot, snapshotVersion = storedTask.Task, storedTask.Version
+		}
 		if s.genGuard != nil {
-			emit, err := s.genGuard.prepare(ctx, storedTask, s.skipActiveSnapshot)
-			if err != nil {
+			if snapshot, err = s.genGuard.prepare(ctx, storedTask, s.skipActiveSnapshot); err != nil {
 				yield(nil, err)
 				return
 			}
-			if emit != nil {
-				if !yield(emit, nil) || emit.Status.State.Terminal() {
-					return
-				}
+		}
+		if snapshot != nil {
+			terminal := snapshot.Status.State.Terminal()
+			if (!s.skipActiveSnapshot && !skipSnapshot(snapshot, s.lastSeenGen) || terminal) && (!yield(snapshot, nil) || terminal) {
+				return
 			}
-			snapshotVersion = storedTask.Version
-			if !s.genGuard.passed && s.skipActiveSnapshot {
-				snapshotVersion = s.fromVersion
-			}
-		} else if storedTask != nil {
-			task := storedTask.Task
-			terminal := task.Status.State.Terminal()
-			if (!s.skipActiveSnapshot && !skipSnapshot(task, s.lastSeenGen)) || terminal {
-				if !yield(task, nil) || terminal {
-					return
-				}
-			}
-			snapshotVersion = storedTask.Version
-			if s.skipActiveSnapshot {
-				snapshotVersion = s.fromVersion
-			}
-		} else if s.skipActiveSnapshot {
+		}
+		if s.skipActiveSnapshot {
 			snapshotVersion = s.fromVersion
 		}
 

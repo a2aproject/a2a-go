@@ -163,7 +163,6 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) (<-chan 
 	if err != nil {
 		return nil, err
 	}
-	taskexec.SkipActiveSnapshot(execution) // the snapshot can include the request, and is ignored anyway
 	s.taskID, s.busy, s.config = execution.TaskID(), true, req.Request.Config
 	return s.pump(ctx, execution, req.Request), nil
 }
@@ -370,7 +369,12 @@ func (s *liveSession) offer(ctx context.Context, req *a2a.SendMessageRequest) (t
 	if err := validateSendMessageRequest(req); err != nil {
 		return nil, err
 	}
-	return s.h.execManager.Offer(ctx, req)
+	execution, err := s.h.execManager.Offer(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	taskexec.SkipActiveSnapshot(execution) // the event of the request must not be skipped, the snapshot is ignored anyway
+	return execution, nil
 }
 
 func (s *liveSession) reject(req *a2a.StreamRequest, err error) *a2a.StreamError {

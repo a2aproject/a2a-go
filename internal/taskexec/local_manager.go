@@ -410,24 +410,13 @@ func (m *localManager) startUnreadLocked(ctx context.Context, execution *localEx
 	if execution.inbox == nil {
 		return false
 	}
-	execution.inbox.Close()
-	unread := execution.inbox.Pending()
+	_, canceling := m.cancelations[execution.tid]
+	unread := takeUnread(ctx, execution.inbox, execution.result.value, canceling)
 	if len(unread) == 0 {
 		return false
 	}
-	_, canceling := m.cancelations[execution.tid]
-	if task, ok := execution.result.value.(*a2a.Task); !ok || task.Status.State.Terminal() || canceling {
-		log.Info(ctx, "unread client input dropped", "count", len(unread))
-		return false
-	}
 	first := unread[0]
-	req := *first.Request
-	if req.Config != nil && req.Config.PushConfig != nil {
-		config := *req.Config
-		config.PushConfig = nil // saved when the input was recorded
-		req.Config = &config
-	}
-	next := newLocalExecution(m.queueManager, m.store, execution.tid, &req)
+	next := newLocalExecution(m.queueManager, m.store, execution.tid, unreadRequest(first))
 	next.inbox, next.quotaCtx = NewInbox(unread[1:]...), execution.quotaCtx
 	m.executions[next.tid] = next
 	m.notifyWatchersLocked(first.Ctx, next.tid, true)
@@ -461,24 +450,33 @@ func (m *localManager) Offer(ctx context.Context, req *a2a.SendMessageRequest) (
 			}
 			return sub, err
 		}
-		in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
-		if err := execution.pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if sub, err := offerInput(ctx, execution.pipe, execution.result.done, req); sub != nil || err != nil {
+			return sub, err
 		}
-		select {
-		case <-in.done:
-		case <-execution.result.done:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	}
+}
+
+// offerInput delivers a request to a running execution as an [Input] and waits for the processor to handle it. ended
+// must be closed after the execution ended. It returns a nil subscription if the execution ended before the request
+// was handled.
+func offerInput(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, req *a2a.SendMessageRequest) (Subscription, error) {
+	in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
+	if err := pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	select {
+	case <-in.done:
+	case <-ended:
+	case <-ctx.Done():
+	}
+	select {
+	case <-in.done:
+		if in.err != nil {
+			return nil, in.err
 		}
-		select {
-		case <-in.done:
-			if in.err != nil {
-				return nil, in.err
-			}
-			return deliveredSubscription{tid: tid}, nil
-		default:
-		}
+		return deliveredSubscription{tid: req.Message.TaskID}, nil
+	default:
+		return nil, ctx.Err()
 	}
 }
 

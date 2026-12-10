@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -35,6 +36,11 @@ type workQueueHandler struct {
 	factory           Factory
 	panicHandler      PanicHandlerFn
 	inactivityTimeout time.Duration
+	liveInput         bool
+
+	mu        sync.Mutex
+	running   map[a2a.TaskID]*workerExecution
+	canceling map[a2a.TaskID]struct{}
 }
 
 func newWorkQueueHandler(cfg DistributedManagerConfig) *workQueueHandler {
@@ -44,6 +50,9 @@ func newWorkQueueHandler(cfg DistributedManagerConfig) *workQueueHandler {
 		factory:           cfg.Factory,
 		panicHandler:      cfg.PanicHandler,
 		inactivityTimeout: cfg.AgentInactivityTimeout,
+		liveInput:         cfg.LiveInput,
+		running:           make(map[a2a.TaskID]*workerExecution),
+		canceling:         make(map[a2a.TaskID]struct{}),
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -77,63 +86,128 @@ func newWorkQueueHandler(cfg DistributedManagerConfig) *workQueueHandler {
 }
 
 func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payload) (a2a.SendMessageResult, error) {
-	pipe := eventpipe.NewLocal()
-	defer pipe.Close()
-
-	tracker := newInactivityTracker(b.inactivityTimeout)
-	producerWriter := newActivityTrackingWriter(pipe.Writer, tracker)
-
-	var eventProducer eventProducerFn
-	var eventProcessor Processor
-	var cleaner Cleaner
-
 	switch payload.Type {
 	case workqueue.PayloadTypeExecute:
 		if payload.ExecuteRequest == nil {
 			return nil, fmt.Errorf("execution request not set: %w", workqueue.ErrMalformedPayload)
 		}
-		executor, processor, localCleaner, err := b.factory.CreateExecutor(ctx, payload.TaskID, payload.ExecuteRequest, nil)
-		if err != nil {
-			if errors.Is(err, a2a.ErrTaskGenerationMismatch) {
-				log.Info(ctx, "skipping execution due to task generation mismatch", "error", err)
-				return nil, nil
-			}
-			return nil, fmt.Errorf("executor setup failed: %w", err)
+		if b.liveInput {
+			return b.executeLive(ctx, payload.TaskID, payload.ExecuteRequest)
 		}
-		eventProducer = func(ctx context.Context) error {
-			if err := executor.Execute(ctx, producerWriter); err != nil {
-				return err
-			}
-			pipe.Close()
-			return nil
-		}
-		eventProcessor = processor
-		cleaner = localCleaner
+		return b.execute(ctx, payload.TaskID, payload.ExecuteRequest, eventpipe.NewLocal(), nil)
 
 	case workqueue.PayloadTypeCancel:
 		if payload.CancelRequest == nil {
 			return nil, fmt.Errorf("cancelation request not set: %w", workqueue.ErrMalformedPayload)
 		}
-		canceler, processor, localCleaner, err := b.factory.CreateCanceler(ctx, payload.CancelRequest)
+		b.setCanceling(payload.TaskID, true)
+		defer b.setCanceling(payload.TaskID, false)
+		canceler, processor, cleaner, err := b.factory.CreateCanceler(ctx, payload.CancelRequest)
 		if err != nil {
 			return nil, fmt.Errorf("canceler setup failed: %w", err)
 		}
-		eventProducer = func(ctx context.Context) error {
-			if err := canceler.Cancel(ctx, producerWriter); err != nil {
-				return err
-			}
-			pipe.Close()
-			return nil
+		result, err := b.run(ctx, payload.TaskID, eventpipe.NewLocal(), canceler.Cancel, processor, cleaner)
+		if task, ok := result.(*a2a.Task); ok && task.Status.State.Terminal() {
+			b.closeInputs(payload.TaskID)
 		}
-		eventProcessor = processor
-		cleaner = localCleaner
+		return result, err
 
 	default:
 		// do not return non-retryable ErrMalformedPayload, the process might be running outdated code
 		return nil, fmt.Errorf("unknown payload type: %q", payload.Type)
 	}
+}
 
-	queue, err := b.queueManager.CreateWriter(ctx, payload.TaskID)
+func (b *workQueueHandler) execute(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, pipe *eventpipe.Local, inbox *Inbox[*Input]) (a2a.SendMessageResult, error) {
+	executor, processor, cleaner, err := b.factory.CreateExecutor(ctx, tid, req, inbox)
+	if err != nil {
+		if errors.Is(err, a2a.ErrTaskGenerationMismatch) {
+			log.Info(ctx, "skipping execution due to task generation mismatch", "error", err)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("executor setup failed: %w", err)
+	}
+	return b.run(ctx, tid, pipe, executor.Execute, processor, cleaner)
+}
+
+// executeLive runs an execution which receives live input. Input which the agent did not read starts the next
+// execution, which keeps the lease and the concurrency slot of the work item.
+func (b *workQueueHandler) executeLive(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+	execution := newWorkerExecution()
+	b.mu.Lock()
+	b.running[tid] = execution
+	b.mu.Unlock()
+	for {
+		result, err := b.execute(ctx, tid, req, execution.pipe, execution.inbox)
+		first, next := b.endLive(ctx, tid, execution, result)
+		if next == nil {
+			return result, err
+		}
+		ctx, req, execution = first.Ctx, unreadRequest(first), next
+	}
+}
+
+// endLive unregisters an ended execution or, if the agent did not read some input, registers the next execution and
+// returns the input which becomes its request.
+func (b *workQueueHandler) endLive(ctx context.Context, tid a2a.TaskID, execution *workerExecution, result a2a.SendMessageResult) (*Input, *workerExecution) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	defer close(execution.ended)
+	_, canceling := b.canceling[tid]
+	unread := takeUnread(ctx, execution.inbox, result, canceling || execution.canceled)
+	if len(unread) == 0 {
+		delete(b.running, tid)
+		return nil, nil
+	}
+	next := newWorkerExecution(unread[1:]...)
+	b.running[tid] = next
+	return unread[0], next
+}
+
+// runningExecution returns the execution of the task which runs in this process with live input, or nil.
+func (b *workQueueHandler) runningExecution(tid a2a.TaskID) *workerExecution {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.running[tid]
+}
+
+// closeInputs closes the inbox of the execution of a canceled task, if it runs in this process. The cancelation is
+// stored by another processor, which the processor of the execution sees only on its next write, so an agent which
+// waits for input would not end otherwise.
+func (b *workQueueHandler) closeInputs(tid a2a.TaskID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if execution := b.running[tid]; execution != nil {
+		execution.inbox.Close()
+		execution.canceled = true
+	}
+}
+
+func (b *workQueueHandler) setCanceling(tid a2a.TaskID, canceling bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if canceling {
+		b.canceling[tid] = struct{}{}
+	} else {
+		delete(b.canceling, tid)
+	}
+}
+
+// run runs a producer, processes its events and broadcasts the processed events.
+func (b *workQueueHandler) run(ctx context.Context, tid a2a.TaskID, pipe *eventpipe.Local, produce func(context.Context, eventpipe.Writer) error, processor Processor, cleaner Cleaner) (a2a.SendMessageResult, error) {
+	defer pipe.Close()
+
+	tracker := newInactivityTracker(b.inactivityTimeout)
+	producerWriter := newActivityTrackingWriter(pipe.Writer, tracker)
+	eventProducer := func(ctx context.Context) error {
+		if err := produce(ctx, producerWriter); err != nil {
+			return err
+		}
+		pipe.Close()
+		return nil
+	}
+
+	queue, err := b.queueManager.CreateWriter(ctx, tid)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create a queue: %w", err)
 	}
@@ -145,10 +219,10 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 	}()
 
 	handler := &executionHandler{
-		agentEvents:       &preludeReader{Reader: pipe.Reader, prelude: eventProcessor.Prelude()},
+		agentEvents:       &preludeReader{Reader: pipe.Reader, prelude: processor.Prelude()},
 		handledEventQueue: queue,
-		handleEventFn:     eventProcessor.Process,
-		handleErrorFn:     eventProcessor.ProcessError,
+		handleEventFn:     processor.Process,
+		handleErrorFn:     processor.ProcessError,
 	}
 
 	var heartbeater workqueue.Heartbeater
@@ -159,4 +233,18 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 	result, err := runProducerConsumer(ctx, eventProducer, handler.processEvents, heartbeater, b.panicHandler, tracker)
 	cleaner.Cleanup(ctx, result, err)
 	return result, err
+}
+
+// workerExecution is an execution running on this node which receives live input.
+type workerExecution struct {
+	pipe  *eventpipe.Local
+	inbox *Inbox[*Input]
+	// ended is closed after the execution ended and the next one, if any, was registered.
+	ended chan struct{}
+	// canceled is set when a cancelation ended the task, so that unread input is dropped.
+	canceled bool
+}
+
+func newWorkerExecution(queued ...*Input) *workerExecution {
+	return &workerExecution{pipe: eventpipe.NewLocal(), inbox: NewInbox(queued...), ended: make(chan struct{})}
 }

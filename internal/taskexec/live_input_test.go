@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 	"github.com/a2aproject/a2a-go/v2/internal/eventpipe"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
 )
@@ -82,6 +84,24 @@ func (e *liveExecution) Cleanup(context.Context, a2a.SendMessageResult, error) {
 
 func TestManager_OfferLiveInput(t *testing.T) {
 	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			testOfferLiveInput(t, cluster)
+		})
+	}
+}
+
+// running reports whether an execution of the task is running in the process of the manager.
+func running(ctx context.Context, manager Manager, tid a2a.TaskID) bool {
+	if m, ok := manager.(*distributedManager); ok {
+		return m.workHandler.runningExecution(tid) != nil
+	}
+	_, err := manager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: tid})
+	return err == nil
+}
+
+func testOfferLiveInput(t *testing.T, cluster bool) {
 	tests := []struct {
 		name             string
 		final            a2a.TaskState
@@ -112,7 +132,13 @@ func TestManager_OfferLiveInput(t *testing.T) {
 				execution.inbox = inbox
 				return execution, execution, execution, nil
 			}}
-			manager := NewLocalManager(LocalManagerConfig{Factory: factory, TaskStore: testutil.NewTestTaskStore(), LiveInput: true})
+			store := testutil.NewTestTaskStore().WithTasks(t, task)
+			manager := NewLocalManager(LocalManagerConfig{Factory: factory, TaskStore: store, LiveInput: true})
+			if cluster {
+				manager = NewDistributedManager(DistributedManagerConfig{
+					Factory: factory, TaskStore: store, QueueManager: eventqueue.NewInMemoryManager(), WorkQueue: workqueue.NewInMemory(nil), LiveInput: true,
+				})
+			}
 			sub, err := manager.Execute(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("a"))})
 			if err != nil {
 				t.Fatalf("manager.Execute() error = %v, want nil", err)
@@ -133,8 +159,6 @@ func TestManager_OfferLiveInput(t *testing.T) {
 			if !tc.offerWhileEnding {
 				close(execution.release)
 			}
-			for range sub.Events(t.Context()) {
-			}
 
 			if tc.wantNext {
 				select {
@@ -146,6 +170,13 @@ func TestManager_OfferLiveInput(t *testing.T) {
 					t.Fatal("factory.CreateExecutor() was not called for the input")
 				}
 				return
+			}
+			for range sub.Events(t.Context()) {
+			}
+			for deadline := time.Now().Add(time.Second); running(t.Context(), manager, task.ID); time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("manager.Offer() execution still running, want it to end")
+				}
 			}
 			next := &a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("c"))}
 			if _, err := manager.Offer(t.Context(), next); err != nil {

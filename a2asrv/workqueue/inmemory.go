@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 )
 
 // InMemoryQueueConfig configures the in-memory [Queue] implementation.
@@ -75,4 +76,11 @@ func (q *inMemoryQueue) RegisterHandler(cfg HandlerConfig, handlerFn HandlerFn) 
 	q.config = cfg
 	q.concurrencyQuota = newSemaphore(cfg.Limiter.MaxExecutions)
 	q.handlerFn = handlerFn
+}
+
+// RunsInProcess marks the queue for live input in cluster mode (see [live.InProcess]). It reports false for a lease
+// manager which can be shared with other processes.
+func (q *inMemoryQueue) RunsInProcess(live.InProcess) bool {
+	_, ok := q.cfg.LeaseManager.(*inMemoryLeaseManager)
+	return ok
 }

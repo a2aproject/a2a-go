@@ -47,7 +47,17 @@ type DistributedManagerConfig struct {
 	// configured duration. The terminating cause is [ErrAgentInactivityTimeout].
 	// A value of 0 disables the watcher, preserving prior behavior.
 	AgentInactivityTimeout time.Duration
+	// LiveInput makes Offer deliver requests to executions running in this process. WorkQueue must run the handler in
+	// the process which writes the work and take a per-task execute lease in Write.
+	LiveInput bool
 }
+
+// Offer retries a request which could not take the lease of a task up to leaseAttempts times, every leaseRetryDelay,
+// because an execution in this process holds the lease shortly before it registers and after it ends.
+const (
+	leaseAttempts   = 10
+	leaseRetryDelay = 5 * time.Millisecond
+)
 
 type distributedManager struct {
 	workHandler  *workQueueHandler
@@ -84,9 +94,30 @@ func (m *distributedManager) Resubscribe(ctx context.Context, req *a2a.Subscribe
 	return subscription, nil
 }
 
-// Offer implements [Manager.Offer]. Live input is not supported in cluster mode yet.
+// Offer implements [Manager.Offer]. With live input, a request for a task whose execution runs in this process is
+// delivered to it like in local mode. Otherwise it acts like Execute.
 func (m *distributedManager) Offer(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
-	return m.Execute(ctx, req)
+	if !m.workHandler.liveInput {
+		return m.Execute(ctx, req)
+	}
+	tid := req.Message.TaskID
+	for attempt := 1; ; attempt++ {
+		if execution := m.workHandler.runningExecution(tid); execution != nil {
+			if sub, err := offerInput(ctx, execution.pipe, execution.ended, req); sub != nil || err != nil {
+				return sub, err
+			}
+			continue // the execution ended before the input was processed
+		}
+		sub, err := m.Execute(ctx, req)
+		if attempt >= leaseAttempts || !errors.Is(err, workqueue.ErrLeaseAlreadyTaken) {
+			return sub, err
+		}
+		select {
+		case <-time.After(leaseRetryDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {

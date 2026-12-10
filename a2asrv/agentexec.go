@@ -629,7 +629,19 @@ func (p *processor) recordInput(ctx context.Context, in *taskexec.Input) (a2a.Ev
 	if err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request); err != nil {
 		return nil, taskstore.TaskVersionMissing, err
 	}
-	return p.updateManager.AppendMessage(ctx, in.Request.Message)
+	recorded, version, err := p.updateManager.AppendMessage(ctx, in.Request.Message)
+	if !errors.Is(err, taskstore.ErrConcurrentModification) {
+		return recorded, version, err
+	}
+	// In cluster mode, a cancelation is stored by another processor.
+	stored, getErr := p.store.Get(ctx, task.ID)
+	if getErr != nil {
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load a task: %w: %w", getErr, err)
+	}
+	if state := stored.Task.Status.State; state.Terminal() {
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
+	}
+	return nil, taskstore.TaskVersionMissing, err
 }
 
 // ProcessError implements taskexec.ProcessError interface method.

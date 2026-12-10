@@ -446,6 +446,46 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 	}
 }
 
+func TestRemoteSubscription_GenerationGuardPassedSkipsActiveSnapshot(t *testing.T) {
+	t.Parallel()
+	tid := a2a.NewTaskID()
+	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
+	events := []a2a.Event{
+		&a2a.TaskMessageUpdateEvent{TaskID: tid, Generation: 3, Message: ownMsg},
+		&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+		&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 5, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+	}
+	// The snapshot is loaded after the message and the first agent event were stored.
+	snapshot := &a2a.Task{ID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}, Timeline: []*a2a.TimelineEntry{{Message: ownMsg, Generation: 3}}}
+	store := testutil.NewTestTaskStore()
+	store.GetFunc = func(context.Context, a2a.TaskID) (*taskstore.StoredTask, error) {
+		return &taskstore.StoredTask{Task: snapshot, Version: 4}, nil
+	}
+	queue := testutil.NewTestEventQueue()
+	read := 0
+	queue.ReadFunc = func(context.Context) (*eventqueue.Message, error) {
+		if read == len(events) {
+			return nil, fmt.Errorf("unexpected queue read")
+		}
+		read++
+		return &eventqueue.Message{Event: events[read-1], TaskVersion: taskstore.TaskVersion(read + 2)}, nil
+	}
+	sub := newRemoteFollowUpSubscription(queue, store, tid, 2)
+	sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
+	SkipActiveSnapshot(sub)
+
+	var got []a2a.Event
+	for ev, err := range sub.Events(t.Context()) {
+		if err != nil {
+			t.Fatalf("sub.Events() error = %v, want nil", err)
+		}
+		got = append(got, ev)
+	}
+	if diff := cmp.Diff(events, got); diff != "" {
+		t.Fatalf("sub.Events() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
 	t.Setenv("A2AGODEBUG", "nomessageupdateevent=1")
 

@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/log"
 )
 
 // ErrInputArrived is the cause of a context returned by [Inbox.CancelOnInput] canceled by an input.
@@ -49,6 +50,33 @@ func (in *Input) Accept() {
 func (in *Input) Reject(err error) {
 	in.err = err
 	close(in.done)
+}
+
+// takeUnread closes the inbox of an ended execution and returns the inputs which the agent did not read if they can
+// start the next execution: unless drop is set, the result must be a task which waits for more work. Otherwise the
+// inputs are dropped, and their senders see the outcome like the other subscribers.
+func takeUnread(ctx context.Context, inbox *Inbox[*Input], result a2a.SendMessageResult, drop bool) []*Input {
+	inbox.Close()
+	unread := inbox.Pending()
+	if len(unread) == 0 {
+		return nil
+	}
+	if task, ok := result.(*a2a.Task); !ok || task.Status.State.Terminal() || drop {
+		log.Info(ctx, "unread client input dropped", "count", len(unread))
+		return nil
+	}
+	return unread
+}
+
+// unreadRequest returns the request of an execution started from an unread input.
+func unreadRequest(first *Input) *a2a.SendMessageRequest {
+	req := *first.Request
+	if req.Config != nil && req.Config.PushConfig != nil {
+		config := *req.Config
+		config.PushConfig = nil // saved when the input was recorded
+		req.Config = &config
+	}
+	return &req
 }
 
 // Inbox is a queue of client inputs read by an agent.
