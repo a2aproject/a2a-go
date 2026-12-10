@@ -16,6 +16,7 @@ package taskexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -81,6 +82,7 @@ func TestClusterFrontend_GetExecution(t *testing.T) {
 
 func TestClusterFrontend_Execute(t *testing.T) {
 	taskSeed := &a2a.Task{ID: a2a.NewTaskID()}
+	genTaskSeed := &a2a.Task{ID: a2a.NewTaskID(), Generation: 4}
 	terminalStateTaskSeed := &a2a.Task{ID: a2a.NewTaskID(), Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}
 
 	tests := []struct {
@@ -113,6 +115,43 @@ func TestClusterFrontend_Execute(t *testing.T) {
 				Type:   workqueue.PayloadTypeExecute,
 				ExecuteRequest: &a2a.SendMessageRequest{
 					Message: &a2a.Message{TaskID: taskSeed.ID, Role: a2a.MessageRoleUser},
+				},
+			},
+		},
+		{
+			name: "ifGenerationMatch mismatch rejected before enqueue",
+			req: &a2a.SendMessageRequest{
+				Message: &a2a.Message{TaskID: genTaskSeed.ID, Role: a2a.MessageRoleUser},
+				Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))},
+			},
+			wantErr: a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name: "ifGenerationMatch matching enqueues",
+			req: &a2a.SendMessageRequest{
+				Message: &a2a.Message{TaskID: genTaskSeed.ID, Role: a2a.MessageRoleUser},
+				Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(4))},
+			},
+			wantQueueWrite: &workqueue.Payload{
+				TaskID: genTaskSeed.ID,
+				Type:   workqueue.PayloadTypeExecute,
+				ExecuteRequest: &a2a.SendMessageRequest{
+					Message: &a2a.Message{TaskID: genTaskSeed.ID, Role: a2a.MessageRoleUser},
+					Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(4))},
+				},
+			},
+		},
+		{
+			name: "ifGenerationMatch ignored for new task",
+			req: &a2a.SendMessageRequest{
+				Message: &a2a.Message{Role: a2a.MessageRoleUser},
+				Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(9))},
+			},
+			wantQueueWrite: &workqueue.Payload{
+				Type: workqueue.PayloadTypeExecute,
+				ExecuteRequest: &a2a.SendMessageRequest{
+					Message: &a2a.Message{Role: a2a.MessageRoleUser},
+					Config:  &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(9))},
 				},
 			},
 		},
@@ -166,7 +205,7 @@ func TestClusterFrontend_Execute(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed, terminalStateTaskSeed)
+			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed, genTaskSeed, terminalStateTaskSeed)
 			store.GetFunc = func(ctx context.Context, tid a2a.TaskID) (*taskstore.StoredTask, error) {
 				if tc.getTaskErr != nil {
 					return nil, tc.getTaskErr
@@ -200,7 +239,7 @@ func TestClusterFrontend_Execute(t *testing.T) {
 				if tc.wantErr == nil {
 					t.Fatalf("Execute() error = %v, want nil", err)
 				}
-				if !strings.Contains(err.Error(), tc.wantErr.Error()) {
+				if !errors.Is(err, tc.wantErr) && !strings.Contains(err.Error(), tc.wantErr.Error()) {
 					t.Fatalf("Execute() error = %v, want %v", err, tc.wantErr)
 				}
 				if tc.queueClosed && !queueClosed {

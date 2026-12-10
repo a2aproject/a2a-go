@@ -234,6 +234,42 @@ func TestClusterBackend_Heartbeater(t *testing.T) {
 	}
 }
 
+func TestClusterBackend_GenerationMismatchCompletesWithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	wq := testutil.NewTestWorkQueue()
+	_ = newWorkQueueHandler(DistributedManagerConfig{
+		QueueManager: testutil.NewTestQueueManager(),
+		TaskStore:    testutil.NewTestTaskStore(),
+		Factory:      &errFactory{err: fmt.Errorf("failed to load exec ctx: %w", a2a.ErrTaskGenerationMismatch)},
+		WorkQueue:    wq,
+	})
+
+	res, err := wq.HandlerFn(t.Context(), &workqueue.Payload{
+		Type:           workqueue.PayloadTypeExecute,
+		TaskID:         a2a.NewTaskID(),
+		ExecuteRequest: &a2a.SendMessageRequest{},
+	})
+	if err != nil {
+		t.Fatalf("HandlerFn() error = %v, want nil", err)
+	}
+	if res != nil {
+		t.Fatalf("HandlerFn() = %v, want nil", res)
+	}
+}
+
+type errFactory struct {
+	err error
+}
+
+func (f *errFactory) CreateExecutor(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error) {
+	return nil, nil, nil, f.err
+}
+
+func (f *errFactory) CreateCanceler(context.Context, *a2a.CancelTaskRequest) (Canceler, Processor, Cleaner, error) {
+	return nil, nil, nil, f.err
+}
+
 type testHeartbeater struct {
 	interval    time.Duration
 	onHeartbeat func(ctx context.Context) error

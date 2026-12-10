@@ -110,6 +110,10 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 			return nil, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
 		}
 
+		if err := CheckGeneration(msg.TaskID, req, storedTask.Generation); err != nil {
+			return nil, err
+		}
+
 		if storedTask.Status.State.Terminal() {
 			return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
 		}
@@ -156,7 +160,11 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	if isNewTask {
 		return newRemoteSubscription(queue, m.taskStore, taskID), nil
 	}
-	return newRemoteFollowUpSubscription(queue, m.taskStore, taskID, fromVersion), nil
+	sub := newRemoteFollowUpSubscription(queue, m.taskStore, taskID, fromVersion)
+	if req.Config != nil && req.Config.IfGenerationMatch != nil {
+		sub.genGuard = newGenerationGuard(m.taskStore, taskID, *req.Config.IfGenerationMatch, msg.ID)
+	}
+	return sub, nil
 }
 
 func (m *distributedManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {

@@ -200,21 +200,9 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 	var appended a2a.Event
 	var appendedVersion taskstore.TaskVersion
 	if execCtx.appendMessage {
-		appended, appendedVersion, err = updateManager.AppendMessage(ctx, execCtx.ctx.Message)
+		appended, appendedVersion, err = f.appendMessage(ctx, tid, params, execCtx, updateManager)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("history update: %w", err)
-		}
-		// The agent gets a copy, so that it can't modify the state tracked by the manager.
-		if snapshot, ok := updateManager.InMemorySnapshot(); ok {
-			execCtx.ctx.StoredTask, err = utils.DeepCopy(snapshot.Task)
-		} else {
-			execCtx.ctx.StoredTask, err = a2aevent.ApplyShallowUpdate(execCtx.ctx.StoredTask, appended)
-		}
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("history update: %w", err)
-		}
-		if taskupdate.LegacyMessageUpdate(ctx) {
-			appended = nil // not broadcast, nodes running older SDK versions can't decode it
+			return nil, nil, nil, err
 		}
 	}
 
@@ -228,6 +216,37 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 	)
 	processor.appended, processor.appendedVersion = appended, appendedVersion
 	return executor, processor, &cleaner{cleaners: f.cleaners, execCtx: execCtx.ctx}, nil
+}
+
+func (f *factory) appendMessage(ctx context.Context, tid a2a.TaskID, params *a2a.SendMessageRequest, execCtx *executionContext, updateManager *taskupdate.Manager) (a2a.Event, taskstore.TaskVersion, error) {
+	appended, appendedVersion, err := updateManager.AppendMessage(ctx, execCtx.ctx.Message)
+	if err != nil {
+		conditionalSend := params.Message.TaskID != "" && params.Config != nil && params.Config.IfGenerationMatch != nil
+		if errors.Is(err, taskstore.ErrConcurrentModification) && conditionalSend {
+			stored, getErr := f.taskStore.Get(ctx, tid)
+			if getErr != nil {
+				log.Warn(ctx, "failed to reload task after concurrent modification", "error", getErr)
+			} else if stored != nil && stored.Task != nil && !messageRecorded(stored.Task, execCtx.ctx.Message.ID) {
+				if mismatchErr := taskexec.CheckGeneration(tid, params, stored.Task.Generation); mismatchErr != nil {
+					return nil, taskstore.TaskVersionMissing, mismatchErr
+				}
+			}
+		}
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("history update: %w", err)
+	}
+	// The agent gets a copy, so that it can't modify the state tracked by the manager.
+	if snapshot, ok := updateManager.InMemorySnapshot(); ok {
+		execCtx.ctx.StoredTask, err = utils.DeepCopy(snapshot.Task)
+	} else {
+		execCtx.ctx.StoredTask, err = a2aevent.ApplyShallowUpdate(execCtx.ctx.StoredTask, appended)
+	}
+	if err != nil {
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("history update: %w", err)
+	}
+	if taskupdate.LegacyMessageUpdate(ctx) {
+		appended = nil // not broadcast, nodes running older SDK versions can't decode it
+	}
+	return appended, appendedVersion, nil
 }
 
 type executionContext struct {
@@ -266,15 +285,18 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 		return nil, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
 	}
 
-	if storedTask.Status.State.Terminal() {
-		return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
-	}
-
 	// The message is already recorded if we're retrying the execution.
-	appendMessage := !slices.ContainsFunc(storedTask.History, func(m *a2a.Message) bool { return m.ID == message.ID }) &&
-		!slices.ContainsFunc(storedTask.Timeline, func(e *a2a.TimelineEntry) bool { return e.Message != nil && e.Message.ID == message.ID })
+	appendMessage := !messageRecorded(storedTask, message.ID)
 	if !appendMessage {
 		log.Debug(ctx, "history update skipped because message was already recorded")
+	} else if message.TaskID != "" {
+		if err := taskexec.CheckGeneration(tid, params, storedTask.Generation); err != nil {
+			return nil, err
+		}
+	}
+
+	if storedTask.Status.State.Terminal() {
+		return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
 	}
 
 	return &executionContext{
@@ -290,6 +312,11 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 		task:          taskStoreTask,
 		appendMessage: appendMessage,
 	}, nil
+}
+
+func messageRecorded(task *a2a.Task, msgID string) bool {
+	return slices.ContainsFunc(task.History, func(m *a2a.Message) bool { return m != nil && m.ID == msgID }) ||
+		slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool { return e != nil && e.Message != nil && e.Message.ID == msgID })
 }
 
 func (f *factory) createNewExecutionContext(tid a2a.TaskID, params *a2a.SendMessageRequest) (*executionContext, error) {

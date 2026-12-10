@@ -16,6 +16,7 @@ package taskexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -266,4 +267,168 @@ func consumeOne(seq iter.Seq2[a2a.Event, error]) (a2a.Event, error) {
 	event, err, _ := next()
 	stop()
 	return event, err
+}
+
+func TestRemoteSubscription_GenerationGuard(t *testing.T) {
+	t.Parallel()
+	tid := a2a.NewTaskID()
+	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
+	otherMsg := &a2a.Message{ID: "msg-other", Role: a2a.MessageRoleUser}
+
+	taskAt := func(gen a2a.TaskGeneration, state a2a.TaskState, timeline ...*a2a.TimelineEntry) *a2a.Task {
+		return &a2a.Task{ID: tid, Generation: gen, Status: a2a.TaskStatus{State: state}, Timeline: timeline}
+	}
+	statusEv := func(gen a2a.TaskGeneration, state a2a.TaskState) a2a.Event {
+		return &a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: gen, Status: a2a.TaskStatus{State: state}}
+	}
+	msgEv := func(gen a2a.TaskGeneration, msg *a2a.Message) a2a.Event {
+		return &a2a.TaskMessageUpdateEvent{TaskID: tid, Generation: gen, Message: msg}
+	}
+
+	initSnap := taskAt(2, a2a.TaskStateInputRequired)
+	ownTargetSnap := taskAt(3, a2a.TaskStateWorking, &a2a.TimelineEntry{Message: ownMsg, Generation: 3})
+	ownDoneSnap := taskAt(4, a2a.TaskStateCompleted, &a2a.TimelineEntry{Message: ownMsg, Generation: 3})
+	otherDoneSnap := taskAt(4, a2a.TaskStateCompleted, &a2a.TimelineEntry{Message: otherMsg, Generation: 3})
+	doneEv := statusEv(4, a2a.TaskStateCompleted)
+
+	tests := []struct {
+		name      string
+		snapshots []*a2a.Task
+		events    []a2a.Event
+		wantErr   error
+	}{
+		{
+			name:      "snapshot at target with own message continues",
+			snapshots: []*a2a.Task{ownTargetSnap},
+			events:    []a2a.Event{doneEv},
+		},
+		{
+			name:      "snapshot past target with own message and terminal state",
+			snapshots: []*a2a.Task{ownDoneSnap},
+		},
+		{
+			name:      "snapshot at target with other message mismatches",
+			snapshots: []*a2a.Task{taskAt(3, a2a.TaskStateWorking, &a2a.TimelineEntry{Message: otherMsg, Generation: 3})},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name:      "queue event at target with own message accepted",
+			snapshots: []*a2a.Task{initSnap},
+			events:    []a2a.Event{msgEv(3, ownMsg), doneEv},
+		},
+		{
+			name:      "queue event at target with other message mismatches",
+			snapshots: []*a2a.Task{initSnap},
+			events:    []a2a.Event{msgEv(3, otherMsg)},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name:      "queue event at target with status update mismatches",
+			snapshots: []*a2a.Task{initSnap},
+			events:    []a2a.Event{statusEv(3, a2a.TaskStateCanceled)},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name:      "queue event past target checks store and accepts own message",
+			snapshots: []*a2a.Task{initSnap, ownDoneSnap},
+			events:    []a2a.Event{doneEv},
+		},
+		{
+			name:      "queue event past target checks store and rejects other message",
+			snapshots: []*a2a.Task{initSnap, otherDoneSnap},
+			events:    []a2a.Event{doneEv},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name:      "queue event past target with stale store read mismatches",
+			snapshots: []*a2a.Task{initSnap, initSnap},
+			events:    []a2a.Event{doneEv},
+			wantErr:   a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name:      "terminal snapshot below target fails without hanging",
+			snapshots: []*a2a.Task{taskAt(2, a2a.TaskStateCompleted)},
+			wantErr:   a2a.ErrUnsupportedOperation,
+		},
+		{
+			name:      "zero-generation events release guard and stream normally",
+			snapshots: []*a2a.Task{initSnap, taskAt(2, a2a.TaskStateWorking)},
+			events:    []a2a.Event{statusEv(0, a2a.TaskStateWorking), statusEv(0, a2a.TaskStateCompleted)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := testutil.NewTestTaskStore()
+			snapIdx := 0
+			store.GetFunc = func(context.Context, a2a.TaskID) (*taskstore.StoredTask, error) {
+				if snapIdx >= len(tc.snapshots) {
+					return nil, a2a.ErrTaskNotFound
+				}
+				snap := tc.snapshots[snapIdx]
+				snapIdx++
+				return &taskstore.StoredTask{Task: snap, Version: taskstore.TaskVersion(snapIdx)}, nil
+			}
+
+			queue := testutil.NewTestEventQueue()
+			events := tc.events
+			queue.ReadFunc = func(context.Context) (*eventqueue.Message, error) {
+				if len(events) == 0 {
+					return nil, fmt.Errorf("unexpected queue read")
+				}
+				ev := events[0]
+				events = events[1:]
+				return &eventqueue.Message{Event: ev, TaskVersion: taskstore.TaskVersion(100 - len(events))}, nil
+			}
+
+			sub := newRemoteSubscription(queue, store, tid)
+			sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
+
+			var gotEvents []a2a.Event
+			var gotErr error
+			for ev, err := range sub.Events(t.Context()) {
+				if err != nil {
+					gotErr = err
+					break
+				}
+				gotEvents = append(gotEvents, ev)
+			}
+
+			if !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("sub.Events() error = %v, want %v", gotErr, tc.wantErr)
+			}
+			var wantEvents []a2a.Event
+			if tc.wantErr == nil {
+				wantEvents = append([]a2a.Event{tc.snapshots[0]}, tc.events...)
+			}
+			if diff := cmp.Diff(wantEvents, gotEvents); diff != "" {
+				t.Fatalf("sub.Events() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
+	t.Setenv("A2AGODEBUG", "nomessageupdateevent=1")
+
+	tid := a2a.NewTaskID()
+	ownMsg := &a2a.Message{ID: "msg-own", Role: a2a.MessageRoleUser}
+	snap := &a2a.Task{ID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}, History: []*a2a.Message{ownMsg}}
+
+	store := testutil.NewTestTaskStore().WithTasks(t, snap)
+	sub := newRemoteSubscription(testutil.NewTestEventQueue(), store, tid)
+	sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
+
+	var gotEvents []a2a.Event
+	for ev, err := range sub.Events(t.Context()) {
+		if err != nil {
+			t.Fatalf("sub.Events() error = %v, want nil", err)
+		}
+		gotEvents = append(gotEvents, ev)
+	}
+	if diff := cmp.Diff([]a2a.Event{snap}, gotEvents); diff != "" {
+		t.Fatalf("sub.Events() wrong result (-want +got) diff = %s", diff)
+	}
 }
