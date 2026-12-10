@@ -428,8 +428,9 @@ func TestRequestHandler_SendLiveMessage_ClusterReaderTimesOutWhileAgentWorks(t *
 	stream.opening(a2a.TaskStateInputRequired)
 
 	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("slow")))
+	// An event written while a timed-out reader is replaced is delivered in the snapshot loaded for the new reader.
 	got := stream.read(2)
-	if got[0] != "message slow" || !strings.HasSuffix(got[1], string(a2a.TaskStateInputRequired)) {
+	if got[0] != "message slow" && got[0] != "task TASK_STATE_INPUT_REQUIRED" || !strings.HasSuffix(got[1], string(a2a.TaskStateInputRequired)) {
 		t.Fatalf("SendLiveMessage() = %q, want the message and an input-required state", got)
 	}
 }
