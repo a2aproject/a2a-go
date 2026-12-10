@@ -1323,7 +1323,11 @@ func openLiveStream(t *testing.T, first *a2apb.StreamRequest) grpc.BidiStreaming
 			if execCtx.StoredTask == nil && !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
 				return
 			}
-			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil)
+			state := a2a.TaskStateInputRequired
+			if execCtx.Message.Parts[0].Text() == "done" {
+				state = a2a.TaskStateCompleted
+			}
+			yield(a2a.NewStatusUpdateEvent(execCtx, state, nil), nil)
 		}
 	})
 	client := startTestServer(t, v11Handler{a2asrv.NewHandler(executor)})
@@ -1407,10 +1411,17 @@ func TestGrpcHandler_SendLiveMessage(t *testing.T) {
 	if err := stream.Send(liveMessage("m3", "again")); err != nil {
 		t.Fatalf("stream.Send() error = %v, want nil", err)
 	}
+	want = []string{"message again", "status TASK_STATE_INPUT_REQUIRED"}
+	if diff := cmp.Diff(want, recvLive(t, stream, 2)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+	if err := stream.Send(liveMessage("m4", "done")); err != nil {
+		t.Fatalf("stream.Send() error = %v, want nil", err)
+	}
 	if err := stream.CloseSend(); err != nil {
 		t.Fatalf("stream.CloseSend() error = %v, want nil", err)
 	}
-	want = []string{"message again", "status TASK_STATE_INPUT_REQUIRED"}
+	want = []string{"message done", "status TASK_STATE_COMPLETED"}
 	if diff := cmp.Diff(want, recvLive(t, stream, 2)); diff != "" {
 		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
 	}
