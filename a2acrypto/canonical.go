@@ -17,6 +17,7 @@ package a2acrypto
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -72,10 +73,18 @@ func writeJCS(w io.Writer, v any) error {
 		_, err := w.Write([]byte("false"))
 		return err
 	case json.Number:
-		_, err := w.Write([]byte(canonicalNumber(val)))
+		s, err := canonicalNumber(val)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write([]byte(s))
 		return err
 	case float64:
-		_, err := w.Write([]byte(canonicalFloat(val)))
+		s, err := canonicalFloat(val)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write([]byte(s))
 		return err
 	case string:
 		return writeJCSString(w, val)
@@ -227,10 +236,17 @@ func utf16Compare(a, b string) int {
 // canonicalNumber formats a json.Number per RFC 8785 §3.2.2.3, serializing from
 // its binary64 value rather than the decimal token, which diverge for integers
 // >= 2^53 (2^60 -> "1152921504606847000").
-func canonicalNumber(n json.Number) string {
+func canonicalNumber(n json.Number) (string, error) {
 	f, err := strconv.ParseFloat(string(n), 64)
 	if err != nil {
-		return string(n)
+		// RFC 8785 3.2.2.3: numbers outside the IEEE 754 double range are
+		// Infinity (or NaN), and both MUST end with an error. Returning the
+		// token here would make any spelling of Infinity a valid signing input.
+		var numErr *strconv.NumError
+		if errors.As(err, &numErr) && numErr.Err == strconv.ErrRange {
+			return "", fmt.Errorf("number %q is outside the binary64 range: RFC 8785 3.2.2.3 requires an error", string(n))
+		}
+		return "", fmt.Errorf("invalid JSON number %q: %w", string(n), err)
 	}
 	return canonicalFloat(f)
 }
@@ -238,14 +254,17 @@ func canonicalNumber(n json.Number) string {
 // canonicalFloat formats a float64 per RFC 8785 §3.2.2.2 (ECMAScript
 // Number::toString): decimal for 1e-6 <= |x| < 1e21, exponential otherwise, and
 // -0 as 0. strconv's 'g' format diverges in all three regions.
-func canonicalFloat(f float64) string {
+func canonicalFloat(f float64) (string, error) {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return "", fmt.Errorf("number %v is not representable in JCS: RFC 8785 3.2.2.3 requires an error", f)
+	}
 	if f == 0 {
-		return "0"
+		return "0", nil
 	}
 	if abs := math.Abs(f); abs >= 1e-6 && abs < 1e21 {
-		return strconv.FormatFloat(f, 'f', -1, 64)
+		return strconv.FormatFloat(f, 'f', -1, 64), nil
 	}
-	return normalizeExponent(strconv.FormatFloat(f, 'e', -1, 64))
+	return normalizeExponent(strconv.FormatFloat(f, 'e', -1, 64)), nil
 }
 
 // normalizeExponent strips leading zeros from the exponent ("1e-07" -> "1e-7"),

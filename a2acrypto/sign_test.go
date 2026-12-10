@@ -267,7 +267,11 @@ func TestCanonicalNumber_integers_serialize_from_binary64(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := canonicalNumber(tc.in); got != tc.want {
+			got, err := canonicalNumber(tc.in)
+			if err != nil {
+				t.Fatalf("canonicalNumber(%s) returned %v, want %s", tc.in, err, tc.want)
+			}
+			if got != tc.want {
 				t.Errorf("canonicalNumber(%s) = %s, want %s", tc.in, got, tc.want)
 			}
 		})
@@ -296,7 +300,11 @@ func TestCanonical_float_matches_rfc8785(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := canonicalFloat(tc.in); got != tc.want {
+			got, err := canonicalFloat(tc.in)
+			if err != nil {
+				t.Fatalf("canonicalFloat(%v) returned %v, want %s", tc.in, err, tc.want)
+			}
+			if got != tc.want {
 				t.Errorf("canonicalFloat(%v) = %s, want %s", tc.in, got, tc.want)
 			}
 		})
