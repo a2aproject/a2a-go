@@ -217,34 +217,13 @@ func TestRequestHandler_SendLiveMessage(t *testing.T) {
 				stream.end()
 			})
 
-			t.Run("uplink closed while the task waits for input ends the stream", func(t *testing.T) {
-				t.Parallel()
-				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
-				store := testutil.NewTestTaskStore().WithTasks(t, task)
-				store.GetFunc = func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
-					time.Sleep(30 * time.Millisecond)
-					return store.InMemory.Get(ctx, taskID)
-				}
-				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
-				stream := openLiveStream(t, handler, liveRequest(task, "again"))
-				close(stream.requests)
-
-				for _, err, ok := stream.next(); ok; _, err, ok = stream.next() {
-					if err != nil {
-						t.Fatalf("SendLiveMessage() error = %v, want nil", err)
-					}
-				}
-				if got := store.MustGet(t, task.ID).Task.Status.State; got != a2a.TaskStateInputRequired {
-					t.Fatalf("store.Get() state = %v, want %v", got, a2a.TaskStateInputRequired)
-				}
-			})
-
-			t.Run("subscribe delivers executions started by other callers", func(t *testing.T) {
+			t.Run("half-closed subscribe delivers executions started by other callers", func(t *testing.T) {
 				t.Parallel()
 				task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
 				store := testutil.NewTestTaskStore().WithTasks(t, task)
 				handler := newLiveHandler(t, newLiveAgent(), cluster, store)
 				stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
+				close(stream.requests)
 
 				if diff := cmp.Diff([]string{"task TASK_STATE_INPUT_REQUIRED"}, stream.read(1)); diff != "" {
 					t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
@@ -449,12 +428,10 @@ func TestRequestHandler_SendLiveMessage_ClusterReaderTimesOutWhileAgentWorks(t *
 	stream.opening(a2a.TaskStateInputRequired)
 
 	stream.requests <- a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("slow")))
-	close(stream.requests)
 	got := stream.read(2)
 	if got[0] != "message slow" || !strings.HasSuffix(got[1], string(a2a.TaskStateInputRequired)) {
 		t.Fatalf("SendLiveMessage() = %q, want the message and an input-required state", got)
 	}
-	stream.end()
 }
 
 func TestRequestHandler_SendLiveMessage_SubscribeAfterInterruptedExecutionContinues(t *testing.T) {

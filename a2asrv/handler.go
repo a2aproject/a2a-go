@@ -66,6 +66,7 @@ type RequestHandler interface {
 
 	// SendLiveMessage handles the 'SendLiveMessage' protocol method. The first uplink request opens the stream
 	// and binds it to a task. The downlink can contain [a2a.StreamError] rejections of single requests.
+	// The end of the uplink ends only the input: events are delivered until the task reaches a terminal state.
 	// A returned error ends the stream. The uplink must stop when the context is done.
 	SendLiveMessage(context.Context, iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error]
 

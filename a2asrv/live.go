@@ -107,7 +107,7 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 	var uplink <-chan uplinkItem // later requests are handled after the opening event binds the stream
 	var watching <-chan struct{} // set while a request waits for the opening execution to end
 	var pending uplinkItem
-	opened, uplinkClosed := false, false
+	opened := false
 	for {
 		in := uplink
 		if s.starting {
@@ -128,12 +128,9 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 			if !opened {
 				opened, uplink = true, requests
 			}
-			if uplinkClosed && s.idle() {
-				return
-			}
 		case rejection := <-s.rejections:
 			s.busy = false
-			if !s.yield(rejection, nil) || (uplinkClosed && s.idle()) {
+			if !s.yield(rejection, nil) {
 				return
 			}
 		case rejection := <-s.starts:
@@ -146,11 +143,8 @@ func (s *liveSession) run(ctx context.Context, cancel context.CancelFunc, reques
 				return
 			}
 		case item, ok := <-in:
-			if !ok {
-				uplink, uplinkClosed = nil, true
-				if s.idle() {
-					return
-				}
+			if !ok { // a closed uplink ends only the input, events are delivered until the task ends
+				uplink = nil
 				continue
 			}
 			// A request sent in response to an interrupted state waits for the opening execution to end.
