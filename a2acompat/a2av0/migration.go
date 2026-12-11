@@ -434,7 +434,7 @@ func fromV1Payload(payload any) (any, error) {
 		return FromV1SubscribeToTaskRequest(v), nil
 	case *a2a.SendMessageRequest:
 		return FromV1SendMessageRequest(v), nil
-	case *a2a.GetExtendedAgentCardRequest:
+	case *a2a.GetExtendedAgentCardRequest, *a2a.StreamRequest:
 		// No legacy equivalent; return nil so the original v1 payload is preserved.
 		return nil, nil
 	case *a2a.GetTaskPushConfigRequest:

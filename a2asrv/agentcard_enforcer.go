@@ -76,15 +76,28 @@ func (a *agentCardEnforcer) checkPushConfig(callCtx *CallContext, req *Request) 
 		return nil
 	}
 	switch callCtx.Method() {
-	case "SendMessage", "SendStreamingMessage":
-		if req == nil || req.Payload == nil {
-			return nil
-		}
-		r, ok := req.Payload.(*a2a.SendMessageRequest)
-		if !ok || r == nil || r.Config == nil || r.Config.PushConfig == nil {
+	case "SendMessage", "SendStreamingMessage", "SendLiveMessage":
+		r := sendMessageRequest(req)
+		if r == nil || r.Config == nil || r.Config.PushConfig == nil {
 			return nil
 		}
 		return a2a.ErrPushNotificationNotSupported
+	}
+	return nil
+}
+
+// sendMessageRequest returns the message request of a SendMessage, SendStreamingMessage or SendLiveMessage call.
+func sendMessageRequest(req *Request) *a2a.SendMessageRequest {
+	if req == nil {
+		return nil
+	}
+	switch v := req.Payload.(type) {
+	case *a2a.SendMessageRequest:
+		return v
+	case *a2a.StreamRequest:
+		if v != nil {
+			return v.Request
+		}
 	}
 	return nil
 }
@@ -94,7 +107,7 @@ func (a *agentCardEnforcer) checkCapabilities(ctx context.Context, callCtx *Call
 		return err
 	}
 	switch callCtx.Method() {
-	case "SendStreamingMessage", "SubscribeToTask":
+	case "SendStreamingMessage", "SubscribeToTask", "SendLiveMessage":
 		if !a.capabilities.Streaming {
 			return a2a.ErrUnsupportedOperation
 		}
@@ -131,12 +144,9 @@ func (a *agentCardEnforcer) checkInputModes(callCtx *CallContext, req *Request) 
 		return nil
 	}
 	switch callCtx.Method() {
-	case "SendMessage", "SendStreamingMessage":
-		if req == nil || req.Payload == nil {
-			return nil
-		}
-		r, ok := req.Payload.(*a2a.SendMessageRequest)
-		if !ok || r == nil || r.Message == nil {
+	case "SendMessage", "SendStreamingMessage", "SendLiveMessage":
+		r := sendMessageRequest(req)
+		if r == nil || r.Message == nil {
 			return nil
 		}
 		if err := validateMediaTypes(a.inputModes, r.Message); err != nil {

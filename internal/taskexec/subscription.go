@@ -261,7 +261,7 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			if !yield(msg.Event, nil) {
 				return
 			}
-			if a2aevent.IsFinal(msg.Event) {
+			if a2aevent.IsTerminal(msg.Event) {
 				return
 			}
 		}

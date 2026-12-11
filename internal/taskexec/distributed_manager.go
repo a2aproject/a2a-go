@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"time"
 
@@ -167,6 +168,29 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 		sub.genGuard = newGenerationGuard(m.taskStore, taskID, *req.Config.IfGenerationMatch, msg.ID)
 	}
 	return sub, nil
+}
+
+// Watch implements [Manager.Watch]. Event queues are not destroyed in cluster mode, so the reader created when Watch
+// is called can receive the events of all executions. A reader can still be closed, for example after an inactivity
+// timeout, and is then replaced. The returned sequence must be iterated to close the reader.
+func (m *distributedManager) Watch(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) iter.Seq2[a2a.Event, error] {
+	queue, err := m.queueManager.CreateReader(ctx, taskID)
+	w := newTaskWatcher(ctx, m.taskStore, taskID, after)
+	return func(yield func(a2a.Event, error) bool) {
+		w.yield = yield
+		for {
+			if err != nil {
+				yield(nil, fmt.Errorf("failed to get event queue: %w", err))
+				return
+			}
+			ok := w.yieldQueue(ctx, queue, true)
+			safeCloseReader(ctx, queue)
+			if !ok {
+				return
+			}
+			queue, err = m.queueManager.CreateReader(ctx, taskID)
+		}
+	}
 }
 
 func (m *distributedManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {

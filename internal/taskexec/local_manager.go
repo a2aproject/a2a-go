@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -62,6 +63,7 @@ type localManager struct {
 	executions   map[a2a.TaskID]*localExecution
 	cancelations map[a2a.TaskID]*cancelation
 	limiter      *concurrencyLimiter
+	watchers     map[a2a.TaskID]map[*localWatcher]struct{}
 }
 
 type cancelation struct {
@@ -81,6 +83,8 @@ type localExecution struct {
 	// exiting flag is set to true after we know the execution is about to finish.
 	// a fast client might attempt to send a follow-up before the execution gets unregistered.
 	exiting atomic.Bool
+	// closing is set under the manager mutex before the event queue is destroyed.
+	closing bool
 }
 
 var _ Manager = (*localManager)(nil)
@@ -110,6 +114,7 @@ func NewLocalManager(cfg LocalManagerConfig) Manager {
 		limiter:           newConcurrencyLimiter(cfg.ConcurrencyConfig),
 		executions:        make(map[a2a.TaskID]*localExecution),
 		cancelations:      make(map[a2a.TaskID]*cancelation),
+		watchers:          make(map[a2a.TaskID]map[*localWatcher]struct{}),
 	}
 	if manager.queueManager == nil {
 		manager.queueManager = eventqueue.NewInMemoryManager()
@@ -147,6 +152,119 @@ func (m *localManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTask
 	subscription.startWithTask = true
 	subscription.lastSeenGen = req.LastSeenGeneration
 	return subscription, nil
+}
+
+// Watch implements [Manager.Watch]. The event queue of a task is destroyed when its execution ends, so the watch
+// is registered when Watch is called and every execution started after it creates a reader for the watch before
+// it starts. The returned sequence must be iterated to release the registration.
+func (m *localManager) Watch(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) iter.Seq2[a2a.Event, error] {
+	watcher, queue, err := m.addWatcher(ctx, taskID)
+	w := newTaskWatcher(ctx, m.store, taskID, after)
+	return func(yield func(a2a.Event, error) bool) {
+		defer m.removeWatcher(ctx, taskID, watcher)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		w.yield = yield
+		snapshot := true
+		for {
+			var next <-chan watchItem
+			if queue != nil {
+				ok := w.yieldQueue(ctx, queue, snapshot)
+				closeWatchQueue(ctx, queue)
+				if !ok {
+					return
+				}
+				next = watcher.next
+			}
+			if !w.yieldSnapshot(ctx, next) {
+				return
+			}
+			select {
+			case item := <-watcher.next:
+				queue, snapshot = item.queue, item.snapshot
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+// watchItem is handed over to a watcher when an execution starts. A nil queue means the task can have changed
+// without an execution, for example by a cancelation.
+type watchItem struct {
+	queue    eventqueue.Reader
+	snapshot bool
+}
+
+type localWatcher struct {
+	next chan watchItem
+}
+
+// addWatcher registers a watcher and returns a reader of the running execution's events. The reader is not created
+// for a closing execution, because its queue can already be destroyed.
+func (m *localManager) addWatcher(ctx context.Context, taskID a2a.TaskID) (*localWatcher, eventqueue.Reader, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	watcher := &localWatcher{next: make(chan watchItem, 1)}
+	if m.watchers[taskID] == nil {
+		m.watchers[taskID] = make(map[*localWatcher]struct{})
+	}
+	m.watchers[taskID][watcher] = struct{}{}
+	if execution, ok := m.executions[taskID]; ok && !execution.closing {
+		queue, err := m.queueManager.CreateReader(ctx, taskID)
+		if err != nil {
+			return watcher, nil, fmt.Errorf("failed to create a queue reader: %w", err)
+		}
+		return watcher, queue, nil
+	}
+	return watcher, nil, nil
+}
+
+func (m *localManager) removeWatcher(ctx context.Context, taskID a2a.TaskID, watcher *localWatcher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.watchers[taskID], watcher)
+	if len(m.watchers[taskID]) == 0 {
+		delete(m.watchers, taskID)
+	}
+	select {
+	case item := <-watcher.next:
+		closeWatchQueue(ctx, item.queue)
+	default:
+	}
+}
+
+// notifyWatchersLocked hands over a reader of a starting execution's events, or a nil queue if the task changed
+// without an execution. An item which was not taken yet is replaced, and the watcher then loads a snapshot first.
+func (m *localManager) notifyWatchersLocked(ctx context.Context, taskID a2a.TaskID, started bool) {
+	for watcher := range m.watchers[taskID] {
+		item := watchItem{}
+		if started {
+			queue, err := m.queueManager.CreateReader(ctx, taskID)
+			if err != nil {
+				log.Warn(ctx, "failed to create a watch queue reader", "error", err)
+			}
+			item.queue = queue
+		}
+		select {
+		case old := <-watcher.next:
+			closeWatchQueue(ctx, old.queue)
+			item.snapshot = true
+		default:
+		}
+		watcher.next <- item
+	}
+}
+
+func closeWatchQueue(ctx context.Context, queue eventqueue.Reader) {
+	if queue == nil {
+		return
+	}
+	if err := queue.Close(); err != nil {
+		log.Warn(ctx, "watch queue close failed", "error", err)
+	}
 }
 
 // Execute starts two goroutine in a detached context. One will invoke [Executor] for event generation and
@@ -222,6 +340,7 @@ func (m *localManager) createExecution(ctx context.Context, tid a2a.TaskID, req 
 
 	execution := newLocalExecution(m.queueManager, m.store, tid, req)
 	m.executions[tid] = execution
+	m.notifyWatchersLocked(ctx, tid, true)
 
 	return execution, nil
 }
@@ -259,6 +378,9 @@ func (m *localManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (
 }
 
 func (m *localManager) cleanupExecution(ctx context.Context, execution *localExecution) {
+	m.mu.Lock()
+	execution.closing = true
+	m.mu.Unlock()
 	m.destroyQueue(ctx, execution.tid)
 	execution.pipe.Close()
 
@@ -328,6 +450,7 @@ func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 		m.mu.Lock()
 		delete(m.cancelations, cancel.req.ID)
 		cancel.result.signalDone()
+		m.notifyWatchersLocked(ctx, cancel.req.ID, false)
 		m.mu.Unlock()
 	}()
 

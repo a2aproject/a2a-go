@@ -113,19 +113,32 @@ func TestPullQueue_SubscribeToTask(t *testing.T) {
 			},
 		},
 		{
-			name: "input required snapshot",
+			name: "input required snapshot then next execution events",
 			snapshotFn: func(taskID a2a.TaskID) *a2a.Task {
 				return &a2a.Task{
 					ID:     taskID,
 					Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired},
 				}
 			},
+			eventsFn: func(taskID a2a.TaskID) []*eventqueue.Message {
+				return []*eventqueue.Message{
+					{
+						Event:       &a2a.TaskStatusUpdateEvent{TaskID: taskID, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+						TaskVersion: 2,
+					},
+					{
+						Event:       newFinalEvent(taskID, "Done"),
+						TaskVersion: 3,
+					},
+				}
+			},
 			wantEventsFn: func(taskID a2a.TaskID) []a2a.Event {
 				return []a2a.Event{
 					&a2a.Task{ID: taskID, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
+					&a2a.TaskStatusUpdateEvent{TaskID: taskID, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+					newFinalEvent(taskID, "Done"),
 				}
 			},
-			wantErr: eventqueue.ErrQueueClosed,
 		},
 		{
 			name: "stream ending with message",

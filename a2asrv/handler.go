@@ -64,6 +64,12 @@ type RequestHandler interface {
 	// SendStreamingMessage handles the 'SendStreamingMessage' protocol method (streaming).
 	SendStreamingMessage(context.Context, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error]
 
+	// SendLiveMessage handles the 'SendLiveMessage' protocol method. The first uplink request opens the stream
+	// and binds it to a task. The downlink can contain [a2a.StreamError] rejections of single requests.
+	// The end of the uplink ends only the input: events are delivered until the task reaches a terminal state.
+	// A returned error ends the stream. The uplink must stop when the context is done.
+	SendLiveMessage(context.Context, iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error]
+
 	// GetTaskPushConfig handles the `GetTaskPushNotificationConfig` protocol method.
 	GetTaskPushConfig(context.Context, *a2a.GetTaskPushConfigRequest) (*a2a.PushConfig, error)
 
@@ -468,6 +474,20 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 				return
 			}
 		}
+	}
+}
+
+// SendLiveMessage implements RequestHandler.
+func (h *defaultRequestHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if !callerSupports11(ctx) {
+			yield(nil, fmt.Errorf("SendLiveMessage requires A2A 1.1 or later: %w", a2a.ErrVersionNotSupported))
+			return
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s := &liveSession{h: h, yield: yield, rejections: make(chan *a2a.StreamError), starts: make(chan *a2a.StreamError), watching: make(chan struct{})}
+		s.run(ctx, cancel, readUplink(ctx, uplink))
 	}
 }
 

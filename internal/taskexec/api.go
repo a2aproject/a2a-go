@@ -38,6 +38,11 @@ type Manager interface {
 	Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error)
 	// Cancel requests a task cancelation.
 	Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error)
+	// Watch yields the events of the task with a generation after the provided one, across executions, until the task
+	// reaches a terminal state or ctx is done. It is registered for the events when it is called, so executions which
+	// start after the call are delivered in full. Other changes are delivered as a snapshot of the stored task.
+	// The returned sequence must be iterated.
+	Watch(ctx context.Context, taskID a2a.TaskID, after a2a.TaskGeneration) iter.Seq2[a2a.Event, error]
 }
 
 // Subscription encapsulates the logic of subscribing to execution events.

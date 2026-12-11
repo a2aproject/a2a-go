@@ -119,6 +119,112 @@ func (h *InterceptedHandler) SubscribeToTask(ctx context.Context, req *a2a.Subsc
 	}
 }
 
+// SendLiveMessage implements RequestHandler. The first request is intercepted as a streaming call: interceptors
+// run before it and after every downlink event. Every later request runs the interceptors before it is handled,
+// and a rejection is sent to the client as an [a2a.StreamError].
+func (h *InterceptedHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		requests := readUplink(ctx, uplink)
+		first, ok := <-requests
+		if !ok {
+			return
+		}
+		if first.err == nil && first.req == nil {
+			first.err = fmt.Errorf("stream request is required: %w", a2a.ErrInvalidParams)
+		}
+		if first.err != nil {
+			yield(nil, first.err)
+			return
+		}
+		ctx, callCtx := attachMethodCallContext(ctx, "SendLiveMessage", first.req.Tenant)
+		if err := checkProtocolVersion(callCtx); err != nil {
+			yield(nil, err)
+			return
+		}
+		if msg := first.req.Request; msg != nil && msg.Message != nil {
+			ctx = h.withLoggerContext(
+				ctx,
+				slog.String("message_id", msg.Message.ID),
+				slog.String("task_id", string(msg.Message.TaskID)),
+				slog.String("context_id", msg.Message.ContextID),
+			)
+		} else if first.req.Subscribe != nil {
+			ctx = h.withLoggerContext(ctx, slog.String("task_id", string(first.req.Subscribe.ID)))
+		} else {
+			ctx = h.withLoggerContext(ctx)
+		}
+		later := h.interceptLater(ctx, callCtx, requests)
+		streamCall(ctx, callCtx, h, first.req, func(ctx context.Context, first *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
+			return h.Handler.SendLiveMessage(ctx, func(yield func(*a2a.StreamRequest, error) bool) {
+				if !yield(first, nil) {
+					return
+				}
+				for req, err := range later {
+					if !yield(req, err) {
+						return
+					}
+				}
+			})
+		}, yield)
+	}
+}
+
+func (h *InterceptedHandler) interceptLater(ctx context.Context, callCtx *CallContext, requests <-chan uplinkItem) iter.Seq2[*a2a.StreamRequest, error] {
+	return func(yield func(*a2a.StreamRequest, error) bool) {
+		for item := range requests {
+			if item.err == nil {
+				var forward bool
+				if forward, item.req, item.err = h.interceptRequest(ctx, callCtx, item.req); !forward {
+					continue
+				}
+			}
+			if !yield(item.req, item.err) {
+				return
+			}
+		}
+	}
+}
+
+// interceptRequest runs the interceptors and plugins on a later uplink request. It returns the request to handle,
+// or a *liveRejection if the request was rejected. A request answered by an interceptor with a value other than
+// an [a2a.StreamError] is not forwarded.
+func (h *InterceptedHandler) interceptRequest(ctx context.Context, callCtx *CallContext, req *a2a.StreamRequest) (bool, *a2a.StreamRequest, error) {
+	var accepted *a2a.StreamRequest
+	accept := func(_ context.Context, _ *CallContext, r Request) iter.Seq2[any, error] {
+		return func(func(any, error) bool) {
+			accepted, _ = r.Payload.(*a2a.StreamRequest)
+		}
+	}
+	// Executions read the call context concurrently, so interceptors of a later request get a copy of it. The
+	// extensions they activate are added to the call context.
+	reqCallCtx := &CallContext{
+		method:              callCtx.method,
+		svcParams:           callCtx.svcParams,
+		activatedExtensions: callCtx.Extensions().ActivatedURIs(),
+		User:                callCtx.User,
+		ProtocolVersion:     callCtx.ProtocolVersion,
+		tenant:              callCtx.tenant,
+	}
+	ctx = context.WithValue(ctx, callContextKeyType{}, reqCallCtx)
+	defer func() {
+		for _, uri := range reqCallCtx.Extensions().ActivatedURIs() {
+			callCtx.Extensions().Activate(&a2a.AgentExtension{URI: uri})
+		}
+	}()
+	for result, err := range wrapCall(h, accept)(ctx, reqCallCtx, Request{Payload: req}) {
+		if err != nil {
+			return true, nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}
+		}
+		if rejection, ok := result.(*a2a.StreamError); ok {
+			return true, nil, &liveRejection{event: rejection}
+		}
+		return false, nil, nil
+	}
+	return true, accepted, nil
+}
+
 // GetTaskPushConfig implements RequestHandler.
 func (h *InterceptedHandler) GetTaskPushConfig(ctx context.Context, req *a2a.GetTaskPushConfigRequest) (*a2a.PushConfig, error) {
 	ctx, callCtx := attachMethodCallContext(ctx, "GetTaskPushConfig", req.Tenant)

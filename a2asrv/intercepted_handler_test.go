@@ -37,6 +37,7 @@ type mockHandler struct {
 	ListTasksFn            func(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error)
 	SendMessageFn          func(context.Context, *a2a.SendMessageRequest) (a2a.SendMessageResult, error)
 	SendStreamingMessageFn func(context.Context, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error]
+	SendLiveMessageFn      func(context.Context, iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error]
 }
 
 var _ RequestHandler = (*mockHandler)(nil)
@@ -80,6 +81,16 @@ func (h *mockHandler) SendMessage(ctx context.Context, req *a2a.SendMessageReque
 		return nil, h.resultErr
 	}
 	return &a2a.Task{}, nil
+}
+
+func (h *mockHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	if h.SendLiveMessageFn != nil {
+		return h.SendLiveMessageFn(ctx, uplink)
+	}
+	return func(yield func(a2a.Event, error) bool) {
+		h.lastCallContext, _ = CallContextFrom(ctx)
+		yield(nil, h.resultErr)
+	}
 }
 
 func (h *mockHandler) SendStreamingMessage(ctx context.Context, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
@@ -208,6 +219,15 @@ var methodCalls = []struct {
 		method: "SendStreamingMessage",
 		call: func(ctx context.Context, h RequestHandler) (any, error) {
 			return handleSingleItemSeq(h.SendStreamingMessage(ctx, &a2a.SendMessageRequest{}))
+		},
+	},
+	{
+		method: "SendLiveMessage",
+		call: func(ctx context.Context, h RequestHandler) (any, error) {
+			uplink := func(yield func(*a2a.StreamRequest, error) bool) {
+				yield(a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser)), nil)
+			}
+			return handleSingleItemSeq(h.SendLiveMessage(ctx, uplink))
 		},
 	},
 	{
