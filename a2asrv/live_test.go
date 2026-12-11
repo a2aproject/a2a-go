@@ -70,18 +70,36 @@ func newLiveHandler(t *testing.T, executor AgentExecutor, cluster bool, store *t
 	return NewHandler(executor, opts...)
 }
 
-// newLiveInputHandler creates a handler with live input. In cluster mode its work queue runs executions in process.
-func newLiveInputHandler(t *testing.T, executor AgentExecutor, cluster bool, store *testutil.TestTaskStore, opts ...RequestHandlerOption) RequestHandler {
+// liveCluster is the cluster setup of a handler with live input.
+type liveCluster string
+
+const (
+	noCluster        liveCluster = "local"
+	inProcessCluster liveCluster = "in-process cluster"
+	pullCluster      liveCluster = "pull cluster"
+)
+
+// newLiveInputHandler creates a handler with live input. With inProcessCluster its work queue runs executions in
+// process. With pullCluster it runs no executions: they run on a worker handler which shares the task store, the event
+// queues and the work queue.
+func newLiveInputHandler(t *testing.T, executor AgentExecutor, cluster liveCluster, store *testutil.TestTaskStore, opts ...RequestHandlerOption) RequestHandler {
 	t.Helper()
 	opts = append(opts, WithLiveInput())
-	if !cluster {
+	queues := newCleanableQueueManager(t)
+	withQueue := func(queue workqueue.Queue) []RequestHandlerOption {
+		return append(slices.Clone(opts), WithClusterMode(ClusterConfig{QueueManager: queues, WorkQueue: queue, TaskStore: store}))
+	}
+	switch cluster {
+	case inProcessCluster:
+		return NewHandler(executor, withQueue(workqueue.NewInMemory(nil))...)
+	case pullCluster:
+		inputs := testutil.NewInputQueue()
+		t.Cleanup(inputs.Close)
+		NewHandler(executor, withQueue(workqueue.NewPullQueue(inputs, nil))...)
+		return NewHandler(executor, withQueue(workqueue.NewPullQueue(inputs.WriteOnly(), nil))...)
+	default:
 		return newLiveHandler(t, executor, false, store, opts...)
 	}
-	return NewHandler(executor, append(opts, WithClusterMode(ClusterConfig{
-		QueueManager: newCleanableQueueManager(t),
-		WorkQueue:    workqueue.NewInMemory(nil),
-		TaskStore:    store,
-	}))...)
 }
 
 // liveStream sends requests to SendLiveMessage and reads its events one at a time.
@@ -617,15 +635,15 @@ func newBlockingAgent(release <-chan struct{}, final a2a.TaskState, followUps ch
 
 func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 	t.Parallel()
-	for _, cluster := range []bool{false, true} {
-		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+	for _, cluster := range []liveCluster{noCluster, inProcessCluster, pullCluster} {
+		t.Run(string(cluster), func(t *testing.T) {
 			t.Parallel()
 			testLiveInput(t, cluster)
 		})
 	}
 }
 
-func testLiveInput(t *testing.T, cluster bool) {
+func testLiveInput(t *testing.T, cluster liveCluster) {
 	t.Run("input is delivered to the running execution", func(t *testing.T) {
 		t.Parallel()
 		var executions atomic.Int32
@@ -947,7 +965,7 @@ func TestRequestHandler_SendLiveMessage_ClusterInputAfterCancelIsRejected(t *tes
 			}
 		}
 	}}
-	handler := newLiveInputHandler(t, agent, true, testutil.NewTestTaskStore())
+	handler := newLiveInputHandler(t, agent, inProcessCluster, testutil.NewTestTaskStore())
 	stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
 	task := stream.opening(a2a.TaskStateWorking).(*a2a.Task)
 	if _, err := handler.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task.ID}); err != nil {
@@ -1005,7 +1023,7 @@ func TestRequestHandler_SendLiveMessage_ClusterLaterRequestStoredBeforeSnapshot(
 	}}
 	store := testutil.NewTestTaskStore().WithTasks(t, task)
 	delayFrontendSnapshots(store, func(task *a2a.Task) bool { return len(task.Timeline) > 0 }) // the first request
-	handler := newLiveInputHandler(t, agent, true, store)
+	handler := newLiveInputHandler(t, agent, inProcessCluster, store)
 	stream := openLiveStreamWithContext(t, context.WithValue(t.Context(), frontendCtxKey{}, true), handler, a2a.NewLiveSubscribe(task.ID))
 	stream.read(1)
 

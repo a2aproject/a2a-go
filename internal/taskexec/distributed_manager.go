@@ -28,6 +28,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/limiter"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
 
@@ -47,8 +48,8 @@ type DistributedManagerConfig struct {
 	// configured duration. The terminating cause is [ErrAgentInactivityTimeout].
 	// A value of 0 disables the watcher, preserving prior behavior.
 	AgentInactivityTimeout time.Duration
-	// LiveInput makes Offer deliver requests to executions running in this process. WorkQueue must run the handler in
-	// the process which writes the work and take a per-task execute lease in Write.
+	// LiveInput makes Offer deliver requests to executions running in this process, or route them through WorkQueue
+	// if it supports it. WorkQueue must support live input (see [SupportsLiveInput]).
 	LiveInput bool
 }
 
@@ -58,6 +59,31 @@ const (
 	leaseAttempts   = 10
 	leaseRetryDelay = 5 * time.Millisecond
 )
+
+const (
+	inputReadRetryDelay    = time.Second
+	inputSettlementTimeout = 30 * time.Second
+)
+
+var errExecutionEnded = errors.New("the execution ended before the input was handled")
+
+// SupportsLiveInput reports whether live input can be delivered with the work queue in cluster mode: it runs the
+// handler in the process which writes the work, or it routes input to the process which runs the execution.
+func SupportsLiveInput(q workqueue.Queue) bool {
+	if q, ok := q.(interface{ RunsInProcess(live.InProcess) bool }); ok && q.RunsInProcess(live.InProcess{}) {
+		return true
+	}
+	return inputReader(q) != nil
+}
+
+func inputReader(q workqueue.Queue) workqueue.InputReadWriter {
+	if q, ok := q.(interface {
+		InputReader(live.RoutedInput) workqueue.InputReadWriter
+	}); ok {
+		return q.InputReader(live.RoutedInput{})
+	}
+	return nil
+}
 
 type distributedManager struct {
 	workHandler  *workQueueHandler
@@ -95,7 +121,8 @@ func (m *distributedManager) Resubscribe(ctx context.Context, req *a2a.Subscribe
 }
 
 // Offer implements [Manager.Offer]. With live input, a request for a task whose execution runs in this process is
-// delivered to it like in local mode. Otherwise it acts like Execute.
+// delivered to it like in local mode. Otherwise, if the work queue routes input, it is written as an input payload.
+// Otherwise it acts like Execute.
 func (m *distributedManager) Offer(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
 	if !m.workHandler.liveInput {
 		return m.Execute(ctx, req)
@@ -107,6 +134,9 @@ func (m *distributedManager) Offer(ctx context.Context, req *a2a.SendMessageRequ
 				return sub, err
 			}
 			continue // the execution ended before the input was processed
+		}
+		if tid != "" && m.workHandler.inputs != nil {
+			return m.execute(ctx, req, workqueue.PayloadTypeInput)
 		}
 		sub, err := m.Execute(ctx, req)
 		if attempt >= leaseAttempts || !errors.Is(err, workqueue.ErrLeaseAlreadyTaken) {
@@ -121,6 +151,10 @@ func (m *distributedManager) Offer(ctx context.Context, req *a2a.SendMessageRequ
 }
 
 func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	return m.execute(ctx, req, workqueue.PayloadTypeExecute)
+}
+
+func (m *distributedManager) execute(ctx context.Context, req *a2a.SendMessageRequest, payloadType workqueue.PayloadType) (Subscription, error) {
 	if req == nil || req.Message == nil {
 		return nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
 	}
@@ -136,7 +170,11 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	msg := req.Message
 	var fromVersion taskstore.TaskVersion
 	if !isNewTask {
-		taskStoreTask, err := taskstore.GetView(ctx, m.taskStore, msg.TaskID, a2a.TaskViewSummary)
+		view := a2a.TaskViewSummary
+		if payloadType == workqueue.PayloadTypeInput {
+			view = a2a.TaskViewFull
+		}
+		taskStoreTask, err := taskstore.GetView(ctx, m.taskStore, msg.TaskID, view)
 		if err != nil {
 			return nil, fmt.Errorf("task loading failed: %w", err)
 		}
@@ -147,6 +185,10 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 
 		if msg.ContextID != "" && msg.ContextID != storedTask.ContextID {
 			return nil, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
+		}
+
+		if payloadType == workqueue.PayloadTypeInput && MessageRecorded(storedTask, msg.ID) {
+			return deliveredSubscription{tid: msg.TaskID}, nil // accepted like by the worker, which records nothing
 		}
 
 		if err := CheckGeneration(msg.TaskID, req, storedTask.Generation); err != nil {
@@ -172,7 +214,7 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	}
 
 	taskID, err := m.workQueue.Write(ctx, &workqueue.Payload{
-		Type:           workqueue.PayloadTypeExecute,
+		Type:           payloadType,
 		TaskID:         requestedTaskID,
 		ExecuteRequest: req,
 		CallContext:    encodedCtx,

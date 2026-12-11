@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
 
@@ -49,6 +50,18 @@ type ReadWriter interface {
 	Read(context.Context) (Message, error)
 }
 
+// InputReadWriter is a [ReadWriter] which routes live input (see a2asrv.WithLiveInput) to the process which runs
+// the execution of a task. A [PayloadTypeInput] payload is run as a [PayloadTypeExecute] payload when it is returned
+// by Read, so Read must not return input and cancel payloads of a task while an execution of the task is running.
+type InputReadWriter interface {
+	ReadWriter
+	// ReadInput is called while an execution of the task runs in this process. It blocks until a [PayloadTypeInput]
+	// or a [PayloadTypeCancel] payload for the task is available or ctx is done. It returns only payloads of these
+	// types for the task. The implementation decides how to wait (for example, polling or notifications). The message
+	// is returned if the execution ended before it was handled.
+	ReadInput(ctx context.Context, taskID a2a.TaskID) (Message, error)
+}
+
 // PullQueueConfig provides a way to customize pull-queue behavior.
 type PullQueueConfig struct {
 	// ReadRetry configures the behavior of polling loop in case of workqueue Read errors.
@@ -72,7 +85,7 @@ type pullQueue struct {
 }
 
 // NewPullQueue creates a [Queue] implementation which runs a work polling loop until
-// [ErrQueueClosed] is returned from Read.
+// [ErrQueueClosed] is returned from Read. It supports live input only if rw implements [InputReadWriter].
 func NewPullQueue(rw ReadWriter, cfg *PullQueueConfig) Queue {
 	if cfg == nil {
 		cfg = &PullQueueConfig{}
@@ -81,6 +94,13 @@ func NewPullQueue(rw ReadWriter, cfg *PullQueueConfig) Queue {
 		cfg.ReadRetry = defaultExponentialBackoff
 	}
 	return &pullQueue{ReadWriter: rw, config: cfg}
+}
+
+// InputReader marks the queue for live input in cluster mode (see [live.RoutedInput]). It returns nil if the
+// [ReadWriter] is not an [InputReadWriter].
+func (q *pullQueue) InputReader(live.RoutedInput) InputReadWriter {
+	rw, _ := q.ReadWriter.(InputReadWriter)
+	return rw
 }
 
 func (q *pullQueue) RegisterHandler(cfg HandlerConfig, handlerFn HandlerFn) {

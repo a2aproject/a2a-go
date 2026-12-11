@@ -37,6 +37,10 @@ type workQueueHandler struct {
 	panicHandler      PanicHandlerFn
 	inactivityTimeout time.Duration
 	liveInput         bool
+	// inputs is set if the work queue routes live input to the process which runs the execution of a task.
+	inputs   workqueue.InputReadWriter
+	ctxCodec ContextCodec
+	logger   *slog.Logger
 
 	mu        sync.Mutex
 	running   map[a2a.TaskID]*workerExecution
@@ -44,6 +48,9 @@ type workQueueHandler struct {
 }
 
 func newWorkQueueHandler(cfg DistributedManagerConfig) *workQueueHandler {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	backend := &workQueueHandler{
 		queueManager:      cfg.QueueManager,
 		taskStore:         cfg.TaskStore,
@@ -51,43 +58,52 @@ func newWorkQueueHandler(cfg DistributedManagerConfig) *workQueueHandler {
 		panicHandler:      cfg.PanicHandler,
 		inactivityTimeout: cfg.AgentInactivityTimeout,
 		liveInput:         cfg.LiveInput,
+		ctxCodec:          cfg.ContextCodec,
+		logger:            cfg.Logger,
 		running:           make(map[a2a.TaskID]*workerExecution),
 		canceling:         make(map[a2a.TaskID]struct{}),
 	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.Default()
+	if cfg.LiveInput {
+		backend.inputs = inputReader(cfg.WorkQueue)
 	}
 
 	cfg.WorkQueue.RegisterHandler(workqueue.HandlerConfig{
 		Limiter: cfg.ConcurrencyConfig,
 	}, func(ctx context.Context, p *workqueue.Payload) (a2a.SendMessageResult, error) {
-		attrs := []any{
-			slog.String("task_id", string(p.TaskID)),
-			slog.String("work_type", string(p.Type)),
+		ctx, err := backend.payloadContext(ctx, p)
+		if err != nil {
+			return nil, err
 		}
-
-		if p.ExecuteRequest != nil && p.ExecuteRequest.Message != nil {
-			attrs = append(attrs, slog.String("message_id", p.ExecuteRequest.Message.ID))
-		}
-
-		if cfg.ContextCodec != nil && p.CallContext != nil {
-			localCtx, err := cfg.ContextCodec.Decode(ctx, p.CallContext)
-			if err != nil {
-				return nil, fmt.Errorf("context decoding failed: %w", err)
-			}
-			ctx = localCtx
-		}
-
-		ctx = log.AttachLogger(ctx, cfg.Logger.WithGroup("a2a").With(attrs...))
-
 		return backend.handle(ctx, p)
 	})
 	return backend
 }
 
+// payloadContext restores the call context of a payload and attaches a logger to it.
+func (b *workQueueHandler) payloadContext(ctx context.Context, p *workqueue.Payload) (context.Context, error) {
+	attrs := []any{
+		slog.String("task_id", string(p.TaskID)),
+		slog.String("work_type", string(p.Type)),
+	}
+
+	if p.ExecuteRequest != nil && p.ExecuteRequest.Message != nil {
+		attrs = append(attrs, slog.String("message_id", p.ExecuteRequest.Message.ID))
+	}
+
+	if b.ctxCodec != nil && p.CallContext != nil {
+		localCtx, err := b.ctxCodec.Decode(ctx, p.CallContext)
+		if err != nil {
+			return nil, fmt.Errorf("context decoding failed: %w", err)
+		}
+		ctx = localCtx
+	}
+
+	return log.AttachLogger(ctx, b.logger.WithGroup("a2a").With(attrs...)), nil
+}
+
 func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payload) (a2a.SendMessageResult, error) {
 	switch payload.Type {
-	case workqueue.PayloadTypeExecute:
+	case workqueue.PayloadTypeExecute, workqueue.PayloadTypeInput:
 		if payload.ExecuteRequest == nil {
 			return nil, fmt.Errorf("execution request not set: %w", workqueue.ErrMalformedPayload)
 		}
@@ -138,12 +154,87 @@ func (b *workQueueHandler) executeLive(ctx context.Context, tid a2a.TaskID, req 
 	b.running[tid] = execution
 	b.mu.Unlock()
 	for {
+		stopInputs := b.readInputs(ctx, tid, execution)
 		result, err := b.execute(ctx, tid, req, execution.pipe, execution.inbox)
 		first, next := b.endLive(ctx, tid, execution, result)
+		stopInputs()
 		if next == nil {
 			return result, err
 		}
 		ctx, req, execution = first.Ctx, unreadRequest(first), next
+	}
+}
+
+// readInputs delivers the input and cancel payloads which the work queue routes to the execution until the returned
+// function is called after the execution ended.
+func (b *workQueueHandler) readInputs(ctx context.Context, tid a2a.TaskID, execution *workerExecution) func() {
+	if b.inputs == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			msg, err := b.inputs.ReadInput(ctx, tid)
+			if err == nil {
+				err = b.deliverInput(ctx, execution, msg.Payload())
+				b.settleInput(ctx, msg, err)
+				if errors.Is(err, errExecutionEnded) {
+					return
+				}
+				continue
+			}
+			if ctx.Err() != nil || errors.Is(err, workqueue.ErrQueueClosed) {
+				return
+			}
+			log.Warn(ctx, "work queue input read failed", "error", err, "retry_in_s", inputReadRetryDelay.Seconds())
+			select {
+			case <-time.After(inputReadRetryDelay):
+			case <-ctx.Done():
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// deliverInput runs a cancel payload or delivers an input payload to the execution. It returns an error if the
+// payload should be read again.
+func (b *workQueueHandler) deliverInput(ctx context.Context, execution *workerExecution, p *workqueue.Payload) error {
+	ctx, err := b.payloadContext(ctx, p)
+	if err != nil {
+		return err
+	}
+	if p.Type == workqueue.PayloadTypeCancel {
+		_, err := b.handle(context.WithoutCancel(ctx), p)
+		return err
+	}
+	if p.Type != workqueue.PayloadTypeInput || p.ExecuteRequest == nil || p.ExecuteRequest.Message == nil {
+		return fmt.Errorf("unexpected input payload: %w", workqueue.ErrMalformedPayload)
+	}
+	sub, err := offerInput(ctx, execution.pipe, execution.ended, p.ExecuteRequest)
+	if sub == nil && (err == nil || errors.Is(err, ctx.Err())) {
+		return errExecutionEnded
+	}
+	if err != nil {
+		log.Info(ctx, "input rejected", "error", err)
+	}
+	return nil
+}
+
+func (b *workQueueHandler) settleInput(ctx context.Context, msg workqueue.Message, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inputSettlementTimeout)
+	defer cancel()
+	if err == nil || errors.Is(err, workqueue.ErrMalformedPayload) {
+		err = msg.Complete(ctx)
+	} else {
+		err = msg.Return(ctx, err)
+	}
+	if err != nil {
+		log.Warn(ctx, "failed to settle work queue input", "error", err)
 	}
 }
 

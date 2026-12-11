@@ -33,6 +33,9 @@ const (
 	PayloadTypeExecute = "execute"
 	// PayloadTypeCancel defines the payload type for cancelation.
 	PayloadTypeCancel = "cancel"
+	// PayloadTypeInput defines the payload type for a client input for the running execution of a task. It is only
+	// written to a queue created by [NewPullQueue] with an [InputReadWriter] (see [InputReadWriter] for its routing).
+	PayloadTypeInput = "input"
 )
 
 // Payload defines the payload for execution or cancelation.
@@ -43,7 +46,7 @@ type Payload struct {
 	TaskID a2a.TaskID
 	// CancelRequest defines the cancelation parameters. It is only set for [PayloadTypeCancel].
 	CancelRequest *a2a.CancelTaskRequest
-	// ExecuteRequest defines the execution parameters. It is only set for [PayloadTypeExecute].
+	// ExecuteRequest defines the execution parameters. It is only set for [PayloadTypeExecute] and [PayloadTypeInput].
 	ExecuteRequest *a2a.SendMessageRequest
 	// CallContext carries serializable call context data (user identity, service params, tenant)
 	// for cross-process propagation in distributed mode.

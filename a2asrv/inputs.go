@@ -29,8 +29,9 @@ var ErrInputArrived = taskexec.ErrInputArrived
 // WithLiveInput declares that the [AgentExecutor] reads [ExecutorContext.Inputs]. A request sent on a live stream
 // while an execution of the task is running is then recorded on the task and delivered to the execution, instead of
 // being rejected as unavailable. Requests sent with other methods are not affected. In cluster mode it works only with
-// [workqueue.NewInMemory] with its default lease manager, and input is delivered to the executions which run in the
-// process of the live stream. Otherwise it has no effect.
+// [workqueue.NewInMemory] with its default lease manager, where input is delivered to the executions which run in the
+// process of the live stream, and with [workqueue.NewPullQueue] with a [workqueue.InputReadWriter], which routes input
+// to the process which runs the execution. Otherwise it has no effect.
 //
 // Input which the agent did not read starts the next execution, unless the task ended, the execution failed or the
 // task is being canceled: the first one becomes its [ExecutorContext.Message] and the rest are queued in its Inputs.

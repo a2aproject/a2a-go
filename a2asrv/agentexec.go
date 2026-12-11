@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
-	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
@@ -225,7 +224,7 @@ func (f *factory) appendMessage(ctx context.Context, tid a2a.TaskID, params *a2a
 			stored, getErr := f.taskStore.Get(ctx, tid)
 			if getErr != nil {
 				log.Warn(ctx, "failed to reload task after concurrent modification", "error", getErr)
-			} else if stored != nil && stored.Task != nil && !messageRecorded(stored.Task, execCtx.ctx.Message.ID) {
+			} else if stored != nil && stored.Task != nil && !taskexec.MessageRecorded(stored.Task, execCtx.ctx.Message.ID) {
 				if mismatchErr := taskexec.CheckGeneration(tid, params, stored.Task.Generation); mismatchErr != nil {
 					return nil, taskstore.TaskVersionMissing, mismatchErr
 				}
@@ -327,18 +326,13 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, error)
 	if msg.ContextID != "" && msg.ContextID != task.ContextID {
 		return false, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
 	}
-	if messageRecorded(task, msg.ID) {
+	if taskexec.MessageRecorded(task, msg.ID) {
 		return false, nil
 	}
 	if msg.TaskID == "" {
 		return true, nil
 	}
 	return true, taskexec.CheckGeneration(task.ID, params, task.Generation)
-}
-
-func messageRecorded(task *a2a.Task, msgID string) bool {
-	return slices.ContainsFunc(task.History, func(m *a2a.Message) bool { return m != nil && m.ID == msgID }) ||
-		slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool { return e != nil && e.Message != nil && e.Message.ID == msgID })
 }
 
 func (f *factory) createNewExecutionContext(tid a2a.TaskID, params *a2a.SendMessageRequest) (*executionContext, error) {

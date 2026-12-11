@@ -16,6 +16,7 @@ package taskexec
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -57,4 +58,10 @@ func eventGeneration(event a2a.Event) a2a.TaskGeneration {
 	default:
 		return 0
 	}
+}
+
+// MessageRecorded reports whether the message is in the history or the timeline of the task.
+func MessageRecorded(task *a2a.Task, msgID string) bool {
+	return slices.ContainsFunc(task.History, func(m *a2a.Message) bool { return m != nil && m.ID == msgID }) ||
+		slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool { return e != nil && e.Message != nil && e.Message.ID == msgID })
 }

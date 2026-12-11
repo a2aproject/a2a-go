@@ -30,7 +30,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 	"github.com/a2aproject/a2a-go/v2/internal/compat"
-	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
@@ -285,7 +284,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 		if h.taskStore == nil || h.queueManager == nil {
 			panic("TaskStore and QueueManager must be provided for cluster mode")
 		}
-		if q, ok := h.workQueue.(interface{ RunsInProcess(live.InProcess) bool }); h.liveInput && (!ok || !q.RunsInProcess(live.InProcess{})) {
+		if h.liveInput && !taskexec.SupportsLiveInput(h.workQueue) {
 			ih.Logger.Warn("live input is off, because the work queue doesn't support it")
 			h.liveInput = false
 		}

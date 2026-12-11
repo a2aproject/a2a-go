@@ -22,6 +22,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/limiter"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 )
 
 func TestPullQueue_SuccessfulExecution(t *testing.T) {
@@ -37,6 +38,27 @@ func TestPullQueue_SuccessfulExecution(t *testing.T) {
 
 	if res := msg.resolution(); res != msgResultCompleted {
 		t.Fatalf("msg.result = %q, want %q", res, msgResultCompleted)
+	}
+}
+
+func TestPullQueue_InputReader(t *testing.T) {
+	t.Parallel()
+	inputs := &testInputReadWriter{}
+	tests := []struct {
+		name string
+		rw   ReadWriter
+		want InputReadWriter
+	}{
+		{name: "read writer", rw: &testReadWriter{}, want: nil},
+		{name: "input read writer", rw: inputs, want: inputs},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := NewPullQueue(tc.rw, nil).(*pullQueue).InputReader(live.RoutedInput{}); got != tc.want {
+				t.Fatalf("pullQueue.InputReader() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -471,6 +493,14 @@ type testReadWriter struct {
 
 func (rw *testReadWriter) Read(ctx context.Context) (Message, error) {
 	return rw.readFunc(ctx)
+}
+
+type testInputReadWriter struct {
+	testReadWriter
+}
+
+func (rw *testInputReadWriter) ReadInput(context.Context, a2a.TaskID) (Message, error) {
+	return nil, ErrQueueClosed
 }
 
 type testRetryPolicy struct {

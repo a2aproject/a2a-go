@@ -18,3 +18,7 @@ package live
 // work and take a lease of the task for each execution in this process. Only the SDK can implement the method, because
 // the type is internal.
 type InProcess struct{}
+
+// RoutedInput is the parameter of the marker method of work queues which route live input to the process which runs
+// the execution of the task. Only the SDK can implement the method, because the type is internal.
+type RoutedInput struct{}
