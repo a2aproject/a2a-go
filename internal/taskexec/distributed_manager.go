@@ -84,6 +84,11 @@ func (m *distributedManager) Resubscribe(ctx context.Context, req *a2a.Subscribe
 	return subscription, nil
 }
 
+// Offer implements [Manager.Offer]. Live input is not supported in cluster mode yet.
+func (m *distributedManager) Offer(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	return m.Execute(ctx, req)
+}
+
 func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
 	if req == nil || req.Message == nil {
 		return nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)

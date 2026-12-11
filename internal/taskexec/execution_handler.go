@@ -66,6 +66,10 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 				}
 				toEmit = processResult.EventOverride
 			}
+			// An input is broadcast only through the EventOverride which recorded it.
+			if _, input := toEmit.(*Input); input {
+				continue
+			}
 
 			msg := &eventqueue.Message{Event: toEmit, TaskVersion: processResult.TaskVersion}
 			if err := h.handledEventQueue.Write(ctx, msg); err != nil {
@@ -82,6 +86,20 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 			return processResult.ExecutionResult, processResult.ExecutionFailureCause
 		}
 	}
+}
+
+// preludeReader returns the prelude of a [Processor] before the events of the pipe.
+type preludeReader struct {
+	eventpipe.Reader
+	prelude a2a.Event
+}
+
+func (r *preludeReader) Read(ctx context.Context) (a2a.Event, error) {
+	if event := r.prelude; event != nil {
+		r.prelude = nil
+		return event, nil
+	}
+	return r.Reader.Read(ctx)
 }
 
 type eventProducerFn func(context.Context) error

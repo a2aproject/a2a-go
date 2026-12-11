@@ -262,7 +262,7 @@ type errFactory struct {
 	err error
 }
 
-func (f *errFactory) CreateExecutor(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error) {
+func (f *errFactory) CreateExecutor(context.Context, a2a.TaskID, *a2a.SendMessageRequest, *Inbox[*Input]) (Executor, Processor, Cleaner, error) {
 	return nil, nil, nil, f.err
 }
 

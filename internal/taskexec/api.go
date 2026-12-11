@@ -36,6 +36,8 @@ type Manager interface {
 	Resubscribe(ctx context.Context, req *a2a.SubscribeToTaskRequest) (Subscription, error)
 	// Execute requests an execution for handling a received message.
 	Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error)
+	// Offer delivers a live request to the running execution of the task with live input, or acts like Execute.
+	Offer(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error)
 	// Cancel requests a task cancelation.
 	Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error)
 	// Watch yields the events of the task with a generation after the provided one, across executions, until the task
@@ -57,7 +59,8 @@ type Subscription interface {
 // Factory is used to setup task execution or cancelation context.
 type Factory interface {
 	// CreateExecutor is used to create initialized Executor and Processor for a Task execution which will run in separate goroutines.
-	CreateExecutor(context.Context, a2a.TaskID, *a2a.SendMessageRequest) (Executor, Processor, Cleaner, error)
+	// The inbox receives the inputs recorded by the Processor and is nil if live input is off.
+	CreateExecutor(context.Context, a2a.TaskID, *a2a.SendMessageRequest, *Inbox[*Input]) (Executor, Processor, Cleaner, error)
 
 	// CreateCanceler is used to create initialized Canceler and Processor for a Task cancelation which will run in separate goroutines.
 	CreateCanceler(context.Context, *a2a.CancelTaskRequest) (Canceler, Processor, Cleaner, error)
@@ -65,6 +68,10 @@ type Factory interface {
 
 // Processor implementation handles events produced during AgentExecution.
 type Processor interface {
+	// Prelude returns an event to process before the events of the pipe, or nil. It goes before the events of the agent,
+	// a concurrent cancelation and the inputs.
+	Prelude() a2a.Event
+
 	// Process is called for each event produced by the started Execution. Called in a separate goroutine.
 	Process(context.Context, a2a.Event) (*ProcessorResult, error)
 
