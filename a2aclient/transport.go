@@ -65,6 +65,26 @@ type Transport interface {
 	Destroy() error
 }
 
+// LiveTransport is a [Transport] which supports the 'SendLiveMessage' protocol method.
+type LiveTransport interface {
+	Transport
+
+	// SendLiveMessage opens a live stream with the first request, which lives until ctx is done or the server ends it.
+	SendLiveMessage(context.Context, ServiceParams, *a2a.StreamRequest) (LiveConn, error)
+}
+
+// LiveConn is a live stream opened by a [LiveTransport].
+type LiveConn interface {
+	// Send sends a later request on the stream and returns io.EOF if the stream has ended.
+	Send(context.Context, ServiceParams, *a2a.StreamRequest) error
+
+	// Events yields the stream events until it ends; stopping the iteration ends the stream.
+	Events() iter.Seq2[a2a.Event, error]
+
+	// CloseSend tells the server that no more requests will be sent.
+	CloseSend() error
+}
+
 // TransportFactory creates an A2A protocol connection to the provided URL.
 type TransportFactory interface {
 	// Create creates an A2A protocol connection to the provided URL.
