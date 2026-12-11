@@ -26,6 +26,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/internal/compat"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
@@ -188,7 +189,7 @@ func (h *InterceptedHandler) interceptLater(ctx context.Context, callCtx *CallCo
 }
 
 // interceptRequest runs the interceptors and plugins on a later uplink request. It returns the request to handle,
-// or a *liveRejection if the request was rejected. A request answered by an interceptor with a value other than
+// or a *live.Rejection if the request was rejected. A request answered by an interceptor with a value other than
 // an [a2a.StreamError] is not forwarded.
 func (h *InterceptedHandler) interceptRequest(ctx context.Context, callCtx *CallContext, req *a2a.StreamRequest) (bool, *a2a.StreamRequest, error) {
 	var accepted *a2a.StreamRequest
@@ -215,10 +216,10 @@ func (h *InterceptedHandler) interceptRequest(ctx context.Context, callCtx *Call
 	}()
 	for result, err := range wrapCall(h, accept)(ctx, reqCallCtx, Request{Payload: req}) {
 		if err != nil {
-			return true, nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}
+			return true, nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID(req), err)}
 		}
 		if rejection, ok := result.(*a2a.StreamError); ok {
-			return true, nil, &liveRejection{event: rejection}
+			return true, nil, &live.Rejection{Event: rejection}
 		}
 		return false, nil, nil
 	}

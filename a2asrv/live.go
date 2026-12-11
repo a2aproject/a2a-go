@@ -23,19 +23,11 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 )
 
 var errLiveInputUnavailable = a2a.NewError(a2a.ErrUnavailable, "the agent is not accepting input at the moment")
-
-// liveRejection is passed to the handler in place of an uplink request rejected by a [CallInterceptor].
-type liveRejection struct {
-	event *a2a.StreamError
-}
-
-func (r *liveRejection) Error() string {
-	return r.event.Message
-}
 
 type uplinkItem struct {
 	req *a2a.StreamRequest
@@ -312,9 +304,9 @@ func (s *liveSession) idle() bool {
 
 // handle starts an execution for a later request. Input is not accepted while an execution is running.
 func (s *liveSession) handle(ctx context.Context, item uplinkItem) bool {
-	var rejection *liveRejection
+	var rejection *live.Rejection
 	if errors.As(item.err, &rejection) {
-		event := *rejection.event
+		event := *rejection.Event
 		event.TaskID = s.taskID
 		return s.yield(&event, nil)
 	}
