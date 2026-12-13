@@ -66,7 +66,7 @@ func NewRESTHandler(handler RequestHandler, opts ...TransportOption) http.Handle
 		rw.Header().Set("Content-Type", negotiateContentType(req))
 		ctx, callCtx := NewCallContext(req.Context(), newHTTPServiceParams(req))
 		callCtx.ProtocolVersion = a2a.Version
-		mux.ServeHTTP(rw, req.WithContext(ctx))
+		mux.ServeHTTP(withActivatedExtensions(rw, callCtx), req.WithContext(ctx))
 	})
 }
 

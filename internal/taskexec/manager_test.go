@@ -166,7 +166,11 @@ func (e *testExecutor) Execute(ctx context.Context, queue eventpipe.Writer) erro
 		}
 	}
 
-	return e.executeErr
+	if e.executeErr != nil {
+		return e.executeErr
+	}
+	<-ctx.Done()
+	return nil
 }
 
 func (e *testProcessor) Cleanup(ctx context.Context, result a2a.SendMessageResult, err error) {
@@ -606,6 +610,7 @@ func TestManager_CancelWithoutActiveExecution(t *testing.T) {
 			manager, taskStore := clusterMode.newStaticManager(nil, canceler)
 			taskStore.WithTasks(t, &a2a.Task{ID: tid})
 			canceler.nextEventTerminal = true
+			canceler.block = make(chan struct{})
 
 			want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
 			go func() {
@@ -786,9 +791,11 @@ func TestManager_ConcurrentCancelationsResolveToTheSameResult(t *testing.T) {
 	t.Parallel()
 	ctx, tid := t.Context(), a2a.NewTaskID()
 
+	want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
 	canceler1 := newCanceler()
 	canceler1.nextEventTerminal = true
 	canceler1.block = make(chan struct{})
+	canceler1.emitTask = want
 
 	canceler2 := newCanceler()
 	canceler2.cancelErr = errors.New("test error") // this should never be returned
@@ -834,8 +841,6 @@ func TestManager_ConcurrentCancelationsResolveToTheSameResult(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	close(canceler1.block)
-	want := &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
-	canceler1.mustWrite(t, want)
 	wg.Wait()
 
 	t1, t2 := <-results, <-results
@@ -911,6 +916,7 @@ func TestManager_CanCancelAfterCancelFailed(t *testing.T) {
 	// Second cancelation succeeds
 	canceler2 := newCanceler()
 	canceler2.nextEventTerminal = true
+	canceler2.block = make(chan struct{})
 	go func() {
 		<-canceler2.cancelCalled
 		canceler2.mustWrite(t, &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}})

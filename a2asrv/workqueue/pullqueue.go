@@ -27,6 +27,8 @@ import (
 // ErrQueueClosed can be returned by Read implementation to stop the polling queue backend.
 var ErrQueueClosed = errors.New("queue closed")
 
+const settlementTimeout = 30 * time.Second
+
 // Message defines the message for execution or cancelation.
 type Message interface {
 	// Payload returns the payload of the message which becomes the execution or cancelation input.
@@ -52,6 +54,7 @@ type PullQueueConfig struct {
 	// ReadRetry configures the behavior of polling loop in case of workqueue Read errors.
 	ReadRetry ReadRetryPolicy
 	// BeforeExecutionCallback is called before execution is started. It can be used to modify the context or the message.
+	// The queue's default Complete or Return call has its own timeout, independent of execution cancellation.
 	// If an error is returned, execution will not be started and neither Complete nor Return will be called for the Message.
 	BeforeExecutionCallback func(context.Context, Message) (context.Context, error)
 	// AfterExecutionCallback is called after execution finishes. It can be used to decide how the message should be handled.
@@ -145,9 +148,11 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 		}
 	}
 
+	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settlementTimeout)
+	defer cancel()
 	if errors.Is(handleErr, ErrMalformedPayload) {
 		// TODO: dead-letter queue Writer. If fails - return message, else - mark completed
-		if completeErr := msg.Complete(ctx); completeErr != nil {
+		if completeErr := msg.Complete(settlementCtx); completeErr != nil {
 			log.Warn(ctx, "failed to mark malformed item as complete", "payload", msg.Payload(), "payload_error", handleErr, "error", completeErr)
 		} else {
 			log.Info(ctx, "malformed item marked as complete", "payload", msg.Payload(), "payload_error", handleErr)
@@ -156,7 +161,7 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 	}
 
 	if handleErr != nil {
-		if returnErr := msg.Return(ctx, handleErr); returnErr != nil {
+		if returnErr := msg.Return(settlementCtx, handleErr); returnErr != nil {
 			log.Warn(ctx, "failed to return failed work item", "handle_err", handleErr, "return_err", returnErr)
 		} else {
 			log.Info(ctx, "failed to handle work item", "error", handleErr)
@@ -164,7 +169,7 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 		return
 	}
 
-	if err := msg.Complete(ctx); err != nil {
+	if err := msg.Complete(settlementCtx); err != nil {
 		log.Warn(ctx, "failed to mark work item as completed", "error", err)
 	}
 }

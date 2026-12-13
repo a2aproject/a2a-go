@@ -39,13 +39,17 @@ func ExtensionsFrom(ctx context.Context) (*Extensions, bool) {
 
 // Active returns true if an extension has already been activated in the current CallContext using ExtensionContext.Activate.
 func (e *Extensions) Active(extension *a2a.AgentExtension) bool {
+	e.callCtx.extensionsMu.RLock()
+	defer e.callCtx.extensionsMu.RUnlock()
 	return slices.Contains(e.callCtx.activatedExtensions, extension.URI)
 }
 
 // Activate marks extension as activated in the current CallContext. A list of activated extensions might be attached as
 // response metadata by a transport implementation.
 func (e *Extensions) Activate(extension *a2a.AgentExtension) {
-	if e.Active(extension) {
+	e.callCtx.extensionsMu.Lock()
+	defer e.callCtx.extensionsMu.Unlock()
+	if slices.Contains(e.callCtx.activatedExtensions, extension.URI) {
 		return
 	}
 	e.callCtx.activatedExtensions = append(e.callCtx.activatedExtensions, extension.URI)
@@ -53,6 +57,8 @@ func (e *Extensions) Activate(extension *a2a.AgentExtension) {
 
 // ActivatedURIs returns URIs of all extensions activated during call processing.
 func (e *Extensions) ActivatedURIs() []string {
+	e.callCtx.extensionsMu.RLock()
+	defer e.callCtx.extensionsMu.RUnlock()
 	return slices.Clone(e.callCtx.activatedExtensions)
 }
 

@@ -2,15 +2,102 @@
 
 We'd love to accept your patches and contributions to this project.
 
-Before starting work on a new feature or significant change, please open an
-issue to discuss your proposed approach with the maintainers. This helps ensure
-your contribution aligns with the project's goals and prevents duplicated effort
-or wasted work.
+> [!IMPORTANT]
+> **The most useful contribution is a good issue.** Pull requests from outside
+> the maintainer team are closed automatically unless they link an open issue
+> assigned to their author (or labeled `help wanted` or `good first issue`), and
+> issues should meet the checklist below.
 
-Please do not open pull requests for made-up issues or unrealistic use cases.
-A bug report or fix should describe a scenario that a realistic, correctly
-configured deployment can run into. Maintainers reserve the right to close such
-pull requests without explanation.
+## Before you start
+
+### Why issues rather than pull requests
+
+Coding agents can turn an open issue into a plausible-looking pull request
+within hours, and generate speculative bug reports from a scan of the code, so
+we receive far more issues and PRs than we can read carefully. Reviewing a PR
+properly still takes as long as it always did. When an issue is well described,
+it is often quicker for a maintainer to write a fix that fits the codebase than
+to review and reshape someone else's.
+
+What we can't produce ourselves is your context: what you were doing, what you
+expected, a minimal reproduction, and the deployment where it broke. That is
+what a good issue carries, so that is what we ask for first.
+
+Please do not open issues or pull requests for made-up issues or unrealistic use
+cases. A bug report or fix should describe a scenario that a realistic,
+correctly configured deployment can run into. Maintainers reserve the right to
+close such issues or pull requests without explanation.
+
+### How issues get in
+
+Bugs and enhancement requests are filed with the
+[issue forms](https://github.com/a2aproject/a2a-go/issues/new/choose); blank
+issues are disabled. Each form starts with a checklist, and an issue with every
+box ticked is much more likely to be accepted. By ticking them, you confirm
+that:
+
+- you searched the existing issues, and this one is not a duplicate;
+- the problem is real, and you ran into it yourself with the latest release;
+- you ran into it in a realistic deployment, not in a toy example, a benchmark,
+  or an automated or AI-driven scan of the code;
+- you, a human, examined the relevant SDK code, and wrote or reviewed the whole
+  report;
+- the report is brief and concise.
+
+Only tick a box if it's true. If one doesn't apply, the report may belong
+somewhere else: questions and open-ended ideas go to
+[GitHub Discussions](https://github.com/a2aproject/a2a-go/discussions), and
+security vulnerabilities must be reported privately as described in
+[SECURITY.md](SECURITY.md).
+
+### How pull requests get in
+
+A PR from someone outside the maintainer team stays open when both of these
+hold:
+
+1. Its description links an open issue in this repository with `Fixes #123` (or
+   `Closes #123`, `Resolves #123`), or with `Updates #123` for a partial fix.
+2. A maintainer has assigned that issue to you, or the issue carries the
+   [`help wanted`](https://github.com/a2aproject/a2a-go/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22)
+   or
+   [`good first issue`](https://github.com/a2aproject/a2a-go/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22good%20first%20issue%22)
+   label, which means we'd welcome a PR for it from anyone.
+
+Otherwise a bot labels the PR `missing-issue-link`, leaves a comment explaining
+this, and closes it. Drafts are treated the same way. If that happens to yours,
+there's no need to open a new one: it reopens automatically as soon as a
+maintainer assigns you the issue, or when you edit the description to link one
+that qualifies. While it's closed, push updates as new commits rather than
+force-pushing, since GitHub can't reopen a PR whose branch has been rewritten.
+This applies to small fixes like typos too; for those, an issue pointing at the
+problem is all we need.
+
+Whether to assign an issue, and to whom, is a maintainer call, and it depends on
+our capacity at the time as much as on the change itself. Comments that only ask
+to be assigned don't factor into it, so please skip those (and don't have an
+agent post them). What does help is engaging with the issue itself: confirming
+the reproduction, asking about the intended behavior, or briefly describing the
+approach you'd take. If you reported the issue and would like to fix it
+yourself, say so in the issue.
+
+Maintainers can override the check by reopening the PR, by removing its
+`missing-issue-link` label, or by adding `bypass-issue-check`.
+
+### AI-assisted contributions
+
+You are welcome to use AI tools. What matters is that a person is accountable
+for the result:
+
+- **Disclose it.** One line in the PR description, issue, or comment.
+- **Own it.** You can explain the change and the reasoning in your own words,
+  and when a maintainer asks a question, the answer comes from you rather than
+  from a chat window.
+- **Keep a human in the loop.** Issues, PRs, and comments generated by an agent
+  without a person who has actually hit the problem and read the output may be
+  closed without warning. If you have an agent filing issues or PRs against this
+  repository autonomously, please turn it off.
+- **Keep issues short and factual.** What happened, what you expected, and how
+  to reproduce it.
 
 ## Contribution process
 
@@ -23,16 +110,17 @@ information on using pull requests.
 
 ### Contributor Guide
 
-You may follow these steps to contribute:
+Once an issue is assigned to you (or labeled `help wanted` or
+`good first issue`), you may follow these steps to contribute:
 
 1. **Fork the official repository.** This will create a copy of the official repository in your own account.
 2. **Sync the branches.** This will ensure that your copy of the repository is up-to-date with the latest changes from the official repository.
 3. **Work on your forked repository's feature branch.** This is where you will make your changes to the code.
 4. **Commit your updates on your forked repository's feature branch.** This will save your changes to your copy of the repository.
-5. **Submit a pull request to the official repository's main branch.** This will request that your changes be merged into the official repository.
+5. **Submit a pull request to the official repository's main branch.** Use a [Conventional Commits](https://www.conventionalcommits.org/) PR title (enforced by CI) and link the issue (`Fixes #N` or `Updates #N`) in the description.
 6. **Resolve any linting errors.** This will ensure that your changes are formatted correctly.
 
 Here are some additional things to keep in mind during the process:
 
-- **Test your changes.** Before you submit a pull request, make sure that your changes work as expected.
+- **Test your changes.** Before you submit a pull request, make sure that your changes work as expected (`go test -race ./...`).
 - **Be patient.** It may take some time for your pull request to be reviewed and merged.

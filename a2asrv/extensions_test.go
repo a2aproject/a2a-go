@@ -15,6 +15,8 @@
 package a2asrv
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -132,5 +134,32 @@ func TestExtensions_Requested(t *testing.T) {
 				t.Fatalf("Extensions.Requested(%q) = %v, want %v", tc.extension, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExtensions_ConcurrentActivation(t *testing.T) {
+	t.Parallel()
+	_, callCtx := NewCallContext(t.Context(), NewServiceParams(nil))
+	extensions := callCtx.Extensions()
+	var workers sync.WaitGroup
+	for i := range 16 {
+		workers.Go(func() {
+			extension := &a2a.AgentExtension{URI: fmt.Sprintf("urn:extension:%d", i)}
+			for range 16 {
+				extensions.Activate(extension)
+				extensions.Active(extension)
+				extensions.ActivatedURIs()
+			}
+		})
+	}
+	workers.Wait()
+	if got := len(extensions.ActivatedURIs()); got != 16 {
+		t.Fatalf("len(Extensions.ActivatedURIs()) = %d, want 16", got)
+	}
+	for i := range 16 {
+		extension := &a2a.AgentExtension{URI: fmt.Sprintf("urn:extension:%d", i)}
+		if !extensions.Active(extension) {
+			t.Fatalf("Extensions.Active(%q) = false, want true", extension.URI)
+		}
 	}
 }

@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 	"github.com/google/go-cmp/cmp"
@@ -157,7 +156,7 @@ func TestCallContextPropagation(t *testing.T) {
 		},
 		WithClusterMode(ClusterConfig{
 			TaskStore:    taskstore.NewInMemory(nil),
-			QueueManager: eventqueue.NewInMemoryManager(),
+			QueueManager: newCleanableQueueManager(t),
 			WorkQueue:    workqueue.NewInMemory(nil),
 			ContextCodec: &testCtxValueCodec{},
 		}),
