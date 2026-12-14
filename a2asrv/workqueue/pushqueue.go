@@ -24,19 +24,42 @@ import (
 // ErrConcurrencyLimitExceeded is returned new work acceptance violates the configured concurrency limit.
 var ErrConcurrencyLimitExceeded = errors.New("concurrency limit exceeded")
 
+// PushQueueConfig configures the push [Queue] implementation.
+type PushQueueConfig struct {
+	// RoutedInput declares that the backend routes [PayloadTypeInput] and [PayloadTypeCancel] to the process running the task.
+	RoutedInput bool
+}
+
 type pushQueue struct {
 	Writer
+	pushConfig       PushQueueConfig
 	config           HandlerConfig
 	handlerFn        HandlerFn
+	inputHandlerFn   InputHandlerFn
 	concurrencyQuota *semaphore
 }
+
+var _ LiveInputQueue = (*pushQueue)(nil)
 
 // NewPushQueue creates a [Queue] implementation through which SDK submits work to the queue backend.
 // The returned [HandlerFn] is expected to be invoked in a separate goroutine by the caller when
 // work is assigned to the node.
 func NewPushQueue(writer Writer) (Queue, HandlerFn) {
-	queue := &pushQueue{Writer: writer}
+	return NewPushQueueWithConfig(writer, nil)
+}
+
+// NewPushQueueWithConfig creates a push [Queue] with the provided configuration.
+func NewPushQueueWithConfig(writer Writer, cfg *PushQueueConfig) (Queue, HandlerFn) {
+	if cfg == nil {
+		cfg = &PushQueueConfig{}
+	}
+	queue := &pushQueue{Writer: writer, pushConfig: *cfg}
 	handler := HandlerFn(func(ctx context.Context, p *Payload) (a2a.SendMessageResult, error) {
+		if p != nil && (p.Type == PayloadTypeInput || p.Type == PayloadTypeCancel) && queue.inputHandlerFn != nil {
+			if handled, err := queue.inputHandlerFn(ctx, p); handled {
+				return nil, err
+			}
+		}
 		if !queue.concurrencyQuota.tryAcquire() {
 			return nil, ErrConcurrencyLimitExceeded
 		}
@@ -44,6 +67,15 @@ func NewPushQueue(writer Writer) (Queue, HandlerFn) {
 		return queue.handlerFn(ctx, p)
 	})
 	return queue, handler
+}
+
+// RegisterInputHandler implements [LiveInputQueue].
+func (q *pushQueue) RegisterInputHandler(fn InputHandlerFn) bool {
+	if !q.pushConfig.RoutedInput {
+		return false
+	}
+	q.inputHandlerFn = fn
+	return true
 }
 
 // RegisterHandler implements [Queue].

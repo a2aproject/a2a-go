@@ -309,11 +309,7 @@ type remoteLiveSubscription struct {
 var _ LiveSubscription = (*remoteLiveSubscription)(nil)
 
 func (s *remoteLiveSubscription) Submit(ctx context.Context, req *a2a.SendMessageRequest) error {
-	if req == nil || req.Message == nil || req.Message.TaskID == "" {
-		return fmt.Errorf("message with task ID is required: %w", a2a.ErrInvalidParams)
-	}
-	_, _, _, _, err := s.manager.enqueueExecute(ctx, req, false)
-	return err
+	return s.manager.submit(ctx, req)
 }
 
 type remoteSubscription struct {
@@ -382,6 +378,9 @@ func (s *remoteSubscription) emitInitialSnapshot(
 	switch {
 	case s.genGuard != nil:
 		emit, err = s.genGuard.prepare(ctx, storedTask, s.skipActiveSnapshot || s.openWithAppliedSnapshot)
+		if emit != nil && s.skipActiveSnapshot && !emit.Status.State.Terminal() {
+			emit = nil
+		}
 	case s.openWithAppliedSnapshot:
 		if storedTask != nil && storedTask.Task != nil && (storedTask.Task.Status.State.Terminal() || taskHasMessage(storedTask.Task, s.appliedMsgID)) {
 			emit = storedTask.Task
@@ -407,7 +406,7 @@ func (s *remoteSubscription) emitInitialSnapshot(
 	}
 
 	switch {
-	case !opened || (s.skipActiveSnapshot && (s.genGuard == nil || !s.genGuard.passed)):
+	case !opened || s.skipActiveSnapshot:
 		snapshotVersion = s.fromVersion
 	case storedTask != nil:
 		snapshotVersion = storedTask.Version

@@ -40,6 +40,27 @@ func TestPullQueue_SuccessfulExecution(t *testing.T) {
 	}
 }
 
+func TestPullQueue_RegisterInputHandler(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		rw   ReadWriter
+		want bool
+	}{
+		{name: "read writer", rw: &testReadWriter{}, want: false},
+		{name: "input read writer", rw: &testInputReadWriter{}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := NewPullQueue(tc.rw, nil).(LiveInputQueue)
+			if got := q.RegisterInputHandler(func(context.Context, *Payload) (bool, error) { return false, nil }); got != tc.want {
+				t.Fatalf("pullQueue.RegisterInputHandler() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPullQueue_HandlerErrorReturnsMessage(t *testing.T) {
 	t.Parallel()
 
@@ -471,6 +492,14 @@ type testReadWriter struct {
 
 func (rw *testReadWriter) Read(ctx context.Context) (Message, error) {
 	return rw.readFunc(ctx)
+}
+
+type testInputReadWriter struct {
+	testReadWriter
+}
+
+func (rw *testInputReadWriter) ReadInput(context.Context, a2a.TaskID) (Message, error) {
+	return nil, ErrQueueClosed
 }
 
 type testRetryPolicy struct {
