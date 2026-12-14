@@ -370,6 +370,7 @@ func (s *liveSession) drain(ctx context.Context, req *a2a.SendMessageRequest, re
 	if err != nil {
 		return
 	}
+	taskexec.SkipActiveSnapshot(execution) // the event of the request must not be skipped, the snapshot is ignored anyway
 	for event, err := range execution.Events(ctx) {
 		if err == nil {
 			if _, snapshot := event.(*a2a.Task); !snapshot {
