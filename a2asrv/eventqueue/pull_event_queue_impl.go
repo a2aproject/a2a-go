@@ -232,7 +232,7 @@ func (r *pullReader) Read(ctx context.Context) (*Message, error) {
 		if r.manager.cfg.OnInactivity != nil {
 			task, err := r.manager.cfg.OnInactivity(ctx, r.puller, r.taskID)
 			if err != nil {
-				return nil, fmt.Errorf("%w: failed to call inactivity callback:%w", ErrInactivityTimeout, err)
+				return nil, fmt.Errorf("failed to call inactivity callback: %w", err)
 			}
 			if task != nil {
 				return newMessage(task), nil

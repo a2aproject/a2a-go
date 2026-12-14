@@ -119,11 +119,17 @@ func (e *testProcessor) Process(ctx context.Context, event a2a.Event) (*Processo
 
 	return &ProcessorResult{TaskVersion: version}, nil
 }
-func (e *testProcessor) ProcessError(ctx context.Context, err error) (a2a.SendMessageResult, error) {
+func (e *testProcessor) ProcessError(ctx context.Context, err error) (*ProcessorResult, error) {
 	if e.processErrorResult == nil && e.processErrorErr == nil {
 		return nil, err
 	}
-	return e.processErrorResult, e.processErrorErr
+	if e.processErrorErr != nil {
+		return nil, e.processErrorErr
+	}
+	return &ProcessorResult{
+		ExecutionResult: e.processErrorResult,
+		EventOverride:   e.processErrorResult,
+	}, nil
 }
 
 type testExecutor struct {

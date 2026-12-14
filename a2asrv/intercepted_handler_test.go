@@ -83,9 +83,9 @@ func (h *mockHandler) SendMessage(ctx context.Context, req *a2a.SendMessageReque
 	return &a2a.Task{}, nil
 }
 
-func (h *mockHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+func (h *mockHandler) SendLiveMessage(ctx context.Context, input iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
 	if h.SendLiveMessageFn != nil {
-		return h.SendLiveMessageFn(ctx, uplink)
+		return h.SendLiveMessageFn(ctx, input)
 	}
 	return func(yield func(a2a.Event, error) bool) {
 		h.lastCallContext, _ = CallContextFrom(ctx)
@@ -224,10 +224,10 @@ var methodCalls = []struct {
 	{
 		method: "SendLiveMessage",
 		call: func(ctx context.Context, h RequestHandler) (any, error) {
-			uplink := func(yield func(*a2a.StreamRequest, error) bool) {
+			input := func(yield func(*a2a.StreamRequest, error) bool) {
 				yield(a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser)), nil)
 			}
-			return handleSingleItemSeq(h.SendLiveMessage(ctx, uplink))
+			return handleSingleItemSeq(h.SendLiveMessage(ctx, input))
 		},
 	},
 	{
@@ -1148,5 +1148,158 @@ func TestInterceptedHandler_ShortCircuitPreservesContext(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestInterceptedHandler_SendLiveMessage_PluginsAndContextPropagation(t *testing.T) {
+	t.Parallel()
+
+	type pluginKey struct{}
+	type beforeKey struct{}
+
+	var wrapCalls int
+	var pluginYieldErrs []error
+	plugin := &mockPlugin{
+		wrapCallFn: func(next CallHandler) CallHandler {
+			return func(ctx context.Context, callCtx *CallContext, req Request) iter.Seq2[any, error] {
+				wrapCalls++
+				ctx = context.WithValue(ctx, pluginKey{}, "from-plugin")
+				return func(yield func(any, error) bool) {
+					for payload, err := range next(ctx, callCtx, req) {
+						if err != nil {
+							pluginYieldErrs = append(pluginYieldErrs, err)
+						}
+						if !yield(payload, err) {
+							return
+						}
+					}
+				}
+			}
+		},
+	}
+
+	var beforeCount int
+	var laterCtxValues [][2]string
+	var afterPayloads []string
+	interceptor := &mockInterceptor{
+		beforeFn: func(ctx context.Context, _ *CallContext, req *Request) (context.Context, any, error) {
+			beforeCount++
+			if beforeCount == 1 {
+				return context.WithValue(ctx, beforeKey{}, "from-opening-before"), nil, nil
+			}
+			pv, _ := ctx.Value(pluginKey{}).(string)
+			bv, _ := ctx.Value(beforeKey{}).(string)
+			laterCtxValues = append(laterCtxValues, [2]string{pv, bv})
+			if r, ok := req.Payload.(*a2a.StreamRequest); ok && r.Request != nil && r.Request.Message.Parts[0].Text() == "reject" {
+				return ctx, nil, a2a.ErrUnauthorized
+			}
+			return ctx, nil, nil
+		},
+		afterFn: func(_ context.Context, _ *CallContext, resp *Response) error {
+			afterPayloads = append(afterPayloads, describeLiveEvent(resp.Payload.(a2a.Event)))
+			return nil
+		},
+	}
+
+	delegate := &mockHandler{
+		SendLiveMessageFn: func(ctx context.Context, input iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+			return func(yield func(a2a.Event, error) bool) {
+				tid := a2a.NewTaskID()
+				for req, err := range input {
+					if rej, ok := errors.AsType[*liveRejection](err); ok {
+						ev := *rej.event
+						ev.TaskID = tid
+						if !yield(&ev, nil) {
+							return
+						}
+						continue
+					}
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+					text := req.Request.Message.Parts[0].Text()
+					if !yield(a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("echo:"+text)), nil) {
+						return
+					}
+				}
+			}
+		},
+	}
+
+	handler := &InterceptedHandler{
+		Handler:      delegate,
+		Interceptors: []CallInterceptor{interceptor},
+		plugins:      []Plugin{plugin},
+	}
+
+	input := func(yield func(*a2a.StreamRequest, error) bool) {
+		for _, text := range []string{"open", "reject", "second"} {
+			if !yield(a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text))), nil) {
+				return
+			}
+		}
+	}
+
+	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+	var gotEvents []string
+	for ev, err := range handler.SendLiveMessage(ctx, input) {
+		if err != nil {
+			t.Fatalf("SendLiveMessage() error = %v, want nil", err)
+		}
+		gotEvents = append(gotEvents, describeLiveEvent(ev))
+	}
+
+	wantEvents := []string{"reply echo:open", "error UNAUTHORIZED", "reply echo:second"}
+	if diff := cmp.Diff(wantEvents, gotEvents); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong events (-want +got) diff = %s", diff)
+	}
+	if wrapCalls != 1 {
+		t.Fatalf("plugin.WrapCall() invocations = %d, want 1", wrapCalls)
+	}
+	if len(pluginYieldErrs) != 0 {
+		t.Fatalf("plugin.WrapCall() saw errors = %v, want none (StreamError is in-band)", pluginYieldErrs)
+	}
+	if diff := cmp.Diff(wantEvents, afterPayloads); diff != "" {
+		t.Fatalf("interceptor.After() payloads (-want +got) diff = %s", diff)
+	}
+	wantCtxValues := [][2]string{
+		{"from-plugin", "from-opening-before"},
+		{"from-plugin", "from-opening-before"},
+	}
+	if diff := cmp.Diff(wantCtxValues, laterCtxValues); diff != "" {
+		t.Fatalf("later-request interceptor ctx values (-want +got) diff = %s", diff)
+	}
+}
+
+func TestInterceptedHandler_SendLiveMessage_EarlyExitNoLeak(t *testing.T) {
+	t.Parallel()
+
+	ctx, callCtx := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"0.3"}}))
+	callCtx.ProtocolVersion = a2a.Version11
+
+	handler := &InterceptedHandler{Handler: &mockHandler{}}
+
+	neverClose := make(chan *a2a.StreamRequest)
+	inputExited := make(chan struct{})
+	input := func(yield func(*a2a.StreamRequest, error) bool) {
+		defer close(inputExited)
+		if !yield(a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))), nil) {
+			return
+		}
+		<-neverClose
+	}
+
+	var gotErr error
+	for _, err := range handler.SendLiveMessage(ctx, input) {
+		gotErr = err
+	}
+	if !errors.Is(gotErr, a2a.ErrVersionNotSupported) {
+		t.Fatalf("SendLiveMessage() error = %v, want %v", gotErr, a2a.ErrVersionNotSupported)
+	}
+	select {
+	case <-inputExited:
+	case <-time.After(time.Second):
+		t.Fatalf("input iterator did not exit on early SendLiveMessage rejection")
 	}
 }

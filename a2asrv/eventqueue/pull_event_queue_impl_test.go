@@ -250,6 +250,46 @@ func TestPullQueue_InactivityTimeout(t *testing.T) {
 	}
 }
 
+func TestPullQueue_OnInactivityErrorNotWrappedAsTimeout(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	tid := a2a.NewTaskID()
+	callbackErr := errors.New("inactivity callback failed")
+	puller := newMockPuller(&a2a.Task{ID: tid}, nil)
+	qm := eventqueue.NewPullQueueManager(newPullerProvider(puller), eventqueue.PullConfig{
+		InactivityTimeout: 5 * time.Millisecond,
+		PollInterval:      5 * time.Millisecond,
+		OnInactivity: func(context.Context, eventqueue.Puller, a2a.TaskID) (*a2a.Task, error) {
+			return nil, callbackErr
+		},
+	})
+	reader, err := qm.CreateReader(ctx, tid)
+	if err != nil {
+		t.Fatalf("qm.CreateReader() error = %v", err)
+	}
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			t.Errorf("reader.Close() error = %v", closeErr)
+		}
+	}()
+
+	// Drain initial snapshot from mockPuller.
+	if _, err := reader.Read(ctx); err != nil {
+		t.Fatalf("reader.Read() initial error = %v", err)
+	}
+
+	_, err = reader.Read(ctx)
+	if !errors.Is(err, callbackErr) {
+		t.Fatalf("reader.Read() error = %v, want %v", err, callbackErr)
+	}
+	if errors.Is(err, eventqueue.ErrInactivityTimeout) {
+		t.Fatalf("reader.Read() error = %v, must not wrap ErrInactivityTimeout", err)
+	}
+}
+
 func TestPullQueue_SubscribeToNonExistentTask(t *testing.T) {
 	t.Parallel()
 
