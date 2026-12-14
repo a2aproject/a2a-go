@@ -33,6 +33,8 @@ const (
 	PayloadTypeExecute = "execute"
 	// PayloadTypeCancel defines the payload type for cancelation.
 	PayloadTypeCancel = "cancel"
+	// PayloadTypeInput defines the payload type for a client input for the running execution of a task.
+	PayloadTypeInput = "input"
 )
 
 // Payload defines the payload for execution or cancelation.
@@ -43,7 +45,7 @@ type Payload struct {
 	TaskID a2a.TaskID
 	// CancelRequest defines the cancelation parameters. It is only set for [PayloadTypeCancel].
 	CancelRequest *a2a.CancelTaskRequest
-	// ExecuteRequest defines the execution parameters. It is only set for [PayloadTypeExecute].
+	// ExecuteRequest defines the execution parameters. It is only set for [PayloadTypeExecute] and [PayloadTypeInput].
 	ExecuteRequest *a2a.SendMessageRequest
 	// CallContext carries serializable call context data (user identity, service params, tenant)
 	// for cross-process propagation in distributed mode.
@@ -52,6 +54,9 @@ type Payload struct {
 
 // HandlerFn starts agent execution for the provided payload.
 type HandlerFn func(context.Context, *Payload) (a2a.SendMessageResult, error)
+
+// InputHandlerFn handles a [PayloadTypeInput] or [PayloadTypeCancel] payload for a running execution, returning handled=false if none is running.
+type InputHandlerFn func(context.Context, *Payload) (handled bool, err error)
 
 // Writer is used by executor frontend to submit work for execution.
 type Writer interface {
@@ -80,4 +85,11 @@ type Queue interface {
 
 	// RegisterHandler registers an executor. This method is called by the SDK.
 	RegisterHandler(HandlerConfig, HandlerFn)
+}
+
+// LiveInputQueue is an optional [Queue] interface for queues that route live input to the process running the task.
+type LiveInputQueue interface {
+	Queue
+	// RegisterInputHandler registers a handler for live input and cancel payloads, returning false if unsupported.
+	RegisterInputHandler(InputHandlerFn) bool
 }

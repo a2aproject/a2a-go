@@ -54,6 +54,20 @@ func TestClusterBackend(t *testing.T) {
 			wantResult: &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
 		},
 		{
+			name: "input payload runs as an execution",
+			payload: &workqueue.Payload{
+				Type:           workqueue.PayloadTypeInput,
+				TaskID:         tid,
+				ExecuteRequest: &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("test"))},
+			},
+			executor: &testExecutor{
+				executeCalled: make(chan struct{}),
+				emitTask:      &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+				testProcessor: &testProcessor{nextEventTerminal: true},
+			},
+			wantResult: &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+		},
+		{
 			name:           "executor creation failed",
 			payload:        &workqueue.Payload{Type: workqueue.PayloadTypeExecute, TaskID: tid, ExecuteRequest: &a2a.SendMessageRequest{}},
 			wantErrContain: "setup failed: executor was not provided",

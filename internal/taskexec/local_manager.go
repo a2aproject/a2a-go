@@ -292,20 +292,24 @@ func (m *localManager) submit(ctx context.Context, req *a2a.SendMessageRequest) 
 	}
 }
 
-// offerToExecution writes req to the event pipe of a running execution and waits until it is processed
-// or the execution ends. It returns false if the execution ended before processing the input.
 func (m *localManager) offerToExecution(ctx context.Context, execution *localExecution, req *a2a.SendMessageRequest) (bool, error) {
 	// Authorize: only callers with access to the task can send input to its execution.
 	if _, err := taskstore.GetView(ctx, m.store, execution.tid, a2a.TaskViewSummary); err != nil {
 		return false, fmt.Errorf("task loading failed: %w", err)
 	}
+	return offerInput(ctx, execution.pipe, execution.result.done, req)
+}
+
+// offerInput writes req to the event pipe of a running execution and waits until it is processed
+// or the execution ends. It returns false if the execution ended before processing the input.
+func offerInput(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, req *a2a.SendMessageRequest) (bool, error) {
 	in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
-	if err := execution.pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
+	if err := pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
 	select {
 	case <-in.done:
-	case <-execution.result.done:
+	case <-ended:
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
@@ -569,24 +573,13 @@ func (m *localManager) startUnreadLocked(ctx context.Context, execution *localEx
 	if execution.inbox == nil {
 		return false
 	}
-	execution.inbox.Close()
-	unread := execution.inbox.Pending()
+	_, canceling := m.cancelations[execution.tid]
+	unread := takeUnread(ctx, execution.inbox, execution.result.value, canceling)
 	if len(unread) == 0 {
 		return false
 	}
-	_, canceling := m.cancelations[execution.tid]
-	if task, ok := execution.result.value.(*a2a.Task); !ok || task.Status.State.Terminal() || canceling {
-		log.Info(ctx, "unread client input dropped", "count", len(unread))
-		return false
-	}
 	first := unread[0]
-	req := *first.Request
-	if req.Config != nil && req.Config.PushConfig != nil {
-		config := *req.Config
-		config.PushConfig = nil // saved when the input was recorded
-		req.Config = &config
-	}
-	next := newLocalExecution(m.queueManager, m.store, execution.tid, &req, false)
+	next := newLocalExecution(m.queueManager, m.store, execution.tid, unreadRequest(first), false)
 	next.inbox, next.quotaCtx = NewInbox(unread[1:]...), execution.quotaCtx
 	m.executions[next.tid] = next
 	go func() {
@@ -598,6 +591,29 @@ func (m *localManager) startUnreadLocked(ctx context.Context, execution *localEx
 		m.handleExecution(first.Ctx, next, queue)
 	}()
 	return true
+}
+
+func takeUnread(ctx context.Context, inbox *Inbox[*Input], result a2a.SendMessageResult, drop bool) []*Input {
+	inbox.Close()
+	unread := inbox.Pending()
+	if len(unread) == 0 {
+		return nil
+	}
+	if task, ok := result.(*a2a.Task); !ok || task.Status.State.Terminal() || drop {
+		log.Info(ctx, "unread client input dropped", "count", len(unread))
+		return nil
+	}
+	return unread
+}
+
+func unreadRequest(first *Input) *a2a.SendMessageRequest {
+	req := *first.Request
+	if req.Config != nil && req.Config.PushConfig != nil {
+		config := *req.Config
+		config.PushConfig = nil
+		req.Config = &config
+	}
+	return &req
 }
 
 // Uses an errogroup to start two goroutines.

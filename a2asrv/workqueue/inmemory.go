@@ -76,3 +76,11 @@ func (q *inMemoryQueue) RegisterHandler(cfg HandlerConfig, handlerFn HandlerFn) 
 	q.concurrencyQuota = newSemaphore(cfg.Limiter.MaxExecutions)
 	q.handlerFn = handlerFn
 }
+
+var _ LiveInputQueue = (*inMemoryQueue)(nil)
+
+// RegisterInputHandler implements [LiveInputQueue].
+func (q *inMemoryQueue) RegisterInputHandler(InputHandlerFn) bool {
+	_, ok := q.cfg.LeaseManager.(*inMemoryLeaseManager)
+	return ok
+}
