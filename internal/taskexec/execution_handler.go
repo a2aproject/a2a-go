@@ -31,22 +31,24 @@ import (
 	"github.com/a2aproject/a2a-go/v2/log"
 )
 
+const errorRecoveryTimeout = 5 * time.Second
+
 type executionHandler struct {
 	agentEvents       eventpipe.Reader
 	handledEventQueue eventqueue.Writer
 	handleEventFn     func(context.Context, a2a.Event) (*ProcessorResult, error)
-	handleErrorFn     func(context.Context, error) (a2a.SendMessageResult, error)
+	handleErrorFn     func(context.Context, error) (*ProcessorResult, error)
 }
 
 func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageResult, error) {
 	for {
 		event, err := h.agentEvents.Read(ctx)
 		if err != nil && ctx.Err() != nil {
-			return h.handleErrorFn(ctx, fmt.Errorf("context canceled: %w", context.Cause(ctx)))
+			return h.handleError(ctx, fmt.Errorf("context canceled: %w", context.Cause(ctx)), true)
 		}
 
 		if err != nil {
-			return h.handleErrorFn(ctx, fmt.Errorf("queue read failed: %w", err))
+			return h.handleError(ctx, fmt.Errorf("queue read failed: %w", err), true)
 		}
 
 		if log.Enabled(ctx, slog.LevelDebug) {
@@ -70,9 +72,9 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 			msg := &eventqueue.Message{Event: toEmit, TaskVersion: processResult.TaskVersion}
 			if err := h.handledEventQueue.Write(ctx, msg); err != nil {
 				if ctx.Err() != nil {
-					return h.handleErrorFn(ctx, fmt.Errorf("context canceled on event broadcast: %w", context.Cause(ctx)))
+					return h.handleError(ctx, fmt.Errorf("context canceled on event broadcast: %w", context.Cause(ctx)), true)
 				}
-				return h.handleErrorFn(ctx, fmt.Errorf("event broadcast failed: %w", err))
+				return h.handleError(ctx, fmt.Errorf("event broadcast failed: %w", err), false)
 			}
 		}
 
@@ -82,6 +84,22 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 			return processResult.ExecutionResult, processResult.ExecutionFailureCause
 		}
 	}
+}
+
+func (h *executionHandler) handleError(ctx context.Context, cause error, broadcast bool) (a2a.SendMessageResult, error) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), errorRecoveryTimeout)
+	defer cancel()
+	res, err := h.handleErrorFn(rctx, cause)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	if broadcast && res.EventOverride != nil && h.handledEventQueue != nil {
+		msg := &eventqueue.Message{Event: res.EventOverride, TaskVersion: res.TaskVersion}
+		if writeErr := h.handledEventQueue.Write(rctx, msg); writeErr != nil {
+			log.Warn(rctx, "failed to broadcast error recovery event", "error", writeErr)
+		}
+	}
+	return res.ExecutionResult, nil
 }
 
 type eventProducerFn func(context.Context) error
