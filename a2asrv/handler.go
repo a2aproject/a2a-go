@@ -428,12 +428,19 @@ func (h *defaultRequestHandler) SendStreamingMessage(ctx context.Context, req *a
 			return
 		}
 
+		isClusterFollowUp := h.workQueue != nil && req.Message.TaskID != ""
 		for ev, err := range subscription.Events(ctx) {
 			if task, ok := ev.(*a2a.Task); ok && req.Config != nil {
 				ev = applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), taskViewFor(ctx, req.Config.TaskView))
 			}
 			if !yield(ev, err) {
 				return
+			}
+			if err == nil && !callerSupports11(ctx) && a2aevent.IsFinal(ev) {
+				// Cluster follow-ups open with the pre-request task snapshot; don't close on an earlier INPUT_REQUIRED state.
+				if _, isTask := ev.(*a2a.Task); !isClusterFollowUp || !isTask || a2aevent.IsTerminal(ev) {
+					return
+				}
 			}
 		}
 	}
@@ -471,6 +478,9 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 
 		for ev, err := range subscription.Events(ctx) {
 			if !yield(ev, err) {
+				return
+			}
+			if err == nil && !callerSupports11(ctx) && a2aevent.IsFinal(ev) {
 				return
 			}
 		}

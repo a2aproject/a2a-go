@@ -183,10 +183,11 @@ func TestManager_ExecuteRateLimit(t *testing.T) {
 					close(exec.err)
 					<-exec.proceed
 
-					executor.mustWrite(t, &a2a.Task{ID: tid})
+					executor.mustWrite(t, &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}})
 					if err := <-execErr; err != nil {
 						t.Errorf("execution.Result() error = %v", err)
 					}
+					_, _ = subscription.(*localSubscription).openingExec.result.wait(ctx)
 					close(exec.finished)
 				}()
 				err, closed := <-exec.err

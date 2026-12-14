@@ -962,7 +962,7 @@ func TestManager_CanExecuteAfterCancelFailed(t *testing.T) {
 	}
 
 	<-executor.executeCalled
-	executor.mustWrite(t, &a2a.Task{ID: subscription.TaskID()})
+	executor.mustWrite(t, &a2a.Task{ID: subscription.TaskID(), Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}})
 
 	if err := <-executionErr; err != nil {
 		t.Fatalf("execution.Result() wailed with %v", err)
@@ -1026,7 +1026,7 @@ func TestManager_GetExecution(t *testing.T) {
 	}
 
 	<-executor.executeCalled
-	executor.mustWrite(t, &a2a.Task{ID: tid})
+	executor.mustWrite(t, &a2a.Task{ID: tid, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}})
 	<-executionResult
 
 	if _, err := manager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: tid}); err == nil {

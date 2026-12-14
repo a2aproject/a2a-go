@@ -150,14 +150,6 @@ func (q *inMemoryQueue) Write(ctx context.Context, message *Message) error {
 
 func (q *inMemoryQueue) Read(ctx context.Context) (*Message, error) {
 	select {
-	case message, ok := <-q.eventsChan: // allow to drain
-		if !ok {
-			return nil, ErrQueueClosed
-		}
-		return message, nil
-	default:
-	}
-	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case message, ok := <-q.eventsChan: // allow to drain

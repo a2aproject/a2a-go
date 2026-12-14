@@ -37,6 +37,7 @@ func TestPullQueue_SubscribeToTask(t *testing.T) {
 
 	testCases := []struct {
 		name         string
+		version      string
 		snapshotFn   func(taskID a2a.TaskID) *a2a.Task
 		eventsFn     func(taskID a2a.TaskID) []*eventqueue.Message
 		wantEventsFn func(taskID a2a.TaskID) []a2a.Event
@@ -113,7 +114,8 @@ func TestPullQueue_SubscribeToTask(t *testing.T) {
 			},
 		},
 		{
-			name: "input required snapshot then next execution events",
+			name:    "input required snapshot then next execution events",
+			version: "1.1",
 			snapshotFn: func(taskID a2a.TaskID) *a2a.Task {
 				return &a2a.Task{
 					ID:     taskID,
@@ -170,6 +172,9 @@ func TestPullQueue_SubscribeToTask(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
+			if tc.version != "" {
+				ctx, _ = a2asrv.NewCallContext(ctx, a2asrv.NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tc.version}}))
+			}
 
 			taskID := a2a.NewTaskID()
 			var snapshot *a2a.Task

@@ -62,7 +62,7 @@ type localManager struct {
 	executions   map[a2a.TaskID]*localExecution
 	cancelations map[a2a.TaskID]*cancelation
 	limiter      *concurrencyLimiter
-	liveSubs     map[a2a.TaskID]int
+	queueRefs    map[a2a.TaskID]int
 }
 
 type cancelation struct {
@@ -71,22 +71,16 @@ type cancelation struct {
 }
 
 type localExecution struct {
-	tid    a2a.TaskID
-	req    *a2a.SendMessageRequest
-	result *promise
+	tid       a2a.TaskID
+	req       *a2a.SendMessageRequest
+	result    *promise
+	isNewTask bool
 
-	pipe         *eventpipe.Local
-	queueManager eventqueue.Manager
-	store        taskstore.Store
+	pipe *eventpipe.Local
 
 	// exiting flag is set to true after we know the execution is about to finish.
 	// a fast client might attempt to send a follow-up before the execution gets unregistered.
 	exiting atomic.Bool
-	// broadcastEvents and lastBroadcastVersion are updated sequentially by the consumer goroutine
-	// before result.signalDone() is called, and read by single-execution subscriptions only after
-	// result.done is closed.
-	broadcastEvents      int
-	lastBroadcastVersion taskstore.TaskVersion
 }
 
 var _ Manager = (*localManager)(nil)
@@ -116,7 +110,7 @@ func NewLocalManager(cfg LocalManagerConfig) Manager {
 		limiter:           newConcurrencyLimiter(cfg.ConcurrencyConfig),
 		executions:        make(map[a2a.TaskID]*localExecution),
 		cancelations:      make(map[a2a.TaskID]*cancelation),
-		liveSubs:          make(map[a2a.TaskID]int),
+		queueRefs:         make(map[a2a.TaskID]int),
 	}
 	if manager.queueManager == nil {
 		manager.queueManager = eventqueue.NewInMemoryManager()
@@ -128,32 +122,37 @@ func newCancelation(req *a2a.CancelTaskRequest) *cancelation {
 	return &cancelation{req: req, result: newPromise()}
 }
 
-func newLocalExecution(qm eventqueue.Manager, store taskstore.Store, tid a2a.TaskID, req *a2a.SendMessageRequest) *localExecution {
+func newLocalExecution(tid a2a.TaskID, req *a2a.SendMessageRequest, isNewTask bool) *localExecution {
 	return &localExecution{
-		tid:          tid,
-		req:          req,
-		queueManager: qm,
-		store:        store,
-		pipe:         eventpipe.NewLocal(),
-		result:       newPromise(),
+		tid:       tid,
+		req:       req,
+		isNewTask: isNewTask,
+		pipe:      eventpipe.NewLocal(),
+		result:    newPromise(),
 	}
 }
 
 func (m *localManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTaskRequest) (Subscription, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	execution, ok := m.executions[req.ID]
-	if !ok {
-		return nil, fmt.Errorf("no active execution")
+	exec, active := m.executions[req.ID]
+	m.mu.Unlock()
+	if !active || exec.exiting.Load() {
+		if m.store == nil {
+			return nil, a2a.ErrTaskNotFound
+		}
+		storedTask, err := taskstore.GetView(ctx, m.store, req.ID, a2a.TaskViewSummary)
+		if err != nil {
+			return nil, fmt.Errorf("task snapshot loading failed: %w", err)
+		}
+		if storedTask.Task.Status.State.Terminal() {
+			return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Task.Status.State, a2a.ErrUnsupportedOperation)
+		}
 	}
-	queue, err := m.queueManager.CreateReader(ctx, req.ID)
+	reader, err := m.acquireReader(ctx, req.ID)
 	if err != nil {
-		return nil, fmt.Errorf("no queue for active execution")
+		return nil, fmt.Errorf("failed to create a queue reader: %w", err)
 	}
-	subscription := newLocalSubscription(execution, queue)
-	subscription.startWithTask = true
-	subscription.lastSeenGen = req.LastSeenGeneration
-	return subscription, nil
+	return newLocalSubscription(m, req.ID, reader, true, req.LastSeenGeneration, nil), nil
 }
 
 func (m *localManager) OpenLive(ctx context.Context, req *a2a.StreamRequest) (LiveSession, error) {
@@ -165,14 +164,16 @@ func (m *localManager) OpenLive(ctx context.Context, req *a2a.StreamRequest) (Li
 		if tid == "" {
 			return nil, fmt.Errorf("missing TaskID: %w", a2a.ErrInvalidParams)
 		}
-		if _, err := taskstore.GetView(ctx, m.store, tid, a2a.TaskViewSummary); err != nil {
-			return nil, fmt.Errorf("task snapshot loading failed: %w", err)
+		if m.store != nil {
+			if _, err := taskstore.GetView(ctx, m.store, tid, a2a.TaskViewSummary); err != nil {
+				return nil, fmt.Errorf("task snapshot loading failed: %w", err)
+			}
 		}
-		reader, err := m.acquireLiveSub(ctx, tid)
+		reader, err := m.acquireReader(ctx, tid)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create a queue reader: %w", err)
 		}
-		return newLocalLiveSession(m, tid, reader, true, req.Subscribe.LastSeenGeneration, nil), nil
+		return newLocalSubscription(m, tid, reader, true, req.Subscribe.LastSeenGeneration, nil), nil
 	}
 
 	sendReq := req.Request
@@ -180,117 +181,110 @@ func (m *localManager) OpenLive(ctx context.Context, req *a2a.StreamRequest) (Li
 		return nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
 	}
 
-	isNewTask := len(sendReq.Message.TaskID) == 0
-	var tid a2a.TaskID
-	if isNewTask {
-		tid = a2a.NewTaskID()
-	} else {
-		tid = sendReq.Message.TaskID
-		if err := m.waitForExiting(ctx, tid); err != nil {
-			return nil, err
-		}
-	}
-
-	execution, err := m.createExecution(ctx, tid, sendReq)
+	execution, reader, err := m.startExecution(ctx, sendReq, true)
 	if err != nil {
-		return nil, fmt.Errorf("create execution failure: %w", err)
+		return nil, err
 	}
-
-	reader, err := m.acquireLiveSub(ctx, tid)
-	if err != nil {
-		m.cleanupExecution(ctx, execution)
-		return nil, fmt.Errorf("failed to create a queue reader: %w", err)
-	}
-
-	eventBroadcastQueue, err := m.queueManager.CreateWriter(ctx, tid)
-	if err != nil {
-		safeCloseReader(ctx, reader)
-		m.releaseLiveSub(ctx, tid)
-		m.cleanupExecution(ctx, execution)
-		return nil, fmt.Errorf("failed to create a queue: %w", err)
-	}
-
-	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, tid, sendReq)
-	if err != nil {
-		safeCloseWriter(ctx, eventBroadcastQueue)
-		safeCloseReader(ctx, reader)
-		m.releaseLiveSub(ctx, tid)
-		m.cleanupExecution(ctx, execution)
-		return nil, fmt.Errorf("executor setup failed: %w", err)
-	}
-
-	detachedCtx := context.WithoutCancel(ctx)
-	go m.runExecution(detachedCtx, execution, eventBroadcastQueue, executor, processor, cleaner)
-
-	if isNewTask {
-		return newLocalLiveSession(m, tid, reader, false, nil, execution), nil
-	}
-	return newLocalLiveSession(m, tid, reader, true, nil, nil), nil
+	return newLocalSubscription(m, execution.tid, reader, !execution.isNewTask, nil, execution), nil
 }
 
 func (m *localManager) submit(ctx context.Context, req *a2a.SendMessageRequest) error {
 	if req == nil || req.Message == nil || len(req.Message.TaskID) == 0 {
 		return fmt.Errorf("message with task ID is required: %w", a2a.ErrInvalidParams)
 	}
-	tid := req.Message.TaskID
-	if err := m.waitForExiting(ctx, tid); err != nil {
-		return err
+	_, _, err := m.startExecution(ctx, req, false)
+	return err
+}
+
+// Execute starts two goroutines in a detached context. One will invoke [Executor] for event generation and
+// the other one will be processing events passed through an [eventpipe.Local].
+// There can only be a single active execution per TaskID.
+func (m *localManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	execution, reader, err := m.startExecution(ctx, req, true)
+	if err != nil {
+		return nil, err
+	}
+	return newLocalSubscription(m, execution.tid, reader, false, nil, execution), nil
+}
+
+func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageRequest, subscribe bool) (*localExecution, eventqueue.Reader, error) {
+	isNewTask := req.Message == nil || len(req.Message.TaskID) == 0
+	var tid a2a.TaskID
+	if isNewTask {
+		tid = a2a.NewTaskID()
+	} else {
+		tid = req.Message.TaskID
+		// handle fast client sending a follow-up message before execution was unregistered
+		if err := m.waitForExiting(ctx, tid); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	execution, err := m.createExecution(ctx, tid, req)
+	execution, err := m.createExecution(ctx, tid, req, isNewTask)
 	if err != nil {
-		return fmt.Errorf("create execution failure: %w", err)
+		return nil, nil, fmt.Errorf("create execution failure: %w", err)
+	}
+
+	var reader eventqueue.Reader
+	if subscribe {
+		reader, err = m.acquireReader(ctx, tid)
+		if err != nil {
+			m.abortExecution(ctx, execution)
+			return nil, nil, fmt.Errorf("failed to create a queue reader: %w", err)
+		}
 	}
 
 	eventBroadcastQueue, err := m.queueManager.CreateWriter(ctx, tid)
 	if err != nil {
-		m.cleanupExecution(ctx, execution)
-		return fmt.Errorf("failed to create a queue: %w", err)
+		if reader != nil {
+			safeCloseReader(ctx, reader)
+			m.releaseQueueRef(ctx, tid)
+		}
+		m.abortExecution(ctx, execution)
+		return nil, nil, fmt.Errorf("failed to create a queue: %w", err)
 	}
 
 	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, tid, req)
 	if err != nil {
 		safeCloseWriter(ctx, eventBroadcastQueue)
-		m.cleanupExecution(ctx, execution)
-		return fmt.Errorf("executor setup failed: %w", err)
+		if reader != nil {
+			safeCloseReader(ctx, reader)
+			m.releaseQueueRef(ctx, tid)
+		}
+		m.abortExecution(ctx, execution)
+		return nil, nil, fmt.Errorf("executor setup failed: %w", err)
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
 	go m.runExecution(detachedCtx, execution, eventBroadcastQueue, executor, processor, cleaner)
-	return nil
+
+	return execution, reader, nil
 }
 
-func (m *localManager) acquireLiveSub(ctx context.Context, tid a2a.TaskID) (eventqueue.Reader, error) {
+func (m *localManager) acquireReader(ctx context.Context, tid a2a.TaskID) (eventqueue.Reader, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.liveSubs[tid]++
+	m.queueRefs[tid]++
 	reader, err := m.queueManager.CreateReader(ctx, tid)
 	if err != nil {
-		m.liveSubs[tid]--
-		if m.liveSubs[tid] <= 0 {
-			delete(m.liveSubs, tid)
-			m.maybeDestroyQueueLocked(ctx, tid)
-		}
+		m.releaseQueueRefLocked(ctx, tid)
 		return nil, err
 	}
 	return reader, nil
 }
 
-func (m *localManager) releaseLiveSub(ctx context.Context, tid a2a.TaskID) {
+func (m *localManager) releaseQueueRef(ctx context.Context, tid a2a.TaskID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.liveSubs[tid]--
-	if m.liveSubs[tid] <= 0 {
-		delete(m.liveSubs, tid)
-		m.maybeDestroyQueueLocked(ctx, tid)
-	}
+	m.releaseQueueRefLocked(ctx, tid)
 }
 
-func (m *localManager) maybeDestroyQueueLocked(ctx context.Context, tid a2a.TaskID) {
-	if m.executions[tid] != nil || m.cancelations[tid] != nil || m.liveSubs[tid] > 0 {
-		return
+func (m *localManager) releaseQueueRefLocked(ctx context.Context, tid a2a.TaskID) {
+	m.queueRefs[tid]--
+	if m.queueRefs[tid] <= 0 {
+		delete(m.queueRefs, tid)
+		m.destroyQueue(ctx, tid)
 	}
-	m.destroyQueue(ctx, tid)
 }
 
 func safeCloseWriter(ctx context.Context, w eventqueue.Writer) {
@@ -300,66 +294,6 @@ func safeCloseWriter(ctx context.Context, w eventqueue.Writer) {
 	if err := w.Close(); err != nil {
 		log.Warn(ctx, "event queue writer close failed", "error", err)
 	}
-}
-
-type trackingWriter struct {
-	inner     eventqueue.Writer
-	execution *localExecution
-}
-
-func (w *trackingWriter) Write(ctx context.Context, msg *eventqueue.Message) error {
-	if err := w.inner.Write(ctx, msg); err != nil {
-		return err
-	}
-	w.execution.broadcastEvents++
-	if msg.TaskVersion != taskstore.TaskVersionMissing {
-		w.execution.lastBroadcastVersion = msg.TaskVersion
-	}
-	return nil
-}
-
-func (w *trackingWriter) Close() error {
-	return w.inner.Close()
-}
-
-// Execute starts two goroutine in a detached context. One will invoke [Executor] for event generation and
-// the other one will be processing events passed through an [eventqueue.Queue].
-// There can only be a single active execution per TaskID.
-func (m *localManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
-	var tid a2a.TaskID
-	if req.Message == nil || len(req.Message.TaskID) == 0 {
-		tid = a2a.NewTaskID()
-	} else {
-		tid = req.Message.TaskID
-		// handle fast client sending a follow-up message before execution was unregistered
-		if err := m.waitForExiting(ctx, tid); err != nil {
-			return nil, err
-		}
-	}
-
-	execution, err := m.createExecution(ctx, tid, req)
-	if err != nil {
-		return nil, fmt.Errorf("create execution failure: %w", err)
-	}
-
-	eventBroadcastQueue, err := m.queueManager.CreateWriter(ctx, tid)
-	if err != nil {
-		m.cleanupExecution(ctx, execution)
-		return nil, fmt.Errorf("failed to create a queue: %w", err)
-	}
-
-	defaultSubReadQueue, err := m.queueManager.CreateReader(ctx, tid)
-	if err != nil {
-		safeCloseWriter(ctx, eventBroadcastQueue)
-		m.cleanupExecution(ctx, execution)
-		return nil, fmt.Errorf("failed to create a default subscription event queue: %w", err)
-	}
-
-	detachedCtx := context.WithoutCancel(ctx)
-
-	go m.handleExecution(detachedCtx, execution, eventBroadcastQueue)
-
-	return newLocalSubscription(execution, defaultSubReadQueue), nil
 }
 
 func (m *localManager) waitForExiting(ctx context.Context, tid a2a.TaskID) error {
@@ -376,7 +310,7 @@ func (m *localManager) waitForExiting(ctx context.Context, tid a2a.TaskID) error
 	return ctx.Err()
 }
 
-func (m *localManager) createExecution(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) (*localExecution, error) {
+func (m *localManager) createExecution(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, isNewTask bool) (*localExecution, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -394,8 +328,9 @@ func (m *localManager) createExecution(ctx context.Context, tid a2a.TaskID, req 
 		return nil, fmt.Errorf("concurrency quota exceeded: %w", err)
 	}
 
-	execution := newLocalExecution(m.queueManager, m.store, tid, req)
+	execution := newLocalExecution(tid, req, isNewTask)
 	m.executions[tid] = execution
+	m.queueRefs[tid]++
 
 	return execution, nil
 }
@@ -414,6 +349,9 @@ func (m *localManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (
 	if cancel == nil {
 		cancel = newCancelation(req)
 		m.cancelations[tid] = cancel
+		if execution == nil {
+			m.queueRefs[tid]++
+		}
 	}
 	m.mu.Unlock()
 
@@ -432,42 +370,52 @@ func (m *localManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (
 	return convertToCancelationResult(ctx, result, err)
 }
 
-func (m *localManager) cleanupExecution(ctx context.Context, execution *localExecution) {
+func (m *localManager) abortExecution(ctx context.Context, execution *localExecution) {
 	execution.pipe.Close()
 
 	m.mu.Lock()
 	m.limiter.releaseQuotaLocked(ctx)
 	delete(m.executions, execution.tid)
-	m.maybeDestroyQueueLocked(ctx, execution.tid)
+	m.releaseQueueRefLocked(ctx, execution.tid)
 	execution.result.signalDone()
 	m.mu.Unlock()
 }
 
-// Uses an errogroup to start two goroutines.
-// Execution is started in one of them. Another is processing events until a result or error
-// is returned.
-// The returned value is set as Execution result.
-func (m *localManager) handleExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer) {
-	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req)
-	if err != nil {
-		log.Error(ctx, "executor setup failed", err)
-		execution.result.setError(fmt.Errorf("executor setup failed: %w", err))
-		safeCloseWriter(ctx, eventBroadcast)
-		m.cleanupExecution(ctx, execution)
-		return
+func (m *localManager) finishExecution(ctx context.Context, execution *localExecution, taskCreated bool, execErr error) {
+	execution.pipe.Close()
+
+	forceDestroy := execErr != nil || (execution.isNewTask && !taskCreated)
+
+	m.mu.Lock()
+	m.limiter.releaseQuotaLocked(ctx)
+	delete(m.executions, execution.tid)
+	m.queueRefs[execution.tid]--
+	if m.queueRefs[execution.tid] <= 0 {
+		delete(m.queueRefs, execution.tid)
+		m.destroyQueue(ctx, execution.tid)
+	} else if forceDestroy {
+		m.destroyQueue(ctx, execution.tid)
 	}
-	m.runExecution(ctx, execution, eventBroadcast, executor, processor, cleaner)
+	execution.result.signalDone()
+	m.mu.Unlock()
 }
 
 func (m *localManager) runExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer, executor Executor, processor Processor, cleaner Cleaner) {
-	defer m.cleanupExecution(ctx, execution)
+	var taskCreated bool
+	var execErr error
+	defer func() {
+		m.finishExecution(ctx, execution, taskCreated, execErr)
+	}()
 	defer safeCloseWriter(ctx, eventBroadcast)
 
 	handler := &executionHandler{
 		agentEvents:       execution.pipe.Reader,
-		handledEventQueue: &trackingWriter{inner: eventBroadcast, execution: execution},
+		handledEventQueue: eventBroadcast,
 		handleEventFn: func(ctx context.Context, e a2a.Event) (*ProcessorResult, error) {
 			result, err := processor.Process(ctx, e)
+			if err == nil && result != nil && result.TaskVersion != taskstore.TaskVersionMissing {
+				taskCreated = true
+			}
 			if err != nil || result.ExecutionResult != nil || a2aevent.IsFinal(e) {
 				execution.exiting.Store(true)
 			}
@@ -497,21 +445,22 @@ func (m *localManager) runExecution(ctx context.Context, execution *localExecuti
 	cleaner.Cleanup(ctx, result, err)
 
 	if err != nil {
+		execErr = err
 		execution.result.setError(err)
 		return
 	}
 	execution.result.setValue(result)
 }
 
-// Uses an errogroup to start two goroutines.
-// Cancelation is started in on of them. Another is processing events until a result or error
+// Uses an errgroup to start two goroutines.
+// Cancelation is started in one of them. Another is processing events until a result or error
 // is returned.
 // The returned value is set as Cancelation result.
 func (m *localManager) handleCancel(ctx context.Context, cancel *cancelation) {
 	defer func() {
 		m.mu.Lock()
 		delete(m.cancelations, cancel.req.ID)
-		m.maybeDestroyQueueLocked(ctx, cancel.req.ID)
+		m.releaseQueueRefLocked(ctx, cancel.req.ID)
 		cancel.result.signalDone()
 		m.mu.Unlock()
 	}()
@@ -597,7 +546,6 @@ func (m *localManager) handleCancelWithConcurrentRun(ctx context.Context, cancel
 		}
 		m.mu.Lock()
 		delete(m.cancelations, cancel.req.ID)
-		m.maybeDestroyQueueLocked(ctx, cancel.req.ID)
 		cancel.result.signalDone()
 		m.mu.Unlock()
 	}()

@@ -62,62 +62,63 @@ A one-shot result container used for execution and cancelation results. Multiple
 
 ### Subscription (`internal/taskexec/subscription.go`)
 
-There are two single-execution subscription types and two task-lived `LiveSession` implementations:
+Both local and cluster modes use a single task-lived subscription model:
 
-**`localSubscription`** (used by `localManager.Execute` / `Resubscribe`): reads from the eventqueue reader and yields events for a single execution. Key behaviors:
-- Skips events with version <= previously emitted version (dedup for resubscription).
+**`localSubscription`** (used by `localManager` for `Execute`, `Resubscribe`, and `OpenLive`, implementing `LiveSession` directly): holds a refcount in `localManager.queueRefs[taskID]` and reads from a single `eventqueue.Reader` across executions and idle cancelations until a terminal event (`IsTerminal`) arrives or `ctx` is done. Key behaviors:
+- Skips events with version <= previously emitted version or non-zero generation <= last emitted generation.
 - Returns immediately when it receives a terminal event (`IsTerminal`: a `Message` or a terminal task state).
-- **Execution-scoped exit and fallback**: watches `execution.result.done` in addition to `ErrQueueClosed`, so it finishes when its execution completes even if task-lived subscribers keep the task's eventqueue alive. Buffered events from the finished execution drain first, events from later executions are ignored, and `execution.result.wait(ctx)` yields any terminal result or error that was not broadcast.
-
-**`localLiveSession`** (used by `localManager.OpenLive`): holds a refcount on `localManager.liveSubs[taskID]` and reads from a single `eventqueue.Reader` across executions and idle cancelations until a terminal event arrives or `ctx` is done. On `Submit`, it starts a follow-up execution on the bound task directly without opening a second subscription.
+- **Queue close fallback**: if `s.queue.Read` returns `ErrQueueClosed` (e.g., a brand-new task finished without creating a task in the store, or an execution ended with an unrecovered error) and `openingExec` is set, it awaits `openingExec.result.wait(ctx)` to surface any execution error, terminal result, or `ErrInvalidAgentResponse` when no events were produced.
+- `Submit` starts a follow-up execution on the bound task directly without opening a second subscription.
 
 **`remoteSubscription`** (used by `distributedManager` for `Execute`, `Resubscribe`, `Cancel`, and `OpenLive` via `remoteLiveSession`): starts with a task snapshot from the store and has **no promise fallback** since the execution may run on another node. It stops on `IsTerminal`. For live sessions (`OpenLive`), `remoteSubscription` also handles:
 - Opening with a `Task` snapshot reflecting the applied request when opening on an existing task (either directly when the worker already persisted the message, or reloaded on the first event after any `IfGenerationMatch` check passes).
 - Transparent reconnection on `ErrInactivityTimeout` or `ErrQueueClosed`: closes the timed-out reader, checks `ctx.Err()`, creates a fresh reader before reloading the store snapshot, yields the snapshot if the task advanced, and stops if terminal.
 
+**Protocol-version stream closing (`a2asrv/handler.go`)**: `SendStreamingMessage` and `SubscribeToTask` keep task-lived streams open across non-terminal states (including `INPUT_REQUIRED`) for A2A 1.1+ callers. For `< 1.1` callers (`!callerSupports11(ctx)`, i.e. v0.3 and v1.0), `a2asrv` closes the stream after yielding an `a2aevent.IsFinal(event)` event (`IsTerminal` or `TaskStateInputRequired`) in both local and cluster modes (excluding the pre-request `INPUT_REQUIRED` snapshot emitted on cluster follow-up `SendStreamingMessage`). Blocking `SendMessage` continues to return immediately on `INPUT_REQUIRED` / `AUTH_REQUIRED` via `shouldInterruptNonStreaming`.
+
 Resubscribe and live subscribe sessions (both local and cluster) skip emitting a non-terminal snapshot whose non-zero generation equals `SubscribeToTaskRequest.LastSeenGeneration`; its version and generation still seed deduplication.
 
-`GetTask` with `CurrentGeneration` long-polls through `Resubscribe`: it stops at the first event with a newer generation (or on timeout) and reloads the task from the store. In local mode a task without an active execution returns immediately.
+`GetTask` with `CurrentGeneration` long-polls through `Resubscribe`: it stops at the first event with a newer generation (or on timeout) and reloads the task from the store. Both local and cluster modes long-poll on idle non-terminal tasks as well as active executions.
 
 ## Local Mode
 
-Default mode when `WithClusterMode` is not passed. The `localManager` (internal/taskexec/local_manager.go) coordinates execution and cancellation within a single process. It tracks active executions and cancelations in mutex-protected maps and enforces rules like rejecting concurrent executions for the same TaskID and coalescing duplicate cancel calls.
+Default mode when `WithClusterMode` is not passed. The `localManager` (internal/taskexec/local_manager.go) coordinates execution and cancellation within a single process. It tracks active executions, active cancelations, and per-task queue refcounts (`queueRefs`) in mutex-protected maps and enforces rules like rejecting concurrent executions for the same TaskID and coalescing duplicate cancel calls.
 
 ### Execution Flow (`SendMessage` / `SendStreamingMessage`)
 
 #### Step 1: Request Validation
 
-`handler.handleSendMessage` (handler.go:348) validates the request and calls `execManager.Execute`.
+`handler.handleSendMessage` validates the request and calls `execManager.Execute`.
 
-#### Step 2: Execution Creation
+#### Step 2: Execution Startup (`startExecution`)
 
-`localManager.Execute` (local_manager.go:139):
+`Execute`, `OpenLive` (with a request), and `submit` all share `localManager.startExecution`:
 
-1. Generates a `TaskID` if not provided by the client.
-2. Under mutex: checks no concurrent execution/cancelation exists, acquires concurrency quota, registers the execution.
-3. Creates a broadcast queue writer and a default subscription reader via `queueManager`.
-4. **Detaches context** with `context.WithoutCancel(ctx)` -- the execution outlives the HTTP request.
-5. Launches `handleExecution` in a goroutine.
-6. Returns a `localSubscription` to the caller.
+1. Generates a `TaskID` if not provided by the client, or waits for an exiting execution on an existing `TaskID`.
+2. Under mutex: checks no concurrent execution/cancelation exists, acquires concurrency quota, registers the execution, and increments `queueRefs[tid]`.
+3. Creates a subscription reader (when subscribing, also incrementing `queueRefs[tid]`) and a broadcast queue writer via `queueManager`.
+4. Calls `factory.CreateExecutor` synchronously so validation, OCC, and setup errors return directly (and an opening request on an existing task is stored before any opening snapshot is loaded).
+5. **Detaches context** with `context.WithoutCancel(ctx)` -- the execution outlives the HTTP request.
+6. Launches `runExecution` in a goroutine and returns a `localSubscription` to the caller.
 
 The detached context is critical: even if the client disconnects, the execution runs to completion. The execution result is stored in the task store regardless of client presence.
 
 #### Step 3: Producer-Consumer Pipeline
 
-`handleExecution` (local_manager.go:240) sets up and runs the pipeline:
+`runExecution` sets up and runs the pipeline:
 
-1. Calls `factory.CreateExecutor` to get the `executor` and `processor`.
-2. Constructs an `executionHandler` bridging: `eventpipe.Reader` -> `processor.Process` -> `eventBroadcast`.
+1. Constructs an `executionHandler` bridging: `eventpipe.Reader` -> `processor.Process` -> `eventBroadcast`.
+2. Tracks whether `processor.Process` persisted a task (`TaskVersion != TaskVersionMissing`).
 3. Calls `runProducerConsumer`.
 
-`runProducerConsumer` (execution_handler.go:85) uses `errgroup.WithContext`:
+`runProducerConsumer` (execution_handler.go) uses `errgroup.WithContext`:
 
-**Producer goroutine** (line 110):
+**Producer goroutine**:
 - Calls `executor.Execute(ctx, pipe.Writer)`.
 - The executor iterates over `agent.Execute(ctx, execCtx)` (the user's `AgentExecutor`) and writes each event to the pipe.
 - Has panic recovery.
 
-**Consumer goroutine** (line 128):
+**Consumer goroutine**:
 - Calls `handler.processEvents(ctx)`.
 - In a loop: reads events from the pipe, calls `processor.Process` for each, writes processed events to the broadcast queue.
 - When `ProcessorResult.ExecutionResult` is set (terminal event), returns `errConsumerStopped` to cancel the producer context.
@@ -134,41 +135,41 @@ The detached context is critical: even if the client disconnects, the execution 
 
 #### Step 4: Event Processing
 
-`processor.Process` (agentexec.go:377):
+`processor.Process` (agentexec.go):
 
 1. Delegates to `updateManager.Process(ctx, event)` to validate and persist the event.
 2. Handles OCC errors from concurrent cancelation (see "OCC Error Handling in the Processor" below).
 3. Sends push notifications.
 4. Returns `ProcessorResult` with `ExecutionResult` set only for terminal events (`IsTerminal`). If the agent returns without one, the producer closes the pipe, the consumer drains it and `ProcessError(eventpipe.ErrPipeClosed)` returns the latest task as the result without broadcasting an extra event. When `ProcessError` recovers a producer or cancellation error by calling `SetTaskFailed`, it sets `EventOverride` to the failed task and `executionHandler` broadcasts it on `handledEventQueue` so task-lived subscribers receive the terminal state.
 
-`updateManager.Process` (taskupdate/manager.go:69) handles different event types:
+`updateManager.Process` (taskupdate/manager.go) handles different event types:
 
 - **`*a2a.Task`**: the first event in an execution, validates and saves.
 - **`*a2a.Message`**: only allowed as the very first event (before task is stored), returns `(nil, nil)` to signal "continue processing".
 - **`*a2a.TaskStatusUpdateEvent`**: calls `updateStatus` which has the OCC retry loop.
 - **`*a2a.TaskArtifactUpdateEvent`**: calls `updateArtifact` to append/replace artifact data.
 
-Terminal state check (line 77): once a task reaches a terminal state, no further updates are allowed (except idempotent re-delivery of the same event pointer).
+Terminal state check: once a task reaches a terminal state, no further updates are allowed (except idempotent re-delivery of the same event pointer).
 
 #### Step 5: Event Delivery
 
-After `processor.Process` succeeds, the consumer writes the event to the broadcast queue (execution_handler.go:59-68). The `eventqueue` broker fans it out to all registered readers, including the subscription's reader. The subscription yields the event to the HTTP handler, which writes it to the response (SSE for streaming, or accumulates for non-streaming).
+After `processor.Process` succeeds, the consumer writes the event to the broadcast queue. The `eventqueue` broker fans it out to all registered readers, including the subscription's reader. The subscription yields the event to the HTTP handler, which writes it to the response (SSE for streaming, or accumulates for non-streaming).
 
 #### Step 6: Cleanup
 
 When `runExecution` exits:
 
 1. `safeCloseWriter` closes and unregisters the execution's broadcast writer from the eventqueue broker (preventing dead writers from accumulating on long-lived task brokers).
-2. `cleanupExecution` closes the event pipe.
-3. Under mutex: releases concurrency quota, removes the execution from `m.executions`, calls `maybeDestroyQueueLocked` (which destroys the task's eventqueue once `executions[tid]`, `cancelations[tid]`, and `liveSubs[tid]` are all zero/absent), and calls `promise.signalDone()`.
+2. `finishExecution` closes the event pipe.
+3. Under mutex: releases concurrency quota, removes the execution from `m.executions`, decrements `queueRefs[tid]`, calls `Destroy(tid)` when `queueRefs[tid]` drops to 0 OR immediately when an unrecovered error occurred (`execErr != nil`) or a brand-new task finished without creating any task in `taskStore`, and calls `promise.signalDone()`.
 
-**Order matters**: `maybeDestroyQueueLocked` runs before `signalDone`. Single-execution subscriptions wake up on either `ErrQueueClosed` or `execution.result.done`, drain any buffered events from the execution, and fall back to `execution.result.wait()` when needed.
+**Order matters**: `Destroy(tid)` runs before `signalDone`. Subscriptions waiting on a brand-new task whose execution failed or produced no task wake up on `ErrQueueClosed` and fall back to `openingExec.result.wait(ctx)` to surface the error or `ErrInvalidAgentResponse`.
 
 ### Task-Lived Sessions (`Manager.OpenLive` / `LiveSession`)
 
 Live streams (`SendLiveMessage`) open a `taskexec.LiveSession` via `Manager.OpenLive(ctx, req)` and stay bound to the task across executions until a terminal state or context cancellation. Follow-up `SendMessageRequest`s are submitted via `session.Submit(ctx, req)` without opening a second subscription:
 
-- **Local mode:** `localManager` refcounts active task-scoped subscribers in `liveSubs[taskID]` and keeps the task's `eventqueue` alive while any execution, cancelation, or live subscriber exists. Idle cancelations (`handleCancel`) and `ProcessError` (`SetTaskFailed`) broadcast their events onto the same `eventqueue`, so one `eventqueue.Reader` receives every execution, failure, and cancelation for the task. `OpenLive` and `Submit` run `Factory.CreateExecutor` synchronously so validation, OCC, and concurrency errors return directly and an opening request on an existing task is already stored before the opening snapshot is loaded.
+- **Local mode:** `localManager.OpenLive` returns the same unified `*localSubscription` used by `Execute` and `Resubscribe`. `localManager.queueRefs[taskID]` keeps the task's `eventqueue` alive while any execution, idle cancelation, or open subscriber exists. Idle cancelations (`handleCancel`) and `ProcessError` (`SetTaskFailed`) broadcast their events onto the same `eventqueue`, so one `eventqueue.Reader` receives every execution, failure, and cancelation for the task.
 - **Cluster mode:** `distributedManager.OpenLive` returns a `remoteLiveSession` backed by a single `remoteSubscription` configured with `reconnectOnTimeout` and (for an opening request on an existing task) `openWithAppliedSnapshot`. `Submit` validates against the task store summary and writes directly to the work queue without creating a second eventqueue reader.
 
 Events are deduplicated by `TaskVersion` and `TaskGeneration`. `a2asrv/live.go` stays a thin protocol adapter (version check, `StreamRequest` validation, tenant/taskID binding, opening `HistoryLength`/`TaskView`, error-to-`StreamError` mapping, and goroutine lifecycle cleanup).
@@ -179,11 +180,12 @@ There are three distinct cancellation scenarios, all handled by `localManager.Ca
 
 **Scenario 1: Cancel with No Active Execution (`handleCancel`)**
 
-1. Creates a new `eventpipe.Local` (separate from any execution pipe).
-2. Calls `factory.CreateCanceler` -- loads the task from the store, creates a `canceler` + `processor`.
-3. Creates an `eventqueue.Writer` for the task (closed on exit) so any attached task-lived subscriber receives the canceled event, and constructs an `executionHandler`.
-4. Runs `runProducerConsumer` with the canceler as producer and processor as consumer.
-5. Removes the cancelation, calls `maybeDestroyQueueLocked`, and signals the cancelation promise.
+1. Increments `queueRefs[tid]` under mutex before launching `handleCancel`.
+2. Creates a new `eventpipe.Local` (separate from any execution pipe).
+3. Calls `factory.CreateCanceler` -- loads the task from the store, creates a `canceler` + `processor`.
+4. Creates an `eventqueue.Writer` for the task (closed on exit) so any attached task-lived subscriber receives the canceled event, and constructs an `executionHandler`.
+5. Runs `runProducerConsumer` with the canceler as producer and processor as consumer.
+6. Removes the cancelation, decrements `queueRefs[tid]` (calling `Destroy(tid)` if it hits 0), and signals the cancelation promise.
 
 **Subtlety**: `canceler.Cancel` (agentexec.go:327) has a short-circuit: if the task loaded from the store is already in `TaskStateCanceled`, it writes the task directly to the pipe without calling `agent.Cancel`. This means the `AgentExecutor.Cancel` method is NOT called if the task is already canceled.
 
@@ -197,7 +199,7 @@ There are three distinct cancellation scenarios, all handled by `localManager.Ca
 
 The cancelation result is the same as the execution result. If the execution was already completing with a different state, the cancellation might not take effect (see the TODO comment in `handleCancelWithConcurrentRun`).
 
-`AgentExecutor.Cancel` implementations often stop the running work before yielding their `CANCELED` event (e.g. `a2aacp` cancels the ACP turn first). The agent can then end the execution with its own terminal event, and `cleanupExecution` closes the pipe before the canceler writes. The write fails with `eventqueue.ErrQueueClosed`, which `handleCancelWithConcurrentRun` treats as "the execution already finished" and resolves the cancelation to the execution result instead of failing. Any other canceler error fails the cancelation.
+`AgentExecutor.Cancel` implementations often stop the running work before yielding their `CANCELED` event (e.g. `a2aacp` cancels the ACP turn first). The agent can then end the execution with its own terminal event, and `finishExecution` closes the pipe before the canceler writes. The write fails with `eventqueue.ErrQueueClosed`, which `handleCancelWithConcurrentRun` treats as "the execution already finished" and resolves the cancelation to the execution result instead of failing. Any other canceler error fails the cancelation.
 
 **Scenario 3: Duplicate Cancel (Cancelation Already in Progress)**
 
@@ -378,4 +380,4 @@ In cluster mode, the frontend does not spawn execution goroutines. The backend's
 
 5. **Cancelation coalescing is per-instance**: two `localManager` instances sharing a store do NOT coalesce cancelations. Each creates independent cancelation goroutines, and OCC is the only coordination mechanism.
 
-6. **Cleanup order in `cleanupExecution`**: the queue is destroyed before `signalDone` is called. Subscriptions that fall back to `execution.result.wait()` after seeing `ErrQueueClosed` must briefly wait for the promise to be signaled.
+6. **Cleanup order in `finishExecution`**: when destroying the queue, `Destroy(tid)` runs before `signalDone` is called. Subscriptions that fall back to `openingExec.result.wait()` after seeing `ErrQueueClosed` must briefly wait for the promise to be signaled.
