@@ -34,8 +34,8 @@ var ErrInputArrived = taskexec.ErrInputArrived
 // Input which the agent did not read starts the next execution, unless the task ended, the execution failed or the
 // task is being canceled: the first one becomes its [ExecutorContext.Message] and the rest are queued in its Inputs.
 // An execution should still end on an interrupted state, such as [a2a.TaskStateInputRequired], because other methods
-// wait for it to end. A live stream whose uplink was closed ends on an interrupted state reported after its input was
-// recorded, even if the agent has not read the input yet.
+// wait for it to end. Closing the uplink of a live stream ends only its input: the stream still ends at a terminal
+// state, a Message reply, an error or a client cancel.
 func WithLiveInput() RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
 		h.liveInput = true
