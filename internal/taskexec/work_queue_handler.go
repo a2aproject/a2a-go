@@ -224,6 +224,7 @@ func (b *workQueueHandler) closeInputs(tid a2a.TaskID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if execution := b.running[tid]; execution != nil {
+		// TODO(polchernikova): cancel the running execution's context here as well so long-running agents stop immediately.
 		execution.inbox.Close()
 		execution.canceled = true
 	}
