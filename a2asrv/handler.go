@@ -284,7 +284,13 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 		if h.taskStore == nil || h.queueManager == nil {
 			panic("TaskStore and QueueManager must be provided for cluster mode")
 		}
-		dm := taskexec.NewDistributedManager(taskexec.DistributedManagerConfig{
+		if h.liveInput {
+			if cg, ok := h.workQueue.(workqueue.CapabilitiesGetter); !ok || !cg.GetCapabilities().LiveInput {
+				ih.Logger.Warn("live input is off, because the work queue doesn't support it")
+				h.liveInput = false
+			}
+		}
+		h.execManager = taskexec.NewDistributedManager(taskexec.DistributedManagerConfig{
 			WorkQueue:              h.workQueue,
 			TaskStore:              h.taskStore,
 			QueueManager:           h.queueManager,
@@ -295,11 +301,6 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 			AgentInactivityTimeout: h.agentInactivityTimeout,
 			LiveInput:              h.liveInput,
 		})
-		if h.liveInput && !taskexec.LiveInputEnabled(dm) {
-			ih.Logger.Warn("live input is off, because the work queue doesn't support it")
-			h.liveInput = false
-		}
-		h.execManager = dm
 	} else {
 		if h.queueManager == nil {
 			h.queueManager = eventqueue.NewInMemoryManager()

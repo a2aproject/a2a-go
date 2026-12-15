@@ -93,16 +93,13 @@ func TestPushQueue_RoutedInput(t *testing.T) {
 	t.Parallel()
 
 	plain, _ := NewPushQueue(&testWriter{})
-	if got := plain.(LiveInputQueue).RegisterInputHandler(func(context.Context, *Payload) (bool, error) { return false, nil }); got {
-		t.Fatalf("NewPushQueue().RegisterInputHandler() = %v, want false", got)
+	if got := plain.(CapabilitiesGetter).GetCapabilities().LiveInput; got {
+		t.Fatalf("NewPushQueue().GetCapabilities().LiveInput = %v, want false", got)
 	}
 
 	queue, pushMsg := NewPushQueueWithConfig(&testWriter{}, &PushQueueConfig{RoutedInput: true})
-	var deliverHandled bool
-	if got := queue.(LiveInputQueue).RegisterInputHandler(func(context.Context, *Payload) (bool, error) {
-		return deliverHandled, nil
-	}); !got {
-		t.Fatalf("NewPushQueueWithConfig().RegisterInputHandler() = %v, want true", got)
+	if got := queue.(CapabilitiesGetter).GetCapabilities().LiveInput; !got {
+		t.Fatalf("NewPushQueueWithConfig().GetCapabilities().LiveInput = %v, want true", got)
 	}
 
 	called, done := make(chan struct{}), make(chan struct{})
@@ -110,6 +107,15 @@ func TestPushQueue_RoutedInput(t *testing.T) {
 	queue.RegisterHandler(
 		HandlerConfig{Limiter: limiter.ConcurrencyConfig{MaxExecutions: 1}},
 		func(ctx context.Context, p *Payload) (a2a.SendMessageResult, error) {
+			if p.Type == PayloadTypeInput {
+				if p.TaskID == "t1" {
+					return nil, nil
+				}
+				return nil, ErrExecutionNotRunning
+			}
+			if p.Type == PayloadTypeCancel {
+				return nil, nil
+			}
 			close(called)
 			return <-resChan, nil
 		},
@@ -123,7 +129,6 @@ func TestPushQueue_RoutedInput(t *testing.T) {
 	}()
 	<-called
 
-	deliverHandled = true
 	if _, err := pushMsg(t.Context(), &Payload{Type: PayloadTypeInput, TaskID: "t1"}); err != nil {
 		t.Fatalf("pushMsg(input) error = %v, want nil", err)
 	}
@@ -131,12 +136,8 @@ func TestPushQueue_RoutedInput(t *testing.T) {
 		t.Fatalf("pushMsg(cancel) error = %v, want nil", err)
 	}
 
-	deliverHandled = false
 	if _, err := pushMsg(t.Context(), &Payload{Type: PayloadTypeInput, TaskID: "t2"}); !errors.Is(err, ErrConcurrencyLimitExceeded) {
 		t.Fatalf("pushMsg(unhandled input) error = %v, want %v", err, ErrConcurrencyLimitExceeded)
-	}
-	if _, err := pushMsg(t.Context(), &Payload{Type: PayloadTypeCancel, TaskID: "t2"}); !errors.Is(err, ErrConcurrencyLimitExceeded) {
-		t.Fatalf("pushMsg(unhandled cancel) error = %v, want %v", err, ErrConcurrencyLimitExceeded)
 	}
 
 	resChan <- &a2a.Task{}

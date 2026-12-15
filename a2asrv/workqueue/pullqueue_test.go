@@ -40,7 +40,7 @@ func TestPullQueue_SuccessfulExecution(t *testing.T) {
 	}
 }
 
-func TestPullQueue_RegisterInputHandler(t *testing.T) {
+func TestPullQueue_Capabilities(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
@@ -53,9 +53,9 @@ func TestPullQueue_RegisterInputHandler(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			q := NewPullQueue(tc.rw, nil).(LiveInputQueue)
-			if got := q.RegisterInputHandler(func(context.Context, *Payload) (bool, error) { return false, nil }); got != tc.want {
-				t.Fatalf("pullQueue.RegisterInputHandler() = %v, want %v", got, tc.want)
+			q := NewPullQueue(tc.rw, nil).(CapabilitiesGetter)
+			if got := q.GetCapabilities().LiveInput; got != tc.want {
+				t.Fatalf("pullQueue.GetCapabilities().LiveInput = %v, want %v", got, tc.want)
 			}
 		})
 	}

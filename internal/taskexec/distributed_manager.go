@@ -47,7 +47,7 @@ type DistributedManagerConfig struct {
 	// configured duration. The terminating cause is [ErrAgentInactivityTimeout].
 	// A value of 0 disables the watcher, preserving prior behavior.
 	AgentInactivityTimeout time.Duration
-	// LiveInput enables live input delivery via [workqueue.LiveInputQueue].
+	// LiveInput enables live input delivery when the work queue supports it.
 	LiveInput bool
 }
 
@@ -55,14 +55,6 @@ const (
 	leaseAttempts   = 10
 	leaseRetryDelay = 5 * time.Millisecond
 )
-
-// LiveInputEnabled reports whether live input is active on the manager.
-func LiveInputEnabled(m Manager) bool {
-	if dm, ok := m.(*distributedManager); ok {
-		return dm.workHandler.liveInput
-	}
-	return false
-}
 
 type distributedManager struct {
 	workHandler  *workQueueHandler

@@ -27,8 +27,6 @@ import (
 // ErrQueueClosed can be returned by Read implementation to stop the polling queue backend.
 var ErrQueueClosed = errors.New("queue closed")
 
-var errExecutionNotRunning = errors.New("no running execution for task")
-
 const (
 	settlementTimeout         = 30 * time.Second
 	inputNotRunningRetryDelay = 10 * time.Millisecond
@@ -77,15 +75,14 @@ type PullQueueConfig struct {
 type pullQueue struct {
 	ReadWriter
 
-	config         *PullQueueConfig
-	inputRW        InputReadWriter
-	inputHandlerFn InputHandlerFn
+	config  *PullQueueConfig
+	inputRW InputReadWriter
 
 	// used for tests
 	onShutdown func()
 }
 
-var _ LiveInputQueue = (*pullQueue)(nil)
+var _ CapabilitiesGetter = (*pullQueue)(nil)
 
 // NewPullQueue creates a [Queue] implementation which runs a work polling loop until
 // [ErrQueueClosed] is returned from Read. It supports live input only if rw implements [InputReadWriter].
@@ -96,18 +93,13 @@ func NewPullQueue(rw ReadWriter, cfg *PullQueueConfig) Queue {
 	if cfg.ReadRetry == nil {
 		cfg.ReadRetry = defaultExponentialBackoff
 	}
-	return &pullQueue{ReadWriter: rw, config: cfg}
+	inputRW, _ := rw.(InputReadWriter)
+	return &pullQueue{ReadWriter: rw, config: cfg, inputRW: inputRW}
 }
 
-// RegisterInputHandler implements [LiveInputQueue].
-func (q *pullQueue) RegisterInputHandler(fn InputHandlerFn) bool {
-	rw, ok := q.ReadWriter.(InputReadWriter)
-	if !ok {
-		return false
-	}
-	q.inputRW = rw
-	q.inputHandlerFn = fn
-	return true
+// GetCapabilities implements [CapabilitiesGetter].
+func (q *pullQueue) GetCapabilities() Capabilities {
+	return Capabilities{LiveInput: q.inputRW != nil}
 }
 
 func (q *pullQueue) RegisterHandler(cfg HandlerConfig, handlerFn HandlerFn) {
@@ -166,11 +158,17 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 		ctx = AttachHeartbeater(ctx, hb)
 	}
 
+	p := msg.Payload()
 	var stopInputs func()
-	if p := msg.Payload(); p != nil && q.inputRW != nil && (p.Type == PayloadTypeExecute || p.Type == PayloadTypeInput) {
-		stopInputs = q.readInputs(ctx, p.TaskID)
+	if p != nil && q.inputRW != nil && (p.Type == PayloadTypeExecute || p.Type == PayloadTypeInput) {
+		stopInputs = q.readInputs(ctx, p.TaskID, handlerFn)
 	}
-	result, handleErr := handlerFn(ctx, msg.Payload())
+	if p != nil && p.Type == PayloadTypeInput {
+		cp := *p
+		cp.Type = PayloadTypeExecute
+		p = &cp
+	}
+	result, handleErr := handlerFn(ctx, p)
 	if stopInputs != nil {
 		stopInputs()
 	}
@@ -208,7 +206,7 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 	}
 }
 
-func (q *pullQueue) readInputs(ctx context.Context, tid a2a.TaskID) func() {
+func (q *pullQueue) readInputs(ctx context.Context, tid a2a.TaskID, handlerFn HandlerFn) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -221,12 +219,14 @@ func (q *pullQueue) readInputs(ctx context.Context, tid a2a.TaskID) func() {
 			msg, err := q.inputRW.ReadInput(ctx, tid)
 			if err == nil {
 				readAttempt = 0
-				handled, handleErr := q.inputHandlerFn(ctx, msg.Payload())
-				if !handled {
-					handleErr = errExecutionNotRunning
+				p := msg.Payload()
+				callCtx := ctx
+				if p != nil && p.Type == PayloadTypeCancel {
+					callCtx = context.WithoutCancel(ctx)
 				}
+				_, handleErr := handlerFn(callCtx, p)
 				q.settleInput(ctx, msg, handleErr)
-				if !handled {
+				if errors.Is(handleErr, ErrExecutionNotRunning) {
 					select {
 					case <-time.After(inputNotRunningRetryDelay):
 					case <-ctx.Done():

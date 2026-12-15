@@ -61,8 +61,8 @@ func newWorkQueueHandler(cfg DistributedManagerConfig) *workQueueHandler {
 		canceling:         make(map[a2a.TaskID]struct{}),
 	}
 	if cfg.LiveInput {
-		if q, ok := cfg.WorkQueue.(workqueue.LiveInputQueue); ok {
-			backend.liveInput = q.RegisterInputHandler(backend.handleLiveInput)
+		if cg, ok := cfg.WorkQueue.(workqueue.CapabilitiesGetter); ok {
+			backend.liveInput = cg.GetCapabilities().LiveInput
 		}
 	}
 
@@ -115,7 +115,7 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 			return nil, fmt.Errorf("execution request not set: %w", workqueue.ErrMalformedPayload)
 		}
 		if b.liveInput {
-			return b.handleInput(ctx, payload.TaskID, payload.ExecuteRequest)
+			return nil, b.deliverInput(ctx, payload.TaskID, payload.ExecuteRequest)
 		}
 		return b.execute(ctx, payload.TaskID, payload.ExecuteRequest, eventpipe.NewLocal(), nil)
 
@@ -161,19 +161,14 @@ func (b *workQueueHandler) executeLive(ctx context.Context, tid a2a.TaskID, req 
 	return b.runLive(ctx, tid, req, execution)
 }
 
-func (b *workQueueHandler) handleInput(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+func (b *workQueueHandler) deliverInput(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) error {
 	for {
-		b.mu.Lock()
-		existing := b.running[tid]
-		if existing == nil {
-			execution := newWorkerExecution()
-			b.running[tid] = execution
-			b.mu.Unlock()
-			return b.runLive(ctx, tid, req, execution)
+		execution := b.runningExecution(tid)
+		if execution == nil {
+			return workqueue.ErrExecutionNotRunning
 		}
-		b.mu.Unlock()
-		if handled, err := offerToExecution(ctx, existing, req); handled {
-			return nil, err
+		if handled, err := offerToExecution(ctx, execution, req); handled {
+			return err
 		}
 	}
 }
@@ -186,48 +181,6 @@ func (b *workQueueHandler) runLive(ctx context.Context, tid a2a.TaskID, req *a2a
 			return result, err
 		}
 		ctx, req, execution = first.Ctx, unreadRequest(first), next
-	}
-}
-
-func (b *workQueueHandler) handleLiveInput(ctx context.Context, p *workqueue.Payload) (bool, error) {
-	switch p.Type {
-	case workqueue.PayloadTypeCancel:
-		if p.CancelRequest == nil {
-			return true, fmt.Errorf("cancelation request not set: %w", workqueue.ErrMalformedPayload)
-		}
-		if b.runningExecution(p.TaskID) == nil {
-			return false, nil
-		}
-		inputCtx, err := b.payloadContext(ctx, p)
-		if err != nil {
-			return true, err
-		}
-		_, err = b.handle(context.WithoutCancel(inputCtx), p)
-		return true, err
-
-	case workqueue.PayloadTypeInput:
-		if p.ExecuteRequest == nil || p.ExecuteRequest.Message == nil {
-			return true, fmt.Errorf("unexpected input payload: %w", workqueue.ErrMalformedPayload)
-		}
-		var inputCtx context.Context
-		for {
-			execution := b.runningExecution(p.TaskID)
-			if execution == nil {
-				return false, nil
-			}
-			if inputCtx == nil {
-				var err error
-				if inputCtx, err = b.payloadContext(ctx, p); err != nil {
-					return true, err
-				}
-			}
-			if handled, err := offerToExecution(inputCtx, execution, p.ExecuteRequest); handled {
-				return true, err
-			}
-		}
-
-	default:
-		return true, fmt.Errorf("unexpected input payload: %w", workqueue.ErrMalformedPayload)
 	}
 }
 
