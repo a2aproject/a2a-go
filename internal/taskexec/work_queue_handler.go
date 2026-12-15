@@ -186,17 +186,14 @@ func (b *workQueueHandler) runLive(ctx context.Context, tid a2a.TaskID, req *a2a
 
 func offerToExecution(ctx context.Context, execution *workerExecution, req *a2a.SendMessageRequest) (bool, error) {
 	delivered, err := offerInput(ctx, execution.pipe, execution.ended, req)
-	if delivered && err == nil {
-		return true, nil
-	}
-	if err == nil {
-		return false, nil
-	}
-	if ctx.Err() != nil {
+	if err != nil {
+		if errors.Is(err, a2a.ErrTaskGenerationMismatch) {
+			log.Info(ctx, "skipping input due to task generation mismatch", "error", err)
+			return true, nil
+		}
 		return true, err
 	}
-	log.Info(ctx, "input rejected", "error", err)
-	return true, nil
+	return delivered, nil
 }
 
 func (b *workQueueHandler) endLive(ctx context.Context, tid a2a.TaskID, execution *workerExecution, result a2a.SendMessageResult) (*Input, *workerExecution) {
