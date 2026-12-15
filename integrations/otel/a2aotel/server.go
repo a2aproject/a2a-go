@@ -34,7 +34,8 @@ import (
 // or otelgrpc, the plugin adds the A2A attributes to that span instead of creating a nested one. HTTP
 // server spans are renamed to the A2A method name, gRPC server spans keep their name. Otherwise, the plugin
 // creates an A2A server span, using the trace context received in the call service parameters as its parent
-// when the context doesn't carry a span.
+// when the context doesn't carry a span. The agent runs in the same trace context, also on cluster mode workers,
+// which receive the call service parameters but not the context of the call.
 func NewServerPlugin(opts ...ServerOption) a2asrv.Plugin {
 	cfg := newServerConfig(opts)
 	if !cfg.enabled {
@@ -46,7 +47,7 @@ func NewServerPlugin(opts ...ServerOption) a2asrv.Plugin {
 		agentAttributes: agentAttributes(cfg.agentCard),
 		publicEndpoint:  cfg.publicEndpoint,
 	}
-	return a2aplugin.Server(pluginName, a2aplugin.ServerHooks{WrapCall: s.wrapCall})
+	return a2aplugin.Server(pluginName, a2aplugin.ServerHooks{WrapCall: s.wrapCall, BeforeExecute: s.beforeExecute})
 }
 
 type serverInstrumentation struct {
@@ -113,6 +114,19 @@ func (s *serverInstrumentation) startSpan(ctx context.Context, callCtx *a2asrv.C
 	}
 	spanCtx, span := s.tracer.Start(ctx, method, spanOpts...)
 	return spanCtx, span, true
+}
+
+// beforeExecute restores the trace context received in the call service parameters when the execution context
+// doesn't carry a span, as on cluster mode workers.
+func (s *serverInstrumentation) beforeExecute(ctx context.Context, _ *a2asrv.ExecutorContext) (context.Context, error) {
+	if s.publicEndpoint || trace.SpanContextFromContext(ctx).IsValid() {
+		return ctx, nil
+	}
+	callCtx, ok := a2asrv.CallContextFrom(ctx)
+	if !ok {
+		return ctx, nil
+	}
+	return s.propagators.Extract(ctx, serverParamsCarrier{params: callCtx.ServiceParams()}), nil
 }
 
 func (s *serverInstrumentation) requestAttributes(callCtx *a2asrv.CallContext, method string, req a2asrv.Request) []attribute.KeyValue {

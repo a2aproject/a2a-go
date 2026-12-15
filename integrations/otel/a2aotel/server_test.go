@@ -29,6 +29,9 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 )
 
 var testAgentCard = &a2a.AgentCard{Name: "Weather", Description: "Forecasts the weather", Version: "2.0.0"}
@@ -41,6 +44,13 @@ func completingExecutor() a2asrv.AgentExecutor {
 			}
 			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
 		}
+	})
+}
+
+func spanContextExecutor(executed chan<- trace.SpanContext) a2asrv.AgentExecutor {
+	return a2asrv.AgentExecutorFunc(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		executed <- trace.SpanContextFromContext(ctx)
+		return completingExecutor().Execute(ctx, execCtx)
 	})
 }
 
@@ -423,6 +433,80 @@ func TestServerPlugin_Parent(t *testing.T) {
 				}
 			} else if len(links) != 0 {
 				t.Fatalf("server span links count = %d, want 0", len(links))
+			}
+		})
+	}
+}
+
+func TestServerPlugin_ExecutionTraceContext(t *testing.T) {
+	t.Parallel()
+	remoteTraceID := "4bf92f3577b34da6a3ce929d0e0e4736"
+	remoteSpanID := "00f067aa0ba902b7"
+	params := map[string][]string{"Traceparent": {"00-" + remoteTraceID + "-" + remoteSpanID + "-01"}}
+	testCases := []struct {
+		name           string
+		clusterMode    bool
+		publicEndpoint bool
+		wantServerSpan bool
+		wantRemote     bool
+	}{
+		{
+			name:           "local mode runs the agent in the server span",
+			wantServerSpan: true,
+		},
+		{
+			name:        "cluster mode runs the agent in the remote trace context",
+			clusterMode: true,
+			wantRemote:  true,
+		},
+		{
+			name:           "cluster mode on a public endpoint starts a new trace",
+			clusterMode:    true,
+			publicEndpoint: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			telemetry := newTestTelemetry(t)
+			var serverOpts []ServerOption
+			if tc.publicEndpoint {
+				serverOpts = append(serverOpts, WithPublicEndpoint())
+			}
+			handlerOpts := []a2asrv.RequestHandlerOption{a2asrv.WithPlugins(NewServerPlugin(telemetry.serverOptions(serverOpts...)...))}
+			if tc.clusterMode {
+				handlerOpts = append(handlerOpts, a2asrv.WithClusterMode(a2asrv.ClusterConfig{
+					QueueManager: eventqueue.NewInMemoryManager(),
+					WorkQueue:    workqueue.NewInMemory(nil),
+					TaskStore:    taskstore.NewInMemory(nil),
+				}))
+			}
+			executed := make(chan trace.SpanContext, 1)
+			handler := a2asrv.NewHandler(spanContextExecutor(executed), handlerOpts...)
+
+			req := &a2a.SendMessageRequest{Message: newUserMessage("msg-1", "")}
+			if _, err := handler.SendMessage(callContext(t.Context(), params), req); err != nil {
+				t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+			}
+
+			got := <-executed
+			switch {
+			case tc.wantServerSpan:
+				spans := telemetry.recorder.Ended()
+				if len(spans) != 1 {
+					t.Fatalf("handler.SendMessage() recorded %d spans, want 1", len(spans))
+				}
+				if want := spans[0].SpanContext(); !got.Equal(want) {
+					t.Fatalf("agent span context = %v, want server span %v", got, want)
+				}
+			case tc.wantRemote:
+				if !got.IsRemote() || got.TraceID().String() != remoteTraceID || got.SpanID().String() != remoteSpanID {
+					t.Fatalf("agent span context = %v, want remote %s/%s", got, remoteTraceID, remoteSpanID)
+				}
+			default:
+				if got.IsValid() {
+					t.Fatalf("agent span context = %v, want none", got)
+				}
 			}
 		})
 	}
