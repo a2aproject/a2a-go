@@ -25,6 +25,10 @@ import (
 // ErrMalformedPayload is a non-retryable error which can be returned by [HandlerFn].
 var ErrMalformedPayload = errors.New("malformed payload")
 
+// ErrExecutionNotRunning is returned by [HandlerFn] for a [PayloadTypeInput] payload when no execution
+// is currently running for the task in this process.
+var ErrExecutionNotRunning = errors.New("no running execution for task")
+
 // PayloadType defines the type of payload.
 type PayloadType string
 
@@ -55,9 +59,6 @@ type Payload struct {
 // HandlerFn starts agent execution for the provided payload.
 type HandlerFn func(context.Context, *Payload) (a2a.SendMessageResult, error)
 
-// InputHandlerFn handles a [PayloadTypeInput] or [PayloadTypeCancel] payload for a running execution, returning handled=false if none is running.
-type InputHandlerFn func(context.Context, *Payload) (handled bool, err error)
-
 // Writer is used by executor frontend to submit work for execution.
 type Writer interface {
 	// Write puts a new payload into the queue. Paylod will contain a TaskID but a different value can be returned to handle idempotency.
@@ -87,9 +88,15 @@ type Queue interface {
 	RegisterHandler(HandlerConfig, HandlerFn)
 }
 
-// LiveInputQueue is an optional [Queue] interface for queues that route live input to the process running the task.
-type LiveInputQueue interface {
-	Queue
-	// RegisterInputHandler registers a handler for live input and cancel payloads, returning false if unsupported.
-	RegisterInputHandler(InputHandlerFn) bool
+// Capabilities describes optional features supported by a [Queue] implementation.
+type Capabilities struct {
+	// LiveInput reports whether the queue routes [PayloadTypeInput] and [PayloadTypeCancel]
+	// to the process running the task.
+	LiveInput bool
+}
+
+// CapabilitiesGetter is an optional interface implemented by [Queue] implementations to report their [Capabilities].
+type CapabilitiesGetter interface {
+	// GetCapabilities returns the optional features supported by the queue.
+	GetCapabilities() Capabilities
 }

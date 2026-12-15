@@ -590,8 +590,8 @@ type liveTestWorkQueue struct {
 	workqueue.Queue
 }
 
-func (liveTestWorkQueue) RegisterInputHandler(workqueue.InputHandlerFn) bool {
-	return true
+func (liveTestWorkQueue) GetCapabilities() workqueue.Capabilities {
+	return workqueue.Capabilities{LiveInput: true}
 }
 
 func TestClusterFrontend_SubmitLeaseRetry(t *testing.T) {

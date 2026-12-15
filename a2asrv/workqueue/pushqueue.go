@@ -35,11 +35,10 @@ type pushQueue struct {
 	pushConfig       PushQueueConfig
 	config           HandlerConfig
 	handlerFn        HandlerFn
-	inputHandlerFn   InputHandlerFn
 	concurrencyQuota *semaphore
 }
 
-var _ LiveInputQueue = (*pushQueue)(nil)
+var _ CapabilitiesGetter = (*pushQueue)(nil)
 
 // NewPushQueue creates a [Queue] implementation through which SDK submits work to the queue backend.
 // The returned [HandlerFn] is expected to be invoked in a separate goroutine by the caller when
@@ -55,27 +54,34 @@ func NewPushQueueWithConfig(writer Writer, cfg *PushQueueConfig) (Queue, Handler
 	}
 	queue := &pushQueue{Writer: writer, pushConfig: *cfg}
 	handler := HandlerFn(func(ctx context.Context, p *Payload) (a2a.SendMessageResult, error) {
-		if p != nil && (p.Type == PayloadTypeInput || p.Type == PayloadTypeCancel) && queue.inputHandlerFn != nil {
-			if handled, err := queue.inputHandlerFn(ctx, p); handled {
-				return nil, err
+		if p != nil && queue.pushConfig.RoutedInput {
+			switch p.Type {
+			case PayloadTypeInput:
+				res, err := queue.handlerFn(ctx, p)
+				if !errors.Is(err, ErrExecutionNotRunning) {
+					return res, err
+				}
+			case PayloadTypeCancel:
+				return queue.handlerFn(ctx, p)
 			}
 		}
 		if !queue.concurrencyQuota.tryAcquire() {
 			return nil, ErrConcurrencyLimitExceeded
 		}
 		defer queue.concurrencyQuota.release()
+		if p != nil && p.Type == PayloadTypeInput {
+			cp := *p
+			cp.Type = PayloadTypeExecute
+			p = &cp
+		}
 		return queue.handlerFn(ctx, p)
 	})
 	return queue, handler
 }
 
-// RegisterInputHandler implements [LiveInputQueue].
-func (q *pushQueue) RegisterInputHandler(fn InputHandlerFn) bool {
-	if !q.pushConfig.RoutedInput {
-		return false
-	}
-	q.inputHandlerFn = fn
-	return true
+// GetCapabilities implements [CapabilitiesGetter].
+func (q *pushQueue) GetCapabilities() Capabilities {
+	return Capabilities{LiveInput: q.pushConfig.RoutedInput}
 }
 
 // RegisterHandler implements [Queue].
