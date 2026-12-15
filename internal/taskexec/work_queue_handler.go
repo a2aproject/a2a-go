@@ -154,11 +154,20 @@ func (b *workQueueHandler) execute(ctx context.Context, tid a2a.TaskID, req *a2a
 }
 
 func (b *workQueueHandler) executeLive(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
-	execution := newWorkerExecution()
-	b.mu.Lock()
-	b.running[tid] = execution
-	b.mu.Unlock()
-	return b.runLive(ctx, tid, req, execution)
+	for {
+		b.mu.Lock()
+		existing := b.running[tid]
+		if existing == nil {
+			execution := newWorkerExecution()
+			b.running[tid] = execution
+			b.mu.Unlock()
+			return b.runLive(ctx, tid, req, execution)
+		}
+		b.mu.Unlock()
+		if handled, err := offerToExecution(ctx, existing, req); handled {
+			return nil, err
+		}
+	}
 }
 
 func (b *workQueueHandler) deliverInput(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) error {
@@ -174,6 +183,7 @@ func (b *workQueueHandler) deliverInput(ctx context.Context, tid a2a.TaskID, req
 }
 
 func (b *workQueueHandler) runLive(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, execution *workerExecution) (a2a.SendMessageResult, error) {
+	hb, hasHB := workqueue.HeartbeaterFrom(ctx)
 	for {
 		result, err := b.execute(ctx, tid, req, execution.pipe, execution.inbox)
 		first, next := b.endLive(ctx, tid, execution, result)
@@ -181,6 +191,9 @@ func (b *workQueueHandler) runLive(ctx context.Context, tid a2a.TaskID, req *a2a
 			return result, err
 		}
 		ctx, req, execution = first.Ctx, unreadRequest(first), next
+		if hasHB {
+			ctx = workqueue.AttachHeartbeater(ctx, hb)
+		}
 	}
 }
 
