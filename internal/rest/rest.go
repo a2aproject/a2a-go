@@ -223,10 +223,10 @@ var errorMappings = []struct {
 	httpStatus int
 	grpcStatus string
 }{
+	{a2a.ErrInvalidParams, http.StatusBadRequest, "INVALID_ARGUMENT"},
 	{a2a.ErrParseError, http.StatusBadRequest, "INVALID_ARGUMENT"},
 	{a2a.ErrInvalidRequest, http.StatusBadRequest, "INVALID_ARGUMENT"},
 	{a2a.ErrMethodNotFound, http.StatusNotImplemented, "UNIMPLEMENTED"},
-	{a2a.ErrInvalidParams, http.StatusBadRequest, "INVALID_ARGUMENT"},
 	{a2a.ErrInternalError, http.StatusInternalServerError, "INTERNAL"},
 	{a2a.ErrServerError, http.StatusInternalServerError, "INTERNAL"},
 	{a2a.ErrTaskNotFound, http.StatusNotFound, "NOT_FOUND"},
@@ -406,7 +406,61 @@ type streamResponse struct {
 	StatusUpdate   *a2a.TaskStatusUpdateEvent   `json:"statusUpdate,omitempty"`
 	ArtifactUpdate *a2a.TaskArtifactUpdateEvent `json:"artifactUpdate,omitempty"`
 	MessageUpdate  *a2a.TaskMessageUpdateEvent  `json:"messageUpdate,omitempty"`
-	Error          *ErrorBodyJSON               `json:"error,omitempty"`
+	Error          *streamResponseError         `json:"error,omitempty"`
+}
+
+// streamError is the JSON shape of an [a2a.StreamError]. Code is the gRPC status name of the error.
+type streamError struct {
+	TaskID      a2a.TaskID     `json:"taskId,omitempty"`
+	Code        string         `json:"code"`
+	Message     string         `json:"message,omitempty"`
+	ReferenceID string         `json:"referenceId,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+}
+
+// streamResponseError is the "error" of a stream response. A google.rpc.Status ends the stream and has a number
+// code. A StreamError rejects a single live request and has a string code.
+type streamResponseError struct {
+	status *ErrorBodyJSON
+	stream *a2a.StreamError
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (e *streamResponseError) UnmarshalJSON(data []byte) error {
+	var probe struct {
+		Code json.RawMessage `json:"code"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(probe.Code, []byte(`"`)) {
+		e.status = &ErrorBodyJSON{}
+		return json.Unmarshal(data, e.status)
+	}
+	var se streamError
+	if err := json.Unmarshal(data, &se); err != nil {
+		return err
+	}
+	baseErr := a2a.ErrInternalError
+	for _, mapping := range errorMappings {
+		if mapping.grpcStatus == se.Code {
+			baseErr = mapping.err
+			break
+		}
+	}
+	e.stream = &a2a.StreamError{TaskID: se.TaskID, Err: baseErr, Message: se.Message, ReferenceID: se.ReferenceID, Metadata: se.Metadata}
+	return nil
+}
+
+// ParseStreamError returns the [a2a.StreamError] of a stream response, or nil if it has none.
+func ParseStreamError(data []byte) *a2a.StreamError {
+	var wrapper struct {
+		Error *streamResponseError `json:"error"`
+	}
+	if json.Unmarshal(data, &wrapper) != nil || wrapper.Error == nil {
+		return nil
+	}
+	return wrapper.Error.stream
 }
 
 // ParseStreamResponse parses raw SSE stream data.
@@ -440,8 +494,12 @@ func ParseStreamResponse(ctx context.Context, data []byte) (a2a.Event, error) {
 		event = wrapper.MessageUpdate
 		n++
 	}
-	if wrapper.Error != nil {
-		errResp = ConvertErrorBody(wrapper.Error)
+	if e := wrapper.Error; e != nil {
+		if e.stream != nil {
+			event = e.stream
+		} else {
+			errResp = ConvertErrorBody(e.status)
+		}
 		n++
 	}
 	if n == 0 {
