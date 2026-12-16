@@ -24,6 +24,14 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
 
+type liveFollowUpKeyType struct{}
+
+// IsLiveFollowUp reports whether ctx belongs to a follow-up [LiveSession.Send] call.
+func IsLiveFollowUp(ctx context.Context) bool {
+	v, _ := ctx.Value(liveFollowUpKeyType{}).(bool)
+	return v
+}
+
 type liveConnState struct {
 	conn   LiveConn
 	tenant string
@@ -89,6 +97,7 @@ func (s *LiveSession) Send(ctx context.Context, req *a2a.SendMessageRequest) err
 		return err
 	}
 	streamReq := &a2a.StreamRequest{Tenant: state.tenant, Request: s.client.withDefaultSendConfig(req)}
+	ctx = context.WithValue(ctx, liveFollowUpKeyType{}, true)
 	_, err = doCall(ctx, s.client, "SendLiveMessage", streamReq, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (struct{}, error) {
 		return struct{}{}, state.conn.Send(ctx, params, req)
 	})
