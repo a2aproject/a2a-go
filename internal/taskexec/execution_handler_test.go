@@ -419,7 +419,7 @@ func TestExecutionHandler_BroadcastFailure(t *testing.T) {
 				handleEventFn: func(context.Context, a2a.Event) (*ProcessorResult, error) {
 					return &ProcessorResult{}, nil
 				},
-				handleErrorFn: func(_ context.Context, err error) (a2a.SendMessageResult, error) { return nil, err },
+				handleErrorFn: func(_ context.Context, err error) (*ProcessorResult, error) { return nil, err },
 			}
 
 			if _, err := handler.processEvents(ctx); !errors.Is(err, tc.wantErr) {

@@ -64,6 +64,12 @@ type RequestHandler interface {
 	// SendStreamingMessage handles the 'SendStreamingMessage' protocol method (streaming).
 	SendStreamingMessage(context.Context, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error]
 
+	// SendLiveMessage handles the 'SendLiveMessage' protocol method. The first input request opens the stream
+	// and binds it to a task. Output events can contain [a2a.StreamError] rejections of single requests.
+	// The end of the input ends only request intake: events are delivered until the task reaches a terminal state.
+	// A returned error ends the stream. The input iterator must stop when the context is done.
+	SendLiveMessage(context.Context, iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error]
+
 	// GetTaskPushConfig handles the `GetTaskPushNotificationConfig` protocol method.
 	GetTaskPushConfig(context.Context, *a2a.GetTaskPushConfigRequest) (*a2a.PushConfig, error)
 
@@ -471,6 +477,18 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 	}
 }
 
+// SendLiveMessage implements RequestHandler.
+func (h *defaultRequestHandler) SendLiveMessage(ctx context.Context, input iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if !callerSupports11(ctx) {
+			yield(nil, fmt.Errorf("SendLiveMessage requires A2A 1.1 or later: %w", a2a.ErrVersionNotSupported))
+			return
+		}
+		s := &liveSession{h: h, yield: yield, submitDone: make(chan *a2a.StreamError)}
+		s.run(ctx, input)
+	}
+}
+
 func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
 	subscription, err := h.handleSendMessage(ctx, req)
 	if err != nil {
@@ -516,18 +534,25 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 	return task.Task, nil
 }
 
-func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.SendMessageRequest) (taskexec.Subscription, error) {
+func validateSendMessageRequest(req *a2a.SendMessageRequest) error {
 	switch {
 	case req == nil:
-		return nil, fmt.Errorf("SendMessageRequest is required: %w", a2a.ErrInvalidParams)
+		return fmt.Errorf("SendMessageRequest is required: %w", a2a.ErrInvalidParams)
 	case req.Message == nil:
-		return nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
+		return fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
 	case req.Message.ID == "":
-		return nil, fmt.Errorf("message ID is required: %w", a2a.ErrInvalidParams)
+		return fmt.Errorf("message ID is required: %w", a2a.ErrInvalidParams)
 	case len(req.Message.Parts) == 0:
-		return nil, fmt.Errorf("message parts is required: %w", a2a.ErrInvalidParams)
+		return fmt.Errorf("message parts is required: %w", a2a.ErrInvalidParams)
 	case req.Message.Role == "":
-		return nil, fmt.Errorf("message role is required: %w", a2a.ErrInvalidParams)
+		return fmt.Errorf("message role is required: %w", a2a.ErrInvalidParams)
+	}
+	return nil
+}
+
+func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.SendMessageRequest) (taskexec.Subscription, error) {
+	if err := validateSendMessageRequest(req); err != nil {
+		return nil, err
 	}
 	return h.execManager.Execute(ctx, req)
 }

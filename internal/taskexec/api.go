@@ -38,6 +38,15 @@ type Manager interface {
 	Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error)
 	// Cancel requests a task cancelation.
 	Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error)
+	// SubscribeLive opens a task-lived subscription across executions until a terminal state or ctx is done.
+	SubscribeLive(ctx context.Context, req *a2a.StreamRequest) (LiveSubscription, error)
+}
+
+// LiveSubscription represents a task-lived subscription bound to a single task across executions.
+type LiveSubscription interface {
+	Subscription
+	// Submit starts a follow-up execution on the bound task without opening a second subscription.
+	Submit(ctx context.Context, req *a2a.SendMessageRequest) error
 }
 
 // Subscription encapsulates the logic of subscribing to execution events.
@@ -65,9 +74,10 @@ type Processor interface {
 
 	// ProcessError is called when an execution error is encountered to try recovering from it.
 	// It is called with [eventpipe.ErrPipeClosed] when the execution finished without a terminal event.
-	// If it returns a result, the returned value becomes the result of the execution. If an error can't be handled
-	// either a modified error or the original error cause must be returned.
-	ProcessError(context.Context, error) (a2a.SendMessageResult, error)
+	// If it returns a result, its ExecutionResult becomes the result of the execution, and if EventOverride is
+	// set it is broadcast to subscribers. If an error can't be handled either a modified error or the original
+	// error cause must be returned.
+	ProcessError(context.Context, error) (*ProcessorResult, error)
 }
 
 // ProcessorResult is returned by processor after an event was handled successfuly.

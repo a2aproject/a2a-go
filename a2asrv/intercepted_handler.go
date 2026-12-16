@@ -20,6 +20,7 @@ import (
 	"iter"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"golang.org/x/mod/semver"
@@ -117,6 +118,129 @@ func (h *InterceptedHandler) SubscribeToTask(ctx context.Context, req *a2a.Subsc
 		ctx = h.withLoggerContext(ctx, slog.String("task_id", string(req.ID)))
 		streamCall(ctx, callCtx, h, req, h.Handler.SubscribeToTask, yield)
 	}
+}
+
+// SendLiveMessage implements RequestHandler. The first request is intercepted as a streaming call: plugins and
+// interceptors run before it and after every output event. Every later request runs [CallInterceptor.Before]
+// with the context from the opening call, and a rejection is sent to the client as an [a2a.StreamError].
+func (h *InterceptedHandler) SendLiveMessage(ctx context.Context, input iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		ctx, callCtx := attachMethodCallContext(ctx, "SendLiveMessage", "")
+		if err := checkProtocolVersion(callCtx); err != nil {
+			yield(nil, err)
+			return
+		}
+
+		next, stop := iter.Pull2(input)
+		var started atomic.Bool
+		defer func() {
+			if !started.Load() {
+				stop()
+			}
+		}()
+
+		firstReq, firstErr, ok := next()
+		if !ok {
+			return
+		}
+		if firstErr == nil && firstReq == nil {
+			firstErr = fmt.Errorf("stream request is required: %w", a2a.ErrInvalidParams)
+		}
+		if firstErr != nil {
+			yield(nil, firstErr)
+			return
+		}
+		if firstReq.Tenant != "" {
+			ctx, callCtx = attachMethodCallContext(ctx, "SendLiveMessage", firstReq.Tenant)
+		}
+		if msg := firstReq.Request; msg != nil && msg.Message != nil {
+			ctx = h.withLoggerContext(
+				ctx,
+				slog.String("message_id", msg.Message.ID),
+				slog.String("task_id", string(msg.Message.TaskID)),
+				slog.String("context_id", msg.Message.ContextID),
+			)
+		} else if firstReq.Subscribe != nil {
+			ctx = h.withLoggerContext(ctx, slog.String("task_id", string(firstReq.Subscribe.ID)))
+		} else {
+			ctx = h.withLoggerContext(ctx)
+		}
+		streamCtx, cancelStream := context.WithCancel(ctx)
+		defer cancelStream()
+		streamCall(streamCtx, callCtx, h, firstReq, func(ctx context.Context, first *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
+			// Snapshot callCtx so concurrent After interceptors mutating callCtx.User on the main goroutine
+			// cannot race with follow-up interception or execution reads; activated extensions are synced back.
+			handlerCallCtx := callCtx.clone()
+			ctx = context.WithValue(ctx, callContextKeyType{}, handlerCallCtx)
+			return h.Handler.SendLiveMessage(ctx, func(yield func(*a2a.StreamRequest, error) bool) {
+				started.Store(true)
+				defer stop()
+				if !yield(first, nil) {
+					return
+				}
+				for {
+					if ctx.Err() != nil || streamCtx.Err() != nil {
+						return
+					}
+					req, err, ok := next()
+					if !ok || ctx.Err() != nil || streamCtx.Err() != nil {
+						return
+					}
+					if err == nil && req != nil {
+						if req, err = h.interceptRequest(ctx, handlerCallCtx, callCtx, req); req == nil && err == nil {
+							continue
+						}
+					}
+					if !yield(req, err) {
+						return
+					}
+				}
+			})
+		}, yield)
+	}
+}
+
+// interceptRequest runs [CallInterceptor.Before] on a stream request using a copy of handlerCallCtx,
+// propagating any activated extensions back while the stream is still open. It returns (req, nil)
+// to forward the request, (nil, err) to reject it with a *liveRejection, or (nil, nil) to drop it
+// when an interceptor short-circuits with a non-[a2a.StreamError] result.
+func (h *InterceptedHandler) interceptRequest(ctx context.Context, handlerCallCtx, outerCallCtx *CallContext, req *a2a.StreamRequest) (*a2a.StreamRequest, error) {
+	if len(h.Interceptors) == 0 {
+		return req, nil
+	}
+	reqCallCtx := handlerCallCtx.clone()
+	ctx = context.WithValue(ctx, callContextKeyType{}, reqCallCtx)
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		for _, uri := range reqCallCtx.Extensions().ActivatedURIs() {
+			ext := &a2a.AgentExtension{URI: uri}
+			handlerCallCtx.Extensions().Activate(ext)
+			outerCallCtx.Extensions().Activate(ext)
+		}
+	}()
+	r := Request{Payload: req}
+	for _, interceptor := range h.Interceptors {
+		localCtx, result, err := interceptor.Before(ctx, reqCallCtx, &r)
+		if localCtx != nil {
+			ctx = localCtx
+		}
+		if err != nil {
+			return nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}
+		}
+		if result != nil {
+			if rejection, ok := result.(*a2a.StreamError); ok {
+				return nil, &liveRejection{event: rejection}
+			}
+			return nil, nil
+		}
+	}
+	accepted, err := utils.CastPayload[*a2a.StreamRequest](r.Payload)
+	if err != nil {
+		return nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}
+	}
+	return accepted, nil
 }
 
 // GetTaskPushConfig implements RequestHandler.

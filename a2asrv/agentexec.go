@@ -565,13 +565,13 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 
 // ProcessError implements taskexec.ProcessError interface method.
 // Here we can try handling producer or queue error by moving the task to failed state and making it the execution result.
-func (p *processor) ProcessError(ctx context.Context, cause error) (a2a.SendMessageResult, error) {
+func (p *processor) ProcessError(ctx context.Context, cause error) (*taskexec.ProcessorResult, error) {
 	if errors.Is(cause, eventpipe.ErrPipeClosed) {
 		result, err := p.loadResult(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("load result: %w: %w", err, cause)
 		}
-		return result.ExecutionResult, nil
+		return result, nil
 	}
 
 	if err := p.updateManager.SetTaskFailed(ctx); err != nil {
@@ -585,7 +585,8 @@ func (p *processor) ProcessError(ctx context.Context, cause error) (a2a.SendMess
 
 	log.Warn(ctx, "task moved to failed state due to an error", "cause", cause)
 
-	return result.ExecutionResult, nil
+	result.EventOverride = result.ExecutionResult
+	return result, nil
 }
 
 func (p *processor) setTaskFailed(ctx context.Context, cause error) (*taskexec.ProcessorResult, error) {

@@ -84,8 +84,64 @@ func (m *distributedManager) Resubscribe(ctx context.Context, req *a2a.Subscribe
 }
 
 func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	taskID, queue, fromVersion, isNewTask, err := m.enqueueExecute(ctx, req, true)
+	if err != nil {
+		return nil, err
+	}
+	if isNewTask {
+		return newRemoteSubscription(queue, m.taskStore, taskID), nil
+	}
+	sub := newRemoteFollowUpSubscription(queue, m.taskStore, taskID, fromVersion)
+	if req.Config != nil && req.Config.IfGenerationMatch != nil {
+		sub.genGuard = newGenerationGuard(m.taskStore, taskID, *req.Config.IfGenerationMatch, req.Message.ID)
+	}
+	return sub, nil
+}
+
+func (m *distributedManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest) (LiveSubscription, error) {
+	if req == nil || (req.Request == nil) == (req.Subscribe == nil) {
+		return nil, fmt.Errorf("stream request must have exactly one of request and subscribe: %w", a2a.ErrInvalidParams)
+	}
+	if req.Subscribe != nil {
+		tid := req.Subscribe.ID
+		if tid == "" {
+			return nil, fmt.Errorf("missing TaskID: %w", a2a.ErrInvalidParams)
+		}
+		queue, err := m.queueManager.CreateReader(ctx, tid)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get event queue: %w", err)
+		}
+		storedTask, err := m.taskStore.Get(ctx, tid)
+		if err != nil {
+			safeCloseReader(ctx, queue)
+			return nil, fmt.Errorf("task snapshot loading failed: %w", err)
+		}
+		sub := newRemoteSubscription(queue, m.taskStore, tid)
+		sub.initialSnapshot = storedTask
+		sub.lastSeenGen = req.Subscribe.LastSeenGeneration
+		return &remoteLiveSubscription{manager: m, remoteSubscription: sub}, nil
+	}
+
+	sendReq := req.Request
+	taskID, queue, fromVersion, isNewTask, err := m.enqueueExecute(ctx, sendReq, true)
+	if err != nil {
+		return nil, err
+	}
+	sub := newRemoteSubscription(queue, m.taskStore, taskID)
+	if !isNewTask {
+		sub.fromVersion = fromVersion
+		sub.openWithAppliedSnapshot = true
+		sub.appliedMsgID = sendReq.Message.ID
+		if sendReq.Config != nil && sendReq.Config.IfGenerationMatch != nil {
+			sub.genGuard = newGenerationGuard(m.taskStore, taskID, *sendReq.Config.IfGenerationMatch, sendReq.Message.ID)
+		}
+	}
+	return &remoteLiveSubscription{manager: m, remoteSubscription: sub}, nil
+}
+
+func (m *distributedManager) enqueueExecute(ctx context.Context, req *a2a.SendMessageRequest, subscribe bool) (a2a.TaskID, eventqueue.Reader, taskstore.TaskVersion, bool, error) {
 	if req == nil || req.Message == nil {
-		return nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
+		return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
 	}
 
 	var requestedTaskID a2a.TaskID
@@ -101,37 +157,40 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	if !isNewTask {
 		taskStoreTask, err := taskstore.GetView(ctx, m.taskStore, msg.TaskID, a2a.TaskViewSummary)
 		if err != nil {
-			return nil, fmt.Errorf("task loading failed: %w", err)
+			return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("task loading failed: %w", err)
 		}
 		storedTask := taskStoreTask.Task
 		if storedTask == nil {
-			return nil, a2a.ErrTaskNotFound
+			return "", nil, taskstore.TaskVersionMissing, false, a2a.ErrTaskNotFound
 		}
 
 		if msg.ContextID != "" && msg.ContextID != storedTask.ContextID {
-			return nil, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
+			return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
 		}
 
 		if err := CheckGeneration(msg.TaskID, req, storedTask.Generation); err != nil {
-			return nil, err
+			return "", nil, taskstore.TaskVersionMissing, false, err
 		}
 
 		if storedTask.Status.State.Terminal() {
-			return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
+			return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
 		}
 		fromVersion = taskStoreTask.Version
 	}
 
 	encodedCtx, err := m.encodeContext(ctx)
 	if err != nil {
-		return nil, err
+		return "", nil, taskstore.TaskVersionMissing, false, err
 	}
 
 	// Subscribe before submitting work so that a fast (eg. in-memory) workqueue
 	// implementation cannot broadcast an event before there's a reader
-	queue, err := m.queueManager.CreateReader(ctx, requestedTaskID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to subscribe to execution events: %w", err)
+	var queue eventqueue.Reader
+	if subscribe {
+		queue, err = m.queueManager.CreateReader(ctx, requestedTaskID)
+		if err != nil {
+			return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("failed to subscribe to execution events: %w", err)
+		}
 	}
 
 	taskID, err := m.workQueue.Write(ctx, &workqueue.Payload{
@@ -141,32 +200,31 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 		CallContext:    encodedCtx,
 	})
 	if err != nil {
-		safeCloseReader(ctx, queue)
-		return nil, fmt.Errorf("failed to create work item: %w", err)
+		if queue != nil {
+			safeCloseReader(ctx, queue)
+		}
+		return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("failed to create work item: %w", err)
 	}
 
 	if taskID != requestedTaskID {
-		safeCloseReader(ctx, queue)
+		if queue != nil {
+			safeCloseReader(ctx, queue)
+		}
 
 		if req.Message.TaskID != "" {
-			return nil, fmt.Errorf("bug: work queue task id override only allowed for new tasks")
+			return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("bug: work queue task id override only allowed for new tasks")
 		}
 		log.Info(ctx, "work queue task id override", "provided", string(requestedTaskID), "used", taskID)
 
-		queue, err = m.queueManager.CreateReader(ctx, taskID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to subscribe to execution events after task id override: %w", err)
+		if subscribe {
+			queue, err = m.queueManager.CreateReader(ctx, taskID)
+			if err != nil {
+				return "", nil, taskstore.TaskVersionMissing, false, fmt.Errorf("failed to subscribe to execution events after task id override: %w", err)
+			}
 		}
 	}
 
-	if isNewTask {
-		return newRemoteSubscription(queue, m.taskStore, taskID), nil
-	}
-	sub := newRemoteFollowUpSubscription(queue, m.taskStore, taskID, fromVersion)
-	if req.Config != nil && req.Config.IfGenerationMatch != nil {
-		sub.genGuard = newGenerationGuard(m.taskStore, taskID, *req.Config.IfGenerationMatch, msg.ID)
-	}
-	return sub, nil
+	return taskID, queue, fromVersion, isNewTask, nil
 }
 
 func (m *distributedManager) Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {

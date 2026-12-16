@@ -95,6 +95,17 @@ func (cc *CallContext) Extensions() *Extensions {
 	return &Extensions{callCtx: cc}
 }
 
+func (cc *CallContext) clone() *CallContext {
+	return &CallContext{
+		method:              cc.method,
+		svcParams:           cc.svcParams,
+		activatedExtensions: cc.Extensions().ActivatedURIs(),
+		User:                cc.User,
+		ProtocolVersion:     cc.ProtocolVersion,
+		tenant:              cc.tenant,
+	}
+}
+
 // Request represents a transport-agnostic request received by the A2A server.
 type Request struct {
 	// Payload is one of a2a package core types. It is nil when a request does not have any parameters.

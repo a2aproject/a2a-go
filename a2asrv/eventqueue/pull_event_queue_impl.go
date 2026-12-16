@@ -201,7 +201,7 @@ func (r *pullReader) dispatchMessages(ctx context.Context, resp *PullResponse) s
 		case <-ctx.Done():
 			return true
 		}
-		if a2aevent.IsFinal(msg.Event) {
+		if a2aevent.IsTerminal(msg.Event) {
 			return true
 		}
 	}

@@ -86,22 +86,28 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 			}
 		}
 
-		for {
-			msg, err := s.queue.Read(ctx)
-			if errors.Is(err, eventqueue.ErrQueueClosed) {
-				log.Info(ctx, "local subscription queue closed, falling back to promise")
-				break
-			}
+		readCtx, stopWatch := s.watchExecutionDone(ctx)
+		defer stopWatch()
 
+		for eventsRead := 0; ; {
+			msg, ok, err := s.readExecutionEvent(ctx, readCtx, emittedTaskVersion, eventsRead)
 			if err != nil {
 				log.Debug(ctx, "local subscription error", "error", err)
 				yield(nil, fmt.Errorf("queue read failed: %w", err))
 				return
 			}
+			if !ok {
+				break
+			}
 
-			if !msg.TaskVersion.After(emittedTaskVersion) {
+			if msg.TaskVersion != taskstore.TaskVersionMissing && !msg.TaskVersion.After(emittedTaskVersion) {
 				log.Info(ctx, "skipping old event", "version", msg.TaskVersion, "emitted", emittedTaskVersion)
 				continue
+			}
+
+			eventsRead++
+			if msg.TaskVersion != taskstore.TaskVersionMissing {
+				emittedTaskVersion = msg.TaskVersion
 			}
 
 			event := msg.Event
@@ -122,6 +128,187 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 	}
 }
 
+func (s *localSubscription) watchExecutionDone(ctx context.Context) (context.Context, func()) {
+	readCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-s.execution.result.done:
+			if !s.execution.queueDestroyed {
+				cancel()
+			}
+		case <-readCtx.Done():
+		}
+	}()
+	return readCtx, func() {
+		cancel()
+		<-done
+	}
+}
+
+func (s *localSubscription) hasUnreadEvents(emittedVersion taskstore.TaskVersion, eventsRead int) bool {
+	if s.execution.broadcastEvents == 0 {
+		return false
+	}
+	if s.execution.lastBroadcastVersion != taskstore.TaskVersionMissing {
+		return s.execution.lastBroadcastVersion.After(emittedVersion)
+	}
+	return !s.startWithTask && eventsRead < s.execution.broadcastEvents
+}
+
+func (s *localSubscription) readExecutionEvent(ctx, readCtx context.Context, emittedVersion taskstore.TaskVersion, eventsRead int) (*eventqueue.Message, bool, error) {
+	for {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		execDone := isChanClosed(s.execution.result.done)
+		if execDone && !s.hasUnreadEvents(emittedVersion, eventsRead) {
+			return nil, false, nil
+		}
+		activeCtx := readCtx
+		if execDone {
+			activeCtx = ctx
+		}
+		msg, err := s.queue.Read(activeCtx)
+		if errors.Is(err, eventqueue.ErrQueueClosed) {
+			log.Info(ctx, "local subscription queue closed, falling back to promise")
+			return nil, false, nil
+		}
+		if ctx.Err() == nil && activeCtx == readCtx && readCtx.Err() != nil && errors.Is(err, readCtx.Err()) {
+			if isChanClosed(s.execution.result.done) && s.hasUnreadEvents(emittedVersion, eventsRead) {
+				continue
+			}
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if isChanClosed(s.execution.result.done) {
+			if !s.hasUnreadEvents(emittedVersion, eventsRead) {
+				return nil, false, nil
+			}
+			if s.execution.lastBroadcastVersion != taskstore.TaskVersionMissing &&
+				msg.TaskVersion != taskstore.TaskVersionMissing &&
+				msg.TaskVersion.After(s.execution.lastBroadcastVersion) {
+				return nil, false, nil
+			}
+		}
+		return msg, true, nil
+	}
+}
+
+func isChanClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+type localLiveSubscription struct {
+	manager         *localManager
+	tid             a2a.TaskID
+	queue           eventqueue.Reader
+	initialSnapshot *taskstore.StoredTask
+	lastSeenGen     *a2a.TaskGeneration
+	openingExec     *localExecution
+	consumed        bool
+}
+
+var _ LiveSubscription = (*localLiveSubscription)(nil)
+
+func (s *localLiveSubscription) TaskID() a2a.TaskID {
+	return s.tid
+}
+
+func (s *localLiveSubscription) Submit(ctx context.Context, req *a2a.SendMessageRequest) error {
+	return s.manager.submit(ctx, req)
+}
+
+func (s *localLiveSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if s.consumed {
+			yield(nil, fmt.Errorf("subscription already consumed"))
+			return
+		}
+		s.consumed = true
+
+		defer func() {
+			safeCloseReader(context.WithoutCancel(ctx), s.queue)
+			s.manager.releaseLiveSub(context.WithoutCancel(ctx), s.tid)
+		}()
+
+		emittedTaskVersion, openingExec := taskstore.TaskVersionMissing, s.openingExec
+		var lastGen a2a.TaskGeneration
+		if s.initialSnapshot != nil {
+			task := s.initialSnapshot.Task
+			emittedTaskVersion, lastGen = s.initialSnapshot.Version, task.Generation
+			terminal := task.Status.State.Terminal()
+			if (!skipSnapshot(task, s.lastSeenGen) || terminal) && (!yield(task, nil) || terminal) {
+				return
+			}
+		}
+
+		for {
+			if ctx.Err() != nil {
+				yield(nil, fmt.Errorf("queue read failed: %w", ctx.Err()))
+				return
+			}
+			msg, err := s.queue.Read(ctx)
+			if errors.Is(err, eventqueue.ErrQueueClosed) {
+				break
+			}
+			if err != nil {
+				yield(nil, fmt.Errorf("queue read failed: %w", err))
+				return
+			}
+
+			if isStaleEvent(msg, emittedTaskVersion, lastGen) {
+				continue
+			}
+
+			openingExec = nil
+			if msg.TaskVersion != taskstore.TaskVersionMissing {
+				emittedTaskVersion = msg.TaskVersion
+			}
+			if gen := eventGeneration(msg.Event); gen > lastGen {
+				lastGen = gen
+			}
+			if !yield(msg.Event, nil) || a2aevent.IsTerminal(msg.Event) {
+				return
+			}
+		}
+
+		if openingExec != nil {
+			result, err := openingExec.result.wait(ctx)
+			if err != nil {
+				yield(nil, err)
+			} else if a2aevent.IsTerminal(result) {
+				yield(result, nil)
+			} else {
+				yield(nil, fmt.Errorf("execution finished without producing any events: %w", a2a.ErrInvalidAgentResponse))
+			}
+		}
+	}
+}
+
+type remoteLiveSubscription struct {
+	manager *distributedManager
+	*remoteSubscription
+}
+
+var _ LiveSubscription = (*remoteLiveSubscription)(nil)
+
+func (s *remoteLiveSubscription) Submit(ctx context.Context, req *a2a.SendMessageRequest) error {
+	if req == nil || req.Message == nil || req.Message.TaskID == "" {
+		return fmt.Errorf("message with task ID is required: %w", a2a.ErrInvalidParams)
+	}
+	_, _, _, _, err := s.manager.enqueueExecute(ctx, req, false)
+	return err
+}
+
 type remoteSubscription struct {
 	tid      a2a.TaskID
 	store    taskstore.Store
@@ -131,10 +318,15 @@ type remoteSubscription struct {
 	// skipActiveSnapshot is set for subscriptions to a request on an existing task. A non-terminal task snapshot is not
 	// emitted, because it can be the task state from before the request, and events up to fromVersion are skipped.
 	skipActiveSnapshot bool
-	fromVersion        taskstore.TaskVersion
-	followUp           bool
-	genGuard           *generationGuard
-	lastSeenGen        *a2a.TaskGeneration
+	// openWithAppliedSnapshot makes a live subscription on an existing task open with a Task snapshot reflecting
+	// the applied request (either immediately if the worker already persisted it, or reloaded on the first event).
+	openWithAppliedSnapshot bool
+	appliedMsgID            string
+	initialSnapshot         *taskstore.StoredTask
+	fromVersion             taskstore.TaskVersion
+	followUp                bool
+	genGuard                *generationGuard
+	lastSeenGen             *a2a.TaskGeneration
 }
 
 var _ Subscription = (*remoteSubscription)(nil)
@@ -170,6 +362,53 @@ func (s *remoteSubscription) TaskID() a2a.TaskID {
 	return s.tid
 }
 
+func (s *remoteSubscription) emitInitialSnapshot(
+	ctx context.Context,
+	storedTask *taskstore.StoredTask,
+	yield func(a2a.Event, error) bool,
+) (snapshotVersion taskstore.TaskVersion, lastGen a2a.TaskGeneration, opened, keepReading bool) {
+	snapshotVersion = taskstore.TaskVersionMissing
+	opened = !s.openWithAppliedSnapshot
+
+	var emit *a2a.Task
+	var err error
+	switch {
+	case s.genGuard != nil:
+		emit, err = s.genGuard.prepare(ctx, storedTask, s.skipActiveSnapshot || s.openWithAppliedSnapshot)
+	case s.openWithAppliedSnapshot:
+		if storedTask != nil && storedTask.Task != nil && (storedTask.Task.Status.State.Terminal() || taskHasMessage(storedTask.Task, s.appliedMsgID)) {
+			emit = storedTask.Task
+		}
+	case storedTask != nil && storedTask.Task != nil:
+		task := storedTask.Task
+		if (!s.skipActiveSnapshot && !skipSnapshot(task, s.lastSeenGen)) || task.Status.State.Terminal() {
+			emit = task
+		}
+	}
+	if err != nil {
+		yield(nil, err)
+		return snapshotVersion, lastGen, opened, false
+	}
+	if emit != nil {
+		opened = true
+		lastGen = emit.Generation
+		if !yield(emit, nil) || emit.Status.State.Terminal() {
+			return snapshotVersion, lastGen, opened, false
+		}
+	}
+
+	switch {
+	case !opened || (s.skipActiveSnapshot && (s.genGuard == nil || !s.genGuard.passed)):
+		snapshotVersion = s.fromVersion
+	case storedTask != nil:
+		snapshotVersion = storedTask.Version
+		if !s.openWithAppliedSnapshot && !s.skipActiveSnapshot && s.genGuard == nil && storedTask.Task != nil {
+			lastGen = storedTask.Task.Generation
+		}
+	}
+	return snapshotVersion, lastGen, opened, true
+}
+
 func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		if s.consumed {
@@ -188,42 +427,19 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 			}
 		}()
 
-		storedTask, err := s.store.Get(ctx, s.tid)
-		if err != nil && !errors.Is(err, a2a.ErrTaskNotFound) {
-			yield(nil, fmt.Errorf("task snapshot loading failed: %w", err))
-			return
-		}
-
-		snapshotVersion := taskstore.TaskVersionMissing
-		if s.genGuard != nil {
-			emit, err := s.genGuard.prepare(ctx, storedTask, s.skipActiveSnapshot)
-			if err != nil {
-				yield(nil, err)
+		storedTask := s.initialSnapshot
+		if storedTask == nil {
+			var err error
+			storedTask, err = s.store.Get(ctx, s.tid)
+			if err != nil && !errors.Is(err, a2a.ErrTaskNotFound) {
+				yield(nil, fmt.Errorf("task snapshot loading failed: %w", err))
 				return
 			}
-			if emit != nil {
-				if !yield(emit, nil) || emit.Status.State.Terminal() {
-					return
-				}
-			}
-			snapshotVersion = storedTask.Version
-			if !s.genGuard.passed && s.skipActiveSnapshot {
-				snapshotVersion = s.fromVersion
-			}
-		} else if storedTask != nil {
-			task := storedTask.Task
-			terminal := task.Status.State.Terminal()
-			if (!s.skipActiveSnapshot && !skipSnapshot(task, s.lastSeenGen)) || terminal {
-				if !yield(task, nil) || terminal {
-					return
-				}
-			}
-			snapshotVersion = storedTask.Version
-			if s.skipActiveSnapshot {
-				snapshotVersion = s.fromVersion
-			}
-		} else if s.skipActiveSnapshot {
-			snapshotVersion = s.fromVersion
+		}
+
+		snapshotVersion, lastGen, opened, ok := s.emitInitialSnapshot(ctx, storedTask, yield)
+		if !ok {
+			return
 		}
 
 		for {
@@ -233,7 +449,7 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 				yield(nil, err)
 				return
 			}
-			if msg.TaskVersion != taskstore.TaskVersionMissing && !msg.TaskVersion.After(snapshotVersion) {
+			if isStaleEvent(msg, snapshotVersion, lastGen) {
 				log.Info(ctx, "skipping old event", "event", msg.Event, "version", msg.TaskVersion)
 				continue
 			}
@@ -258,14 +474,60 @@ func (s *remoteSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, er
 					}
 				}
 			}
+			if !opened {
+				applied, err := s.store.Get(ctx, s.tid)
+				if err != nil {
+					yield(nil, fmt.Errorf("task snapshot loading failed: %w", err))
+					return
+				}
+				if s.genGuard == nil && s.appliedMsgID != "" && !applied.Task.Status.State.Terminal() && !taskHasMessage(applied.Task, s.appliedMsgID) {
+					continue
+				}
+				opened = true
+				snapshotVersion, lastGen = applied.Version, applied.Task.Generation
+				if !yield(applied.Task, nil) || applied.Task.Status.State.Terminal() {
+					return
+				}
+				if isStaleEvent(msg, snapshotVersion, lastGen) {
+					continue
+				}
+			}
+			if msg.TaskVersion != taskstore.TaskVersionMissing {
+				snapshotVersion = msg.TaskVersion
+			}
+			if gen := eventGeneration(msg.Event); gen > lastGen {
+				lastGen = gen
+			}
 			if !yield(msg.Event, nil) {
 				return
 			}
-			if a2aevent.IsFinal(msg.Event) {
+			if a2aevent.IsTerminal(msg.Event) {
 				return
 			}
 		}
 	}
+}
+
+func isStaleEvent(msg *eventqueue.Message, version taskstore.TaskVersion, lastGen a2a.TaskGeneration) bool {
+	if msg.TaskVersion != taskstore.TaskVersionMissing && !msg.TaskVersion.After(version) {
+		return true
+	}
+	gen := eventGeneration(msg.Event)
+	return gen > 0 && gen <= lastGen
+}
+
+func taskHasMessage(task *a2a.Task, msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool {
+		return e != nil && e.Message != nil && e.Message.ID == msgID
+	}) {
+		return true
+	}
+	return slices.ContainsFunc(task.History, func(m *a2a.Message) bool {
+		return m != nil && m.ID == msgID
+	})
 }
 
 type generationGuard struct {
