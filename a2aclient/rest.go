@@ -38,6 +38,8 @@ type RESTTransport struct {
 	httpClient *http.Client
 }
 
+var _ LiveTransport = (*RESTTransport)(nil)
+
 // NewRESTTransport creates a new REST Transport for A2A protocol and communication
 // For production deployments, provide a client with appropriate timeout, retry policy,
 // and connection pooling configured for your requirements.
@@ -359,6 +361,19 @@ func (t *RESTTransport) SendStreamingMessage(ctx context.Context, params Service
 		tenant:  req.Tenant,
 		payload: req,
 	})
+}
+
+// SendLiveMessage implements [LiveTransport]. Every request is sent in a separate streaming call.
+func (t *RESTTransport) SendLiveMessage(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (LiveConn, error) {
+	return newHTTPLiveConn(ctx, params, req, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
+		return t.doStreamingRequest(ctx, &restRequest{
+			method:  "POST",
+			params:  params,
+			path:    rest.MakeSendLiveMessagePath(),
+			tenant:  req.Tenant,
+			payload: req,
+		})
+	}), nil
 }
 
 // GetTaskPushConfig implements [a2a.Transport].
