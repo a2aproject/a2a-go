@@ -29,6 +29,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/internal/eventjson"
 	"github.com/a2aproject/a2a-go/v2/internal/jsonrpc"
+	"github.com/a2aproject/a2a-go/v2/internal/rest"
 	"github.com/a2aproject/a2a-go/v2/internal/sse"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/a2aproject/a2a-go/v2/log"
@@ -78,7 +79,7 @@ type jsonrpcTransport struct {
 	httpClient *http.Client
 }
 
-var _ Transport = (*jsonrpcTransport)(nil)
+var _ LiveTransport = (*jsonrpcTransport)(nil)
 
 func (t *jsonrpcTransport) newHTTPRequest(ctx context.Context, method string, params ServiceParams, payload any) (*http.Request, error) {
 	req := jsonrpc.ClientRequest{
@@ -274,6 +275,12 @@ func (t *jsonrpcTransport) streamRequestToEvents(ctx context.Context, method str
 					yield(nil, err)
 					return
 				}
+				if streamErr := rest.ParseStreamError(result); streamErr != nil {
+					if !yield(streamErr, nil) {
+						return
+					}
+					continue
+				}
 				fields, err := eventjson.NonNullFields(result)
 				if err != nil {
 					yield(nil, err)
@@ -298,6 +305,13 @@ func (t *jsonrpcTransport) streamRequestToEvents(ctx context.Context, method str
 // SendStreamingMessage implements [a2a.Transport].
 func (t *jsonrpcTransport) SendStreamingMessage(ctx context.Context, params ServiceParams, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
 	return t.streamRequestToEvents(ctx, jsonrpc.MethodMessageStream, params, req)
+}
+
+// SendLiveMessage implements [LiveTransport]. Every request is sent in a separate streaming call.
+func (t *jsonrpcTransport) SendLiveMessage(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (LiveConn, error) {
+	return newHTTPLiveConn(ctx, params, req, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
+		return t.streamRequestToEvents(ctx, jsonrpc.MethodSendLiveMessage, params, req)
+	}), nil
 }
 
 // GetTask implements [a2a.Transport].
