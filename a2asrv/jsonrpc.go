@@ -87,7 +87,7 @@ func (h *jsonrpcHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if payload.Method == jsonrpc.MethodTasksResubscribe || payload.Method == jsonrpc.MethodMessageStream {
+	if payload.Method == jsonrpc.MethodTasksResubscribe || payload.Method == jsonrpc.MethodMessageStream || payload.Method == jsonrpc.MethodSendLiveMessage {
 		h.handleStreamingRequest(ctx, rw, &payload, acceptsJSON(req.Header))
 	} else {
 		h.handleRequest(ctx, rw, &payload)
@@ -229,6 +229,8 @@ func (h *jsonrpcHandler) handleStreamingRequest(ctx context.Context, rw http.Res
 			events = h.onResubscribeToTask(requestCtx, req.Params)
 		case jsonrpc.MethodMessageStream:
 			events = h.onSendMessageStream(requestCtx, req.Params)
+		case jsonrpc.MethodSendLiveMessage:
+			events = h.onSendLiveMessage(requestCtx, req.Params)
 		default:
 			events = func(yield func(a2a.Event, error) bool) { yield(nil, a2a.ErrMethodNotFound) }
 		}
@@ -380,6 +382,14 @@ func (h *jsonrpcHandler) onSendMessageStream(ctx context.Context, raw json.RawMe
 			}
 		}
 	}
+}
+
+func (h *jsonrpcHandler) onSendLiveMessage(ctx context.Context, raw json.RawMessage) iter.Seq2[a2a.Event, error] {
+	var req a2a.StreamRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return func(yield func(a2a.Event, error) bool) { yield(nil, handleUnmarshalError(err)) }
+	}
+	return h.handler.SendLiveMessage(ctx, singleRequest(&req))
 }
 
 func (h *jsonrpcHandler) onGetTaskPushConfig(ctx context.Context, raw json.RawMessage) (*a2a.PushConfig, error) {

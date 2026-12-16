@@ -15,10 +15,14 @@
 package a2asrv
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +37,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
+	"github.com/a2aproject/a2a-go/v2/internal/jsonrpc"
+	"github.com/a2aproject/a2a-go/v2/internal/sse"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
 	"github.com/google/go-cmp/cmp"
 )
@@ -421,6 +427,58 @@ func TestRequestHandler_SendLiveMessage_Rejections(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_SendLiveMessage_RejectedOpeningRequest(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					if yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+						<-release
+					}
+				}
+			}}
+			task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			idle := &a2a.Task{ID: a2a.NewTaskID(), ContextID: task.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			store := testutil.NewTestTaskStore().WithTasks(t, task, idle)
+			opts := []RequestHandlerOption{WithTaskStore(store)}
+			if cluster {
+				opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{QueueManager: newCleanableQueueManager(t), WorkQueue: workqueue.NewInMemory(nil), TaskStore: store})}
+			}
+			handler := NewHandler(executor, opts...)
+			openLiveStream(t, handler, liveRequest(task, "work")).opening(a2a.TaskStateWorking)
+
+			mismatch := liveRequest(idle, "hi")
+			mismatch.Request.Config = &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(5))}
+			tests := []struct {
+				name    string
+				req     *a2a.StreamRequest
+				wantErr error
+			}{
+				{name: "execution in progress", req: liveRequest(task, "more"), wantErr: a2a.ErrUnavailable},
+				{name: "generation mismatch", req: mismatch, wantErr: a2a.ErrTaskGenerationMismatch},
+			}
+			for _, tc := range tests {
+				ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {string(a2a.Version11)}}))
+				input := func(yield func(*a2a.StreamRequest, error) bool) { yield(tc.req, nil) }
+				var gotErr error
+				for event, err := range handler.SendLiveMessage(ctx, input) {
+					if err == nil {
+						t.Fatalf("%s: SendLiveMessage() = (%v, nil), want error %v", tc.name, event, tc.wantErr)
+					}
+					gotErr = err
+				}
+				if !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("%s: SendLiveMessage() error = %v, want %v", tc.name, gotErr, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
 func TestRequestHandler_SendLiveMessage_Interceptors(t *testing.T) {
 	t.Parallel()
 	var befores, afters atomic.Int32
@@ -488,6 +546,7 @@ func TestRequestHandler_SendLiveMessage_Errors(t *testing.T) {
 		{name: "caller below 1.1", version: "1.0", first: liveRequest(nil, "hi"), wantErr: a2a.ErrVersionNotSupported},
 		{name: "both payloads", version: "1.1", first: &a2a.StreamRequest{Request: liveRequest(nil, "hi").Request, Subscribe: &a2a.SubscribeToTaskRequest{ID: "t"}}, wantErr: a2a.ErrInvalidParams},
 		{name: "unknown task", version: "1.1", first: a2a.NewLiveSubscribe(a2a.NewTaskID()), wantErr: a2a.ErrTaskNotFound},
+		{name: "request for unknown task", version: "1.1", first: liveRequest(&a2a.Task{ID: a2a.NewTaskID()}, "hi"), wantErr: a2a.ErrTaskNotFound},
 		{
 			name:    "streaming not supported",
 			version: "1.1",
@@ -1314,5 +1373,79 @@ func TestNewClientInputPipe(t *testing.T) {
 	}
 	if diff := cmp.Diff([]*ClientInput{third}, got); diff != "" {
 		t.Fatalf("inputs.All() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+type v11LiveHandler struct{ RequestHandler }
+
+func (h v11LiveHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
+	if callCtx, ok := CallContextFrom(ctx); ok {
+		callCtx.ProtocolVersion = a2a.Version11
+	}
+	return h.RequestHandler.SendLiveMessage(ctx, uplink)
+}
+
+func TestSendLiveMessage_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
+	t.Parallel()
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}, Generation: 2}
+	gen := task.Generation
+	subReq := &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: task.ID, LastSeenGeneration: &gen}}
+
+	tests := []struct {
+		name    string
+		handler func(RequestHandler) http.Handler
+		path    string
+		body    any
+	}{
+		{
+			name:    "REST",
+			handler: func(h RequestHandler) http.Handler { return NewRESTHandler(h) },
+			path:    "/message:live",
+			body:    subReq,
+		},
+		{
+			name:    "JSON-RPC",
+			handler: func(h RequestHandler) http.Handler { return NewJSONRPCHandler(h) },
+			path:    "/",
+			body:    map[string]any{"jsonrpc": "2.0", "id": 1, "method": jsonrpc.MethodSendLiveMessage, "params": subReq},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reqHandler := v11LiveHandler{NewHandler(newLiveAgent(), WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, task)))}
+			srv := httptest.NewServer(tc.handler(reqHandler))
+			t.Cleanup(srv.Close)
+
+			payload, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+tc.path, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext() error = %v", err)
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Accept", sse.ContentEventStream+", application/json")
+			httpReq.Header.Set(a2a.SvcParamVersion, string(a2a.Version11))
+
+			resp, err := srv.Client().Do(httpReq)
+			if err != nil {
+				t.Fatalf("client.Do() error = %v, want 200 OK SSE headers", err)
+			}
+			cancel()
+			if err := resp.Body.Close(); err != nil {
+				t.Fatalf("resp.Body.Close() error = %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("resp.StatusCode = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, sse.ContentEventStream) {
+				t.Fatalf("Content-Type = %q, want prefix %q", got, sse.ContentEventStream)
+			}
+		})
 	}
 }

@@ -96,6 +96,11 @@ func (p PathBuilder) StreamMessage() string {
 	return p.prefix + "/message:stream"
 }
 
+// SendLiveMessage returns the REST path for sending a live message.
+func (p PathBuilder) SendLiveMessage() string {
+	return p.prefix + "/message:live"
+}
+
 // GetExtendedAgentCard returns the REST path for getting an extended agent card.
 func (p PathBuilder) GetExtendedAgentCard() string {
 	return p.prefix + "/extendedAgentCard"
@@ -154,6 +159,9 @@ func MakeSendMessagePath() string { return defaultBuilder.SendMessage() }
 
 // MakeStreamMessagePath returns the REST path for streaming messages.
 func MakeStreamMessagePath() string { return defaultBuilder.StreamMessage() }
+
+// MakeSendLiveMessagePath returns the REST path for sending a live message.
+func MakeSendLiveMessagePath() string { return defaultBuilder.SendLiveMessage() }
 
 // MakeGetExtendedAgentCardPath returns the REST path for getting an extended agent card.
 func MakeGetExtendedAgentCardPath() string { return defaultBuilder.GetExtendedAgentCard() }

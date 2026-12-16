@@ -54,6 +54,7 @@ func NewRESTHandler(handler RequestHandler, opts ...TransportOption) http.Handle
 
 	mux.HandleFunc("POST "+rest.MakeSendMessagePath(), h.handleSendMessage)
 	mux.HandleFunc("POST "+rest.MakeStreamMessagePath(), h.handleStreamMessage)
+	mux.HandleFunc("POST "+rest.MakeSendLiveMessagePath(), h.handleSendLiveMessage)
 	mux.HandleFunc("GET "+rest.MakeListTasksPath(), h.handleListTasks)
 	mux.HandleFunc("GET /tasks/{idAndAction}", h.handleGetOrSubscribeTask)
 	mux.HandleFunc("POST /tasks/{idAndAction}", h.handleCancelOrSubscribeTask)
@@ -167,6 +168,19 @@ func (h *restHandler) handleStreamMessage(rw http.ResponseWriter, req *http.Requ
 	fillTenant(ctx, &message.Tenant)
 	h.handleStreamingRequest(func(ctx context.Context) iter.Seq2[a2a.Event, error] {
 		return h.handler.SendStreamingMessage(ctx, &message)
+	}, rw, req)
+}
+
+func (h *restHandler) handleSendLiveMessage(rw http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	var streamReq a2a.StreamRequest
+	if err := utils.DecodeJSON(req.Body, &streamReq); err != nil {
+		writeRESTError(ctx, rw, a2a.ErrParseError, a2a.TaskID(""))
+		return
+	}
+	fillTenant(ctx, &streamReq.Tenant)
+	h.handleStreamingRequest(func(ctx context.Context) iter.Seq2[a2a.Event, error] {
+		return h.handler.SendLiveMessage(ctx, singleRequest(&streamReq))
 	}, rw, req)
 }
 
