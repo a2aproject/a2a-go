@@ -200,6 +200,7 @@ type grpcLiveConn struct {
 	cancel context.CancelFunc
 }
 
+// Send ignores params because gRPC sends service parameters only when the stream opens.
 func (c *grpcLiveConn) Send(ctx context.Context, params a2aclient.ServiceParams, req *a2a.StreamRequest) error {
 	pbReq, err := pbconv.ToProtoStreamRequest(req)
 	if err != nil {
