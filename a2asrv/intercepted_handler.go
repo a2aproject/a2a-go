@@ -27,6 +27,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/internal/compat"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
@@ -202,7 +203,7 @@ func (h *InterceptedHandler) SendLiveMessage(ctx context.Context, input iter.Seq
 
 // interceptRequest runs [CallInterceptor.Before] on a stream request using a copy of handlerCallCtx,
 // propagating any activated extensions back while the stream is still open. It returns (req, nil)
-// to forward the request, (nil, err) to reject it with a *liveRejection, or (nil, nil) to drop it
+// to forward the request, (nil, err) to reject it with a *live.Rejection, or (nil, nil) to drop it
 // when an interceptor short-circuits with a non-[a2a.StreamError] result.
 func (h *InterceptedHandler) interceptRequest(ctx context.Context, handlerCallCtx, outerCallCtx *CallContext, req *a2a.StreamRequest) (*a2a.StreamRequest, error) {
 	if len(h.Interceptors) == 0 {
@@ -227,18 +228,18 @@ func (h *InterceptedHandler) interceptRequest(ctx context.Context, handlerCallCt
 			ctx = localCtx
 		}
 		if err != nil {
-			return nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}
+			return nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID(req), err)}
 		}
 		if result != nil {
 			if rejection, ok := result.(*a2a.StreamError); ok {
-				return nil, &liveRejection{event: rejection}
+				return nil, &live.Rejection{Event: rejection}
 			}
 			return nil, nil
 		}
 	}
 	accepted, err := utils.CastPayload[*a2a.StreamRequest](r.Payload)
 	if err != nil {
-		return nil, &liveRejection{event: a2a.NewStreamError("", referenceID(req), err)}
+		return nil, &live.Rejection{Event: a2a.NewStreamError("", referenceID(req), err)}
 	}
 	return accepted, nil
 }
