@@ -28,14 +28,17 @@ var ErrInputArrived = taskexec.ErrInputArrived
 
 // WithLiveInput declares that the [AgentExecutor] reads [ExecutorContext.Inputs]. A request sent on a live stream
 // while an execution of the task is running is then recorded on the task and delivered to the execution, instead of
-// being rejected as unavailable. Requests sent with other methods are not affected. In cluster mode it requires a
+// being rejected as unavailable. SendMessage and SendStreamingMessage requests are delivered the same way and fail
+// only when the request is rejected (generation mismatch, terminal task). SendMessage with returnImmediately returns
+// the stored task right away, so a rejection found later is only logged. In cluster mode it requires a
 // [workqueue.Queue] that supports live input routing.
 //
 // Input which the agent did not read starts the next execution, unless the task ended, the execution failed or the
 // task is being canceled: the first one becomes its [ExecutorContext.Message] and the rest are queued in its Inputs.
 // An execution should still end on an interrupted state, such as [a2a.TaskStateInputRequired], because other methods
-// wait for it to end. Closing the uplink of a live stream ends only its input: the stream still ends at a terminal
-// state, a Message reply, an error or a client cancel.
+// wait for it to end. A blocking SendMessage returns on an interrupted state reported after its input was recorded,
+// even if the agent has not read the input yet. Closing the uplink of a live stream ends only its input: the stream
+// still ends at a terminal state, a Message reply, an error or a client cancel.
 func WithLiveInput() RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
 		h.liveInput = true

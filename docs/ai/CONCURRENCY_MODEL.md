@@ -171,6 +171,19 @@ Live streams (`SendLiveMessage`) open a `LiveSubscription` via `Manager.Subscrib
 
 Events are deduplicated by `TaskVersion` and `TaskGeneration`.
 
+### Live Input (`WithLiveInput`)
+
+With `WithLiveInput`, `SendMessage`, `SendStreamingMessage`, and live requests for a task whose execution is running deliver the request to the running execution instead of failing with `ErrExecutionInProgress`:
+
+1. The request is written to the execution's event pipe as an `Input`. The processor, the only task writer, checks `ifGenerationMatch` and the terminal state, records a `TaskMessageUpdateEvent` (`Input.Generation`, `Input.Recorded`), and queues the input in the inbox. A rejection goes only to the sender and fails its call.
+2. For `Execute`, `Input.Accept` creates a reader of the execution's events for the sender on the processor goroutine before the event is broadcast. Creating a reader before the input is written could fill up behind the agent's events and deadlock the processor.
+3. The returned `deliveredSubscription` starts with `Input.Recorded` (which a reader may not deliver under `nomessageupdateevent=1` or on a store-backed queue), then yields later events and follows the usual end rules. `SendStreamingMessage` begins with a `Task` snapshot loaded after recording (§3.1.2) and skips events included in it. Blocking `SendMessage` stops on an interrupted state reported after recording, even if the agent has not read the input yet. A message recorded before gets a subscription starting with a task snapshot.
+4. If the execution ends before the input is processed, the request is retried. Input the agent did not read starts the next execution. In local mode `startUnreadLocked` hands its sender a reader of that execution (`Input.next`), so the subscription follows it.
+
+`SendMessage` with `returnImmediately` (§3.1.1) runs pre-queue checks (context ID, generation, terminal state), queues the input synchronously (`queueInput`, retrying in the background if the execution ends first) or writes `PayloadTypeInput`, and returns the stored task right away; later rejections are only logged. `SendStreamingMessage` clears `returnImmediately` when live input is on.
+
+In cluster mode this works for in-process executions and for pull/push queues reporting `Capabilities{LiveInput: true}` via `workqueue.CapabilitiesGetter`. For remote workers, requests on an existing task are written as `PayloadTypeInput` (after generation and terminal checks, including for already-recorded messages), and `deliveredSubscription` learns the recorded generation from the event or stored task. Queues without live input support keep the existing behavior.
+
 ### Cancellation Flow
 
 There are three distinct cancellation scenarios, all handled by `localManager.Cancel`:

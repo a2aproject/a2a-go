@@ -431,17 +431,42 @@ func (h *defaultRequestHandler) SendMessage(ctx context.Context, req *a2a.SendMe
 // SendStreamingMessage implements RequestHandler.
 func (h *defaultRequestHandler) SendStreamingMessage(ctx context.Context, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		subscription, err := h.handleSendMessage(ctx, req)
+		offered := req
+		if h.liveInput { // returnImmediately has no effect on streaming
+			offered = taskexec.WithoutReturnImmediately(req)
+		}
+		subscription, err := h.handleSendMessage(ctx, offered)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 
-		for ev, err := range subscription.Events(ctx) {
+		emit := func(ev a2a.Event, err error) bool {
 			if task, ok := ev.(*a2a.Task); ok && req.Config != nil {
 				ev = applyTaskView(trimTaskHistory(task, req.Config.HistoryLength), taskViewFor(ctx, req.Config.TaskView))
 			}
-			if !yield(ev, err) {
+			return yield(ev, err)
+		}
+		// A stream of a delivered request begins with a task loaded after the request was recorded, and the events
+		// included in it are skipped.
+		first := taskexec.Delivered(subscription)
+		var included a2a.TaskGeneration
+		for ev, err := range subscription.Events(ctx) {
+			if _, isTask := ev.(*a2a.Task); first && !isTask && err == nil {
+				task, err := taskexec.LoadTask(ctx, h.taskStore, subscription.TaskID())
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+				if included = task.Generation; !emit(task, nil) || task.Status.State.Terminal() {
+					return
+				}
+			}
+			first = false
+			if gen := eventGeneration(ev); gen > 0 && gen <= included {
+				continue
+			}
+			if !emit(ev, err) {
 				return
 			}
 		}

@@ -29,22 +29,15 @@ import (
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
 )
 
-// liveExecution writes its interim task, if any, right away and its final task once released, and queues every input.
-// interimDone is closed once the interim task is processed. Processing of the final task waits until proceed is
-// closed, and ending is closed when it starts.
+// liveExecution writes its final task once released, and queues every input.
+// Processing of the final task waits until proceed is closed, and ending is closed when it starts.
 type liveExecution struct {
-	interim, final           *a2a.Task
+	final                    *a2a.Task
 	inbox                    *Inbox[*Input]
 	release, ending, proceed chan struct{}
-	interimDone              chan struct{}
 }
 
 func (e *liveExecution) Execute(ctx context.Context, q eventpipe.Writer) error {
-	if e.interim != nil {
-		if err := q.Write(ctx, e.interim); err != nil {
-			return err
-		}
-	}
 	select {
 	case <-e.release:
 	case <-ctx.Done():
@@ -65,10 +58,6 @@ func (e *liveExecution) Process(ctx context.Context, event a2a.Event) (*Processo
 	if in, ok := event.(*Input); ok {
 		e.inbox.Write(in)
 		in.Accept()
-		return &ProcessorResult{}, nil
-	}
-	if event == e.interim {
-		close(e.interimDone)
 		return &ProcessorResult{}, nil
 	}
 	close(e.ending)
@@ -199,53 +188,5 @@ func testSubmitLiveInput(t *testing.T, cluster bool) {
 				t.Fatalf("factory.CreateExecutor() message = %v, want %v", got.Message.ID, next.Message.ID)
 			}
 		})
-	}
-}
-
-func TestManager_SubmitLiveInputKeepsFollowUpsWaiting(t *testing.T) {
-	t.Parallel()
-	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
-	execution := &liveExecution{
-		interim:     &a2a.Task{ID: task.ID, ContextID: task.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
-		final:       &a2a.Task{ID: task.ID, ContextID: task.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
-		release:     make(chan struct{}),
-		ending:      make(chan struct{}),
-		proceed:     make(chan struct{}),
-		interimDone: make(chan struct{}),
-	}
-	close(execution.proceed)
-	var calls atomic.Int32
-	factory := &testFactory{CreateExecutorFn: func(_ context.Context, _ a2a.TaskID, _ *a2a.SendMessageRequest, inbox *Inbox[*Input]) (Executor, Processor, Cleaner, error) {
-		if calls.Add(1) > 1 {
-			return nil, nil, nil, fmt.Errorf("not started")
-		}
-		execution.inbox = inbox
-		return execution, execution, execution, nil
-	}}
-	store := testutil.NewTestTaskStore().WithTasks(t, task)
-	manager := NewLocalManager(LocalManagerConfig{Factory: factory, TaskStore: store, LiveInput: true})
-	request := func(text string) *a2a.SendMessageRequest {
-		return &a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart(text))}
-	}
-	sub, err := manager.Execute(t.Context(), request("a"))
-	if err != nil {
-		t.Fatalf("manager.Execute() error = %v, want nil", err)
-	}
-	<-execution.interimDone
-	liveSub, err := manager.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID))
-	if err != nil {
-		t.Fatalf("manager.SubscribeLive() error = %v, want nil", err)
-	}
-	if err := liveSub.Submit(t.Context(), request("b")); err != nil {
-		t.Fatalf("liveSub.Submit() error = %v, want nil", err)
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	if _, err := manager.Execute(ctx, request("c")); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("manager.Execute() error = %v, want it to wait for the interrupted execution", err)
-	}
-	close(execution.release)
-	for range sub.Events(t.Context()) {
 	}
 }
