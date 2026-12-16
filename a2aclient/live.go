@@ -19,9 +19,15 @@ import (
 	"errors"
 	"iter"
 	"sync"
+	"sync/atomic"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
+
+type liveConnState struct {
+	conn   LiveConn
+	tenant string
+}
 
 // LiveSession is a live stream bound to a task.
 type LiveSession struct {
@@ -31,8 +37,7 @@ type LiveSession struct {
 	req       *a2a.StreamRequest
 	openOnce  sync.Once
 	opened    chan struct{}
-	conn      LiveConn
-	tenant    string
+	state     atomic.Pointer[liveConnState]
 }
 
 // Events opens the stream and yields its events until it ends. It must be iterated once.
@@ -46,12 +51,12 @@ func (s *LiveSession) Events() iter.Seq2[a2a.Event, error] {
 func (s *LiveSession) open(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		conn, err := s.transport.SendLiveMessage(ctx, params, req)
-		s.conn, s.tenant = conn, req.Tenant
-		s.markOpened()
 		if err != nil {
 			yield(nil, err)
 			return
 		}
+		s.state.Store(&liveConnState{conn: conn, tenant: req.Tenant})
+		s.markOpened()
 		conn.Events()(yield)
 	}
 }
@@ -60,36 +65,37 @@ func (s *LiveSession) markOpened() {
 	s.openOnce.Do(func() { close(s.opened) })
 }
 
-func (s *LiveSession) openedConn(ctx context.Context) (LiveConn, error) {
+func (s *LiveSession) openedConn(ctx context.Context) (*liveConnState, error) {
 	select {
 	case <-s.opened:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if s.conn == nil {
+	state := s.state.Load()
+	if state == nil {
 		return nil, errors.New("live stream failed to open")
 	}
-	return s.conn, nil
+	return state, nil
 }
 
 // Send sends a later request on the stream. It waits until Events opens the stream.
 func (s *LiveSession) Send(ctx context.Context, req *a2a.SendMessageRequest) error {
-	conn, err := s.openedConn(ctx)
+	state, err := s.openedConn(ctx)
 	if err != nil {
 		return err
 	}
-	streamReq := &a2a.StreamRequest{Tenant: s.tenant, Request: s.client.withDefaultSendConfig(req)}
+	streamReq := &a2a.StreamRequest{Tenant: state.tenant, Request: s.client.withDefaultSendConfig(req)}
 	_, err = doCall(ctx, s.client, "SendLiveMessage", streamReq, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (struct{}, error) {
-		return struct{}{}, conn.Send(ctx, params, req)
+		return struct{}{}, state.conn.Send(ctx, params, req)
 	})
 	return err
 }
 
 // CloseSend tells the server that no more requests will be sent. It waits until Events opens the stream.
 func (s *LiveSession) CloseSend() error {
-	conn, err := s.openedConn(s.ctx)
+	state, err := s.openedConn(s.ctx)
 	if err != nil {
 		return err
 	}
-	return conn.CloseSend()
+	return state.conn.CloseSend()
 }
