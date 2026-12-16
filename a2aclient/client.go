@@ -101,7 +101,7 @@ func (c *Client) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRe
 }
 
 // SendLiveMessage calls the 'SendLiveMessage' protocol method. The stream is opened when Events is iterated and
-// lives until ctx is done, the iteration stops or the server ends it.
+// lives until Close is called, ctx is done, the iteration stops or the server ends it.
 func (c *Client) SendLiveMessage(ctx context.Context, req *a2a.StreamRequest) (*LiveSession, error) {
 	transport, ok := c.transport.(LiveTransport)
 	card := c.card.Load()
@@ -113,7 +113,8 @@ func (c *Client) SendLiveMessage(ctx context.Context, req *a2a.StreamRequest) (*
 		reqCopy.Request = c.withDefaultSendConfig(req.Request)
 		req = &reqCopy
 	}
-	return &LiveSession{ctx: ctx, client: c, transport: transport, req: req, opened: make(chan struct{})}, nil
+	liveCtx, cancel := context.WithCancel(ctx)
+	return &LiveSession{ctx: liveCtx, cancel: cancel, client: c, transport: transport, req: req, opened: make(chan struct{})}, nil
 }
 
 // GetTaskPushConfig implements the `GetTaskPushNotificationConfig` protocol method.
