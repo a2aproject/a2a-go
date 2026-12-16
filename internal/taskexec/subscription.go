@@ -30,12 +30,14 @@ import (
 )
 
 type localSubscription struct {
-	execution     *localExecution
-	queue         eventqueue.Reader
-	store         taskstore.Store
-	startWithTask bool
-	lastSeenGen   *a2a.TaskGeneration
-	consumed      bool
+	execution         *localExecution
+	queue             eventqueue.Reader
+	store             taskstore.Store
+	startWithTask     bool
+	lastSeenGen       *a2a.TaskGeneration
+	initialVersion    taskstore.TaskVersion
+	initialEventsRead int
+	consumed          bool
 }
 
 var _ Subscription = (*localSubscription)(nil)
@@ -66,7 +68,7 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 			}
 		}()
 
-		emittedTaskVersion := taskstore.TaskVersionMissing
+		emittedTaskVersion := s.initialVersion
 		if s.startWithTask {
 			storedTask, err := s.store.Get(ctx, s.execution.tid)
 			if err != nil && !errors.Is(err, a2a.ErrTaskNotFound) {
@@ -89,7 +91,7 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 		readCtx, stopWatch := s.watchExecutionDone(ctx)
 		defer stopWatch()
 
-		for eventsRead := 0; ; {
+		for eventsRead := s.initialEventsRead; ; {
 			msg, ok, err := s.readExecutionEvent(ctx, readCtx, emittedTaskVersion, eventsRead)
 			if err != nil {
 				log.Debug(ctx, "local subscription error", "error", err)
@@ -294,6 +296,103 @@ func (s *localLiveSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event,
 	}
 }
 
+// deliveredSubscription reads the events of a task to which a request was delivered, starting with the event which
+// recorded the request. If first is set, it is that event, and release frees Subscription if it is not read. Events
+// of a generation before from are skipped. If store is set, from is learned from the event which recorded the request
+// or from the stored task. A request recorded before starts with a task snapshot.
+type deliveredSubscription struct {
+	Subscription
+	first   a2a.Event
+	release func()
+	from    a2a.TaskGeneration
+	store   taskstore.Store
+	msgID   string
+	// checked is the generation of the last stored task which did not have the request.
+	checked a2a.TaskGeneration
+}
+
+// Delivered reports whether the request of the subscription was delivered to a running execution.
+func Delivered(sub Subscription) bool {
+	_, ok := sub.(*deliveredSubscription)
+	return ok
+}
+
+func (s *deliveredSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if s.first != nil && !yield(s.first, nil) {
+			s.release()
+			return
+		}
+		for event, err := range s.Subscription.Events(ctx) {
+			if err == nil && s.store != nil && s.from == 0 && !a2aevent.IsTerminal(event) {
+				if s.from, err = s.recordedAt(ctx, event); err != nil {
+					yield(nil, err)
+					return
+				}
+				if s.from == 0 {
+					continue
+				}
+			}
+			if gen := eventGeneration(event); gen > 0 && gen < s.from {
+				continue
+			}
+			if !yield(event, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+// recordedAt returns the generation at which the request was recorded, or 0 if it is not recorded yet.
+func (s *deliveredSubscription) recordedAt(ctx context.Context, event a2a.Event) (a2a.TaskGeneration, error) {
+	if m, ok := event.(*a2a.TaskMessageUpdateEvent); ok && m.Message != nil && m.Message.ID == s.msgID {
+		return m.Generation, nil
+	}
+	if eventGeneration(event) <= s.checked {
+		return 0, nil
+	}
+	task, err := LoadTask(ctx, s.store, s.TaskID())
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range task.Timeline {
+		if e != nil && e.Message != nil && e.Message.ID == s.msgID {
+			return e.Generation, nil
+		}
+	}
+	s.checked = task.Generation
+	return 0, nil
+}
+
+// snapshotSubscription yields the stored task. It is returned for a request which was recorded before or returns
+// immediately.
+type snapshotSubscription struct {
+	tid   a2a.TaskID
+	store taskstore.Store
+}
+
+func (s snapshotSubscription) TaskID() a2a.TaskID {
+	return s.tid
+}
+
+func (s snapshotSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		yield(LoadTask(ctx, s.store, s.tid))
+	}
+}
+
+// LoadTask loads a task snapshot from the store.
+func LoadTask(ctx context.Context, store taskstore.Store, tid a2a.TaskID) (*a2a.Task, error) {
+	stored, err := store.Get(ctx, tid)
+	if err == nil && (stored == nil || stored.Task == nil) {
+		err = a2a.ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("task snapshot loading failed: %w", err)
+	}
+	return stored.Task, nil
+}
+
 type remoteLiveSubscription struct {
 	manager *distributedManager
 	*remoteSubscription
@@ -349,6 +448,9 @@ func newRemoteFollowUpSubscription(queue eventqueue.Reader, store taskstore.Stor
 // which is the task state from before the message. Callers which wait for the result of the message use it, so that
 // they don't take that state for the result.
 func SkipActiveSnapshot(sub Subscription) {
+	if d, ok := sub.(*deliveredSubscription); ok {
+		sub = d.Subscription
+	}
 	if s, ok := sub.(*remoteSubscription); ok && s.followUp {
 		s.skipActiveSnapshot = true
 	}

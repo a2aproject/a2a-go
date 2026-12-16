@@ -21,6 +21,8 @@ import (
 	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/log"
 )
 
 // ErrInputArrived is the cause of a context returned by [Inbox.CancelOnInput] canceled by an input.
@@ -35,14 +37,45 @@ type Input struct {
 	Request *a2a.SendMessageRequest
 	// Generation is the task generation after the input was recorded, or 0 if it was recorded before.
 	Generation a2a.TaskGeneration
+	// Recorded is the event which recorded the input. The sender gets it even if it is not broadcast.
+	Recorded a2a.Event
 
 	err  error
 	done chan struct{}
+	// subscribe, if set, creates a reader of the execution's events for the sender when the input is recorded,
+	// before its event is broadcast. The reader is not created or is closed once the sender left.
+	subscribe func() (eventqueue.Reader, error)
+	mu        sync.Mutex
+	left      bool
+	reader    eventqueue.Reader
+	// following is set if the sender reads the executions started from the input if the agent doesn't read it. next
+	// is a reader of the next one. Both are guarded by the mutex of the local manager.
+	following bool
+	next      *localSubscription
 }
 
 // Accept reports to the sender that the input was accepted.
 func (in *Input) Accept() {
+	in.mu.Lock()
+	if in.subscribe != nil && !in.left && in.Recorded != nil {
+		var err error
+		if in.reader, err = in.subscribe(); err != nil {
+			log.Warn(in.Ctx, "failed to subscribe to execution events, the sender gets the recorded task", "error", err)
+		}
+	}
+	in.mu.Unlock()
 	close(in.done)
+}
+
+// leave closes the reader of a sender which doesn't use it, and makes Accept not create one.
+func (in *Input) leave(ctx context.Context) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.left = true
+	if in.reader != nil {
+		safeCloseReader(ctx, in.reader)
+		in.reader = nil
+	}
 }
 
 // Reject reports to the sender that the input was not recorded.

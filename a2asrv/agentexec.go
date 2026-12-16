@@ -592,7 +592,7 @@ func (p *processor) processInput(ctx context.Context, in *taskexec.Input) (*task
 		return &taskexec.ProcessorResult{}, nil
 	}
 	if recorded != nil {
-		in.Generation = eventGeneration(recorded)
+		in.Generation, in.Recorded = eventGeneration(recorded), recorded
 		p.inbox.Write(in)
 	}
 	in.Accept()
@@ -616,6 +616,10 @@ func (p *processor) recordInput(in *taskexec.Input) (a2a.Event, taskstore.TaskVe
 	task, ok := current.ExecutionResult.(*a2a.Task)
 	if !ok {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: loaded %T instead of a task", current.ExecutionResult)
+	}
+	// Like on the frontend, a resent message is checked before it is accepted as recorded.
+	if err := taskexec.CheckGeneration(task.ID, in.Request, task.Generation); err != nil {
+		return nil, taskstore.TaskVersionMissing, err
 	}
 	if record, err := checkFollowUp(task, in.Request); err != nil || !record {
 		return nil, taskstore.TaskVersionMissing, err

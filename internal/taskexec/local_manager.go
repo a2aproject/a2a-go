@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -109,7 +110,7 @@ type LocalManagerConfig struct {
 	// configured duration. The terminating cause is [ErrAgentInactivityTimeout].
 	// A value of 0 disables the watcher, preserving prior behavior.
 	AgentInactivityTimeout time.Duration
-	// LiveInput delivers live stream requests to running executions.
+	// LiveInput delivers requests to running executions.
 	LiveInput bool
 }
 
@@ -300,24 +301,36 @@ func (m *localManager) offerToExecution(ctx context.Context, execution *localExe
 	return offerInput(ctx, execution.pipe, execution.result.done, req)
 }
 
+func newInput(ctx context.Context, req *a2a.SendMessageRequest) *Input {
+	return &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
+}
+
 // offerInput writes req to the event pipe of a running execution and waits until it is processed
 // or the execution ends. It returns false if the execution ended before processing the input.
 func offerInput(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, req *a2a.SendMessageRequest) (bool, error) {
-	in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
+	return sendInput(ctx, pipe, ended, newInput(ctx, req))
+}
+
+func sendInput(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, in *Input) (bool, error) {
 	if err := pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	return awaitInput(ctx, ended, in)
+}
+
+// awaitInput waits for the processor to handle an input written to the event pipe of an execution. It returns false
+// and a nil error if the execution ended before the input was handled.
+func awaitInput(ctx context.Context, ended <-chan struct{}, in *Input) (bool, error) {
 	select {
 	case <-in.done:
 	case <-ended:
 	case <-ctx.Done():
-		return false, ctx.Err()
 	}
 	select {
 	case <-in.done:
-		return true, in.err
+		return in.err == nil, in.err
 	default:
-		return false, nil
+		return false, ctx.Err()
 	}
 }
 
@@ -385,11 +398,217 @@ func (w *trackingWriter) Close() error {
 // the other one will be processing events passed through an [eventqueue.Queue].
 // There can only be a single active execution per TaskID.
 func (m *localManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	if m.liveInput && req != nil && req.Message != nil && len(req.Message.TaskID) > 0 {
+		return m.executeLiveInput(ctx, req)
+	}
+	return m.execute(ctx, req)
+}
+
+func (m *localManager) execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
 	reader, _, execution, err := m.startExecution(ctx, req, false, false)
 	if err != nil {
 		return nil, err
 	}
 	return newLocalSubscription(execution, reader), nil
+}
+
+func (m *localManager) executeLiveInput(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
+	tid := req.Message.TaskID
+	for {
+		m.mu.Lock()
+		execution := m.executions[tid]
+		m.mu.Unlock()
+		if execution == nil {
+			// Like the cluster frontend, a resent message recorded before is checked too.
+			if m.store != nil {
+				if _, err := checkFollowUp(ctx, m.store, req, a2a.TaskViewSummary); err != nil {
+					return nil, err
+				}
+			}
+			sub, err := m.execute(ctx, req)
+			if errors.Is(err, ErrExecutionInProgress) {
+				continue
+			}
+			return sub, err
+		}
+		if returnsImmediately(req) {
+			return queueInput(ctx, m, m.store, execution.pipe, execution.result.done, req)
+		}
+		in := newInput(ctx, req)
+		in.following = true
+		var initialVersion taskstore.TaskVersion
+		var initialEventsRead int
+		queue, err := deliver(ctx, execution.pipe, execution.result.done, in, func() (eventqueue.Reader, error) {
+			initialVersion = execution.lastBroadcastVersion
+			initialEventsRead = execution.broadcastEvents
+			return m.queueManager.CreateReader(in.Ctx, tid)
+		})
+		if queue != nil {
+			localSub := newLocalSubscription(execution, queue)
+			localSub.initialVersion = initialVersion
+			localSub.initialEventsRead = initialEventsRead
+			sub := &followSubscription{m: m, in: in, sub: localSub}
+			return newDeliveredSubscription(sub, in, func() {
+				safeCloseReader(ctx, queue)
+				m.stopFollowing(ctx, in)
+			}), nil
+		}
+		m.stopFollowing(ctx, in)
+		if errors.Is(err, errRecorded) {
+			return recordedSubscription(ctx, m, m.store, tid), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// followSubscription reads the events of the execution which recorded an input and of the executions started from
+// it while the agent doesn't read it.
+type followSubscription struct {
+	m   *localManager
+	in  *Input
+	sub *localSubscription
+}
+
+func (s *followSubscription) TaskID() a2a.TaskID {
+	return s.sub.TaskID()
+}
+
+func (s *followSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		defer s.m.stopFollowing(ctx, s.in)
+		for sub := s.sub; sub != nil; sub = s.m.takeNext(s.in) {
+			for event, err := range sub.Events(ctx) {
+				if !yield(event, err) || err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+// takeNext returns a reader of the execution started from the input after the one which held it ended, or nil.
+func (m *localManager) takeNext(in *Input) *localSubscription {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := in.next
+	in.next = nil
+	return next
+}
+
+func (m *localManager) stopFollowing(ctx context.Context, in *Input) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	in.following = false
+	if in.next != nil {
+		safeCloseReader(ctx, in.next.queue)
+		in.next = nil
+	}
+}
+
+// errRecorded is returned by deliver for a request which was recorded before.
+var errRecorded = errors.New("the request was recorded before")
+
+// deliver offers an input to a running execution. When the input is recorded, before its event is broadcast,
+// subscribe creates a reader of the execution's events, which is returned. It returns errRecorded for an input
+// recorded before or without a reader, and a nil reader and error if the execution ended before the input was handled.
+func deliver(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, in *Input, subscribe func() (eventqueue.Reader, error)) (eventqueue.Reader, error) {
+	in.subscribe = subscribe
+	accepted, err := sendInput(ctx, pipe, ended, in)
+	if accepted && in.reader != nil {
+		return in.reader, nil
+	}
+	in.leave(ctx)
+	if !accepted {
+		return nil, err
+	}
+	return nil, errRecorded
+}
+
+// newDeliveredSubscription returns a subscription which starts with the event which recorded the input, which the
+// reader created when the input was accepted may not deliver, and then the events after it.
+func newDeliveredSubscription(sub Subscription, in *Input, release func()) *deliveredSubscription {
+	return &deliveredSubscription{Subscription: sub, first: in.Recorded, release: release, from: in.Generation + 1}
+}
+
+// recordedSubscription is returned for a request which was recorded before. It starts with a snapshot of the task.
+func recordedSubscription(ctx context.Context, m Manager, store taskstore.Store, tid a2a.TaskID) Subscription {
+	sub, err := m.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: tid})
+	if err != nil {
+		log.Info(ctx, "resubscribe failed, sending a task snapshot", "error", err)
+		sub = snapshotSubscription{tid: tid, store: store}
+	}
+	return &deliveredSubscription{Subscription: sub}
+}
+
+func returnsImmediately(req *a2a.SendMessageRequest) bool {
+	return req.Config != nil && req.Config.ReturnImmediately
+}
+
+// WithoutReturnImmediately returns the request with returnImmediately unset, so that Execute waits until the request
+// is recorded.
+func WithoutReturnImmediately(req *a2a.SendMessageRequest) *a2a.SendMessageRequest {
+	if !returnsImmediately(req) {
+		return req
+	}
+	config := *req.Config
+	config.ReturnImmediately = false
+	waiting := *req
+	waiting.Config = &config
+	return &waiting
+}
+
+// queueInput runs the checks which can be done before a request is queued, writes it to the event pipe of a running
+// execution and returns a subscription to the stored task. The input is offered again in the background if the
+// execution ends before it is handled. A rejection can only be logged.
+func queueInput(ctx context.Context, m Manager, store taskstore.Store, pipe *eventpipe.Local, ended <-chan struct{}, req *a2a.SendMessageRequest) (Subscription, error) {
+	if _, err := checkFollowUp(ctx, store, req, a2a.TaskViewSummary); err != nil {
+		return nil, err
+	}
+	in := newInput(ctx, req)
+	if err := pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	go func() {
+		ctx := context.WithoutCancel(ctx)
+		accepted, err := awaitInput(ctx, ended, in)
+		if !accepted && err == nil {
+			var sub Subscription
+			if sub, err = m.Execute(ctx, req); err == nil {
+				for _, err = range sub.Events(ctx) {
+					break
+				}
+			}
+		}
+		if err != nil {
+			log.Info(ctx, "client input rejected", "error", err)
+		}
+	}()
+	return snapshotSubscription{tid: req.Message.TaskID, store: store}, nil
+}
+
+// checkFollowUp loads the task of a follow-up request and runs the checks which can be done before the request is
+// queued.
+func checkFollowUp(ctx context.Context, store taskstore.Store, req *a2a.SendMessageRequest, view a2a.TaskView) (*taskstore.StoredTask, error) {
+	msg := req.Message
+	stored, err := taskstore.GetView(ctx, store, msg.TaskID, view)
+	if err != nil {
+		return nil, fmt.Errorf("task loading failed: %w", err)
+	}
+	if stored == nil || stored.Task == nil {
+		return nil, a2a.ErrTaskNotFound
+	}
+	if msg.ContextID != "" && msg.ContextID != stored.Task.ContextID {
+		return nil, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
+	}
+	if err := CheckGeneration(msg.TaskID, req, stored.Task.Generation); err != nil {
+		return nil, err
+	}
+	if state := stored.Task.Status.State; state.Terminal() {
+		return nil, fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
+	}
+	return stored, nil
 }
 
 func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageRequest, syncSetup, liveSub bool) (eventqueue.Reader, *taskstore.StoredTask, *localExecution, error) {
@@ -582,6 +801,20 @@ func (m *localManager) startUnreadLocked(ctx context.Context, execution *localEx
 	next := newLocalExecution(m.queueManager, m.store, execution.tid, unreadRequest(first), false)
 	next.inbox, next.quotaCtx = NewInbox(unread[1:]...), execution.quotaCtx
 	m.executions[next.tid] = next
+	for _, in := range unread {
+		if !in.following {
+			continue
+		}
+		queue, err := m.queueManager.CreateReader(first.Ctx, next.tid)
+		if err != nil {
+			log.Warn(first.Ctx, "failed to create a queue reader for an unread input", "error", err)
+			continue
+		}
+		if in.next != nil {
+			safeCloseReader(first.Ctx, in.next.queue)
+		}
+		in.next = newLocalSubscription(next, queue)
+	}
 	go func() {
 		queue, err := m.queueManager.CreateWriter(first.Ctx, next.tid)
 		if err != nil {
