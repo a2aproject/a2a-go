@@ -32,6 +32,7 @@ type liveConnState struct {
 // LiveSession is a live stream bound to a task.
 type LiveSession struct {
 	ctx       context.Context
+	cancel    context.CancelFunc
 	client    *Client
 	transport LiveTransport
 	req       *a2a.StreamRequest
@@ -43,6 +44,7 @@ type LiveSession struct {
 // Events opens the stream and yields its events until it ends. It must be iterated once.
 func (s *LiveSession) Events() iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
+		defer s.cancel()
 		defer s.markOpened()
 		streamCall(s.ctx, s.client, "SendLiveMessage", s.req, streamHandler(s.open), yield)
 	}
@@ -68,6 +70,8 @@ func (s *LiveSession) markOpened() {
 func (s *LiveSession) openedConn(ctx context.Context) (*liveConnState, error) {
 	select {
 	case <-s.opened:
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -91,11 +95,16 @@ func (s *LiveSession) Send(ctx context.Context, req *a2a.SendMessageRequest) err
 	return err
 }
 
-// CloseSend tells the server that no more requests will be sent. It waits until Events opens the stream.
+// CloseSend tells the server that no more requests will be sent; it does not close the stream (use Close).
 func (s *LiveSession) CloseSend() error {
 	state, err := s.openedConn(s.ctx)
 	if err != nil {
 		return err
 	}
 	return state.conn.CloseSend()
+}
+
+// Close shuts down the live session and releases its resources. It does not cancel the task.
+func (s *LiveSession) Close() {
+	s.cancel()
 }
