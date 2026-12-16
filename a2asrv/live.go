@@ -44,6 +44,11 @@ type liveSession struct {
 	wg         sync.WaitGroup
 }
 
+// singleRequest is the input of a live stream over a binding which sends one request per call.
+func singleRequest(req *a2a.StreamRequest) iter.Seq2[*a2a.StreamRequest, error] {
+	return func(yield func(*a2a.StreamRequest, error) bool) { yield(req, nil) }
+}
+
 func (s *liveSession) run(ctx context.Context, input iter.Seq2[*a2a.StreamRequest, error]) {
 	nextReq, stopReq := iter.Pull2(input)
 	firstReq, firstErr, ok := nextReq()
@@ -158,7 +163,7 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) error {
 	}
 	sub, err := s.h.execManager.SubscribeLive(ctx, req)
 	if err != nil {
-		return err
+		return mapLiveSubmitError(err)
 	}
 	s.sub = sub
 	s.taskID = sub.TaskID()

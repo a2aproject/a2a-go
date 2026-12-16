@@ -421,6 +421,58 @@ func TestRequestHandler_SendLiveMessage_Rejections(t *testing.T) {
 	}
 }
 
+func TestRequestHandler_SendLiveMessage_RejectedOpeningRequest(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					if yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+						<-release
+					}
+				}
+			}}
+			task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			idle := &a2a.Task{ID: a2a.NewTaskID(), ContextID: task.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			store := testutil.NewTestTaskStore().WithTasks(t, task, idle)
+			opts := []RequestHandlerOption{WithTaskStore(store)}
+			if cluster {
+				opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{QueueManager: newCleanableQueueManager(t), WorkQueue: workqueue.NewInMemory(nil), TaskStore: store})}
+			}
+			handler := NewHandler(executor, opts...)
+			openLiveStream(t, handler, liveRequest(task, "work")).opening(a2a.TaskStateWorking)
+
+			mismatch := liveRequest(idle, "hi")
+			mismatch.Request.Config = &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(5))}
+			tests := []struct {
+				name    string
+				req     *a2a.StreamRequest
+				wantErr error
+			}{
+				{name: "execution in progress", req: liveRequest(task, "more"), wantErr: a2a.ErrUnavailable},
+				{name: "generation mismatch", req: mismatch, wantErr: a2a.ErrTaskGenerationMismatch},
+			}
+			for _, tc := range tests {
+				ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {string(a2a.Version11)}}))
+				input := func(yield func(*a2a.StreamRequest, error) bool) { yield(tc.req, nil) }
+				var gotErr error
+				for event, err := range handler.SendLiveMessage(ctx, input) {
+					if err == nil {
+						t.Fatalf("%s: SendLiveMessage() = (%v, nil), want error %v", tc.name, event, tc.wantErr)
+					}
+					gotErr = err
+				}
+				if !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("%s: SendLiveMessage() error = %v, want %v", tc.name, gotErr, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
 func TestRequestHandler_SendLiveMessage_Interceptors(t *testing.T) {
 	t.Parallel()
 	var befores, afters atomic.Int32
@@ -488,6 +540,7 @@ func TestRequestHandler_SendLiveMessage_Errors(t *testing.T) {
 		{name: "caller below 1.1", version: "1.0", first: liveRequest(nil, "hi"), wantErr: a2a.ErrVersionNotSupported},
 		{name: "both payloads", version: "1.1", first: &a2a.StreamRequest{Request: liveRequest(nil, "hi").Request, Subscribe: &a2a.SubscribeToTaskRequest{ID: "t"}}, wantErr: a2a.ErrInvalidParams},
 		{name: "unknown task", version: "1.1", first: a2a.NewLiveSubscribe(a2a.NewTaskID()), wantErr: a2a.ErrTaskNotFound},
+		{name: "request for unknown task", version: "1.1", first: liveRequest(&a2a.Task{ID: a2a.NewTaskID()}, "hi"), wantErr: a2a.ErrTaskNotFound},
 		{
 			name:    "streaming not supported",
 			version: "1.1",
