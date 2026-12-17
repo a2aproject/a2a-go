@@ -57,6 +57,7 @@ type localManager struct {
 	store             taskstore.Store
 	panicHandler      PanicHandlerFn
 	inactivityTimeout time.Duration
+	liveInput         bool
 
 	mu           sync.Mutex
 	executions   map[a2a.TaskID]*localExecution
@@ -79,6 +80,10 @@ type localExecution struct {
 	pipe         *eventpipe.Local
 	queueManager eventqueue.Manager
 	store        taskstore.Store
+	// inbox holds the inputs recorded while the execution runs. It is nil if live input is off.
+	inbox *Inbox[*Input]
+	// quotaCtx is the context with which the concurrency slot was acquired.
+	quotaCtx context.Context
 
 	// exiting flag is set to true after we know the execution is about to finish.
 	// a fast client might attempt to send a follow-up before the execution gets unregistered.
@@ -104,6 +109,8 @@ type LocalManagerConfig struct {
 	// configured duration. The terminating cause is [ErrAgentInactivityTimeout].
 	// A value of 0 disables the watcher, preserving prior behavior.
 	AgentInactivityTimeout time.Duration
+	// LiveInput delivers live stream requests to running executions.
+	LiveInput bool
 }
 
 // NewLocalManager is a [localManager] constructor function.
@@ -114,6 +121,7 @@ func NewLocalManager(cfg LocalManagerConfig) Manager {
 		store:             cfg.TaskStore,
 		panicHandler:      cfg.PanicHandler,
 		inactivityTimeout: cfg.AgentInactivityTimeout,
+		liveInput:         cfg.LiveInput,
 		limiter:           newConcurrencyLimiter(cfg.ConcurrencyConfig),
 		executions:        make(map[a2a.TaskID]*localExecution),
 		cancelations:      make(map[a2a.TaskID]*cancelation),
@@ -185,6 +193,9 @@ func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest
 			lastSeenGen:     req.Subscribe.LastSeenGeneration,
 		}, nil
 	}
+	if m.liveInput && req.Request.Message != nil && len(req.Request.Message.TaskID) > 0 {
+		return m.subscribeLiveWithInput(ctx, req.Request)
+	}
 
 	reader, snapshot, execution, err := m.startExecution(ctx, req.Request, true, true)
 	if err != nil {
@@ -203,12 +214,107 @@ func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest
 	}, nil
 }
 
+func (m *localManager) subscribeLiveWithInput(ctx context.Context, req *a2a.SendMessageRequest) (LiveSubscription, error) {
+	tid := req.Message.TaskID
+	for {
+		m.mu.Lock()
+		execution := m.executions[tid]
+		m.mu.Unlock()
+		if execution != nil {
+			delivered, err := m.offerToExecution(ctx, execution, req)
+			if err != nil {
+				return nil, err
+			}
+			if !delivered {
+				continue
+			}
+			reader, err := m.acquireLiveSub(ctx, tid)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create a queue reader: %w", err)
+			}
+			storedTask, err := m.store.Get(ctx, tid)
+			if err != nil {
+				safeCloseReader(ctx, reader)
+				m.releaseLiveSub(ctx, tid)
+				return nil, fmt.Errorf("task snapshot loading failed: %w", err)
+			}
+			return &localLiveSubscription{
+				manager:         m,
+				tid:             tid,
+				queue:           reader,
+				initialSnapshot: storedTask,
+			}, nil
+		}
+		reader, snapshot, execution, err := m.startExecution(ctx, req, true, true)
+		if errors.Is(err, ErrExecutionInProgress) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &localLiveSubscription{
+			manager:         m,
+			tid:             execution.tid,
+			queue:           reader,
+			initialSnapshot: snapshot,
+		}, nil
+	}
+}
+
 func (m *localManager) submit(ctx context.Context, req *a2a.SendMessageRequest) error {
 	if req == nil || req.Message == nil || len(req.Message.TaskID) == 0 {
 		return fmt.Errorf("message with task ID is required: %w", a2a.ErrInvalidParams)
 	}
-	_, _, _, err := m.startExecution(ctx, req, true, false)
-	return err
+	if !m.liveInput {
+		_, _, _, err := m.startExecution(ctx, req, true, false)
+		return err
+	}
+	tid := req.Message.TaskID
+	for {
+		m.mu.Lock()
+		execution := m.executions[tid]
+		m.mu.Unlock()
+		if execution != nil {
+			delivered, err := m.offerToExecution(ctx, execution, req)
+			if err != nil {
+				return err
+			}
+			if delivered {
+				return nil
+			}
+			continue
+		}
+		_, _, _, err := m.startExecution(ctx, req, true, false)
+		if errors.Is(err, ErrExecutionInProgress) {
+			continue
+		}
+		return err
+	}
+}
+
+// offerToExecution writes req to the event pipe of a running execution and waits until it is processed
+// or the execution ends. It returns false if the execution ended before processing the input.
+func (m *localManager) offerToExecution(ctx context.Context, execution *localExecution, req *a2a.SendMessageRequest) (bool, error) {
+	// Authorize: only callers with access to the task can send input to its execution.
+	if _, err := taskstore.GetView(ctx, m.store, execution.tid, a2a.TaskViewSummary); err != nil {
+		return false, fmt.Errorf("task loading failed: %w", err)
+	}
+	in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
+	if err := execution.pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	select {
+	case <-in.done:
+	case <-execution.result.done:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	select {
+	case <-in.done:
+		return true, in.err
+	default:
+		return false, nil
+	}
 }
 
 func (m *localManager) acquireLiveSub(ctx context.Context, tid a2a.TaskID) (eventqueue.Reader, error) {
@@ -342,7 +448,7 @@ func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageR
 		return reader, nil, execution, nil
 	}
 
-	executor, processor, localCleaner, err := m.factory.CreateExecutor(ctx, tid, req)
+	executor, processor, localCleaner, err := m.factory.CreateExecutor(ctx, tid, req, execution.inbox)
 	if err != nil {
 		failedErr = fmt.Errorf("executor setup failed: %w", err)
 		return nil, nil, nil, failedErr
@@ -394,6 +500,10 @@ func (m *localManager) createExecution(ctx context.Context, tid a2a.TaskID, req 
 	}
 
 	execution := newLocalExecution(m.queueManager, m.store, tid, req, isNewTask)
+	execution.quotaCtx = ctx
+	if m.liveInput {
+		execution.inbox = NewInbox[*Input]()
+	}
 	m.executions[tid] = execution
 
 	return execution, nil
@@ -440,8 +550,10 @@ func (m *localManager) cleanupExecution(ctx context.Context, execution *localExe
 	execution.pipe.Close()
 
 	m.mu.Lock()
-	m.limiter.releaseQuotaLocked(ctx)
 	delete(m.executions, execution.tid)
+	if !m.startUnreadLocked(ctx, execution) {
+		m.limiter.releaseQuotaLocked(execution.quotaCtx)
+	}
 	if execution.isNewTask && execution.broadcastEvents == 0 {
 		m.destroyQueue(ctx, execution.tid)
 		execution.queueDestroyed = true
@@ -452,12 +564,48 @@ func (m *localManager) cleanupExecution(ctx context.Context, execution *localExe
 	m.mu.Unlock()
 }
 
+// startUnreadLocked starts the next execution from the inputs which the agent did not read.
+func (m *localManager) startUnreadLocked(ctx context.Context, execution *localExecution) bool {
+	if execution.inbox == nil {
+		return false
+	}
+	execution.inbox.Close()
+	unread := execution.inbox.Pending()
+	if len(unread) == 0 {
+		return false
+	}
+	_, canceling := m.cancelations[execution.tid]
+	if task, ok := execution.result.value.(*a2a.Task); !ok || task.Status.State.Terminal() || canceling {
+		log.Info(ctx, "unread client input dropped", "count", len(unread))
+		return false
+	}
+	first := unread[0]
+	req := *first.Request
+	if req.Config != nil && req.Config.PushConfig != nil {
+		config := *req.Config
+		config.PushConfig = nil // saved when the input was recorded
+		req.Config = &config
+	}
+	next := newLocalExecution(m.queueManager, m.store, execution.tid, &req, false)
+	next.inbox, next.quotaCtx = NewInbox(unread[1:]...), execution.quotaCtx
+	m.executions[next.tid] = next
+	go func() {
+		queue, err := m.queueManager.CreateWriter(first.Ctx, next.tid)
+		if err != nil {
+			m.failExecution(first.Ctx, next, fmt.Errorf("failed to create a queue: %w", err))
+			return
+		}
+		m.handleExecution(first.Ctx, next, queue)
+	}()
+	return true
+}
+
 // Uses an errogroup to start two goroutines.
 // Execution is started in one of them. Another is processing events until a result or error
 // is returned.
 // The returned value is set as Execution result.
 func (m *localManager) handleExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer) {
-	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req)
+	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req, execution.inbox)
 	if err != nil {
 		log.Error(ctx, "executor setup failed", err)
 		m.failExecution(ctx, execution, fmt.Errorf("executor setup failed: %w", err))
@@ -478,10 +626,14 @@ func (m *localManager) runExecution(ctx context.Context, execution *localExecuti
 	defer m.cleanupExecution(ctx, execution)
 
 	handler := &executionHandler{
-		agentEvents:       execution.pipe.Reader,
+		agentEvents:       &preludeReader{Reader: execution.pipe.Reader, prelude: processor.Prelude()},
 		handledEventQueue: &trackingWriter{inner: eventBroadcast, execution: execution},
 		handleEventFn: func(ctx context.Context, e a2a.Event) (*ProcessorResult, error) {
 			result, err := processor.Process(ctx, e)
+			// An input doesn't change whether the agent is about to finish.
+			if _, input := e.(*Input); input && err == nil && result.ExecutionResult == nil {
+				return result, nil
+			}
 			if err != nil || result.ExecutionResult != nil || a2aevent.IsFinal(e) {
 				execution.exiting.Store(true)
 			}

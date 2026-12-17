@@ -31,7 +31,7 @@ import (
 var errLiveInputUnavailable = a2a.NewError(a2a.ErrUnavailable, "the agent is not accepting input at the moment")
 
 // liveSession binds a live stream to a task. The first request opens a task-lived session; later requests
-// start a new execution only when the task is idle and are rejected while an execution is running.
+// start a new execution when idle or, with live input, are delivered to the running one.
 type liveSession struct {
 	h          *defaultRequestHandler
 	yield      func(a2a.Event, error) bool
