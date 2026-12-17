@@ -121,7 +121,7 @@ func (m *distributedManager) executeLiveInput(ctx context.Context, req *a2a.Send
 				return queueInput(ctx, m, m.taskStore, execution.pipe, execution.ended, req)
 			}
 			in := newInput(ctx, req)
-			queue, err := deliver(ctx, execution.pipe, execution.ended, in, func() (eventqueue.Reader, error) {
+			queue, err := deliver(ctx, m.taskStore, execution.pipe, execution.ended, in, func() (eventqueue.Reader, error) {
 				return m.queueManager.CreateReader(in.Ctx, tid)
 			})
 			if queue != nil {
