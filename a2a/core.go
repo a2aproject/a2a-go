@@ -170,6 +170,9 @@ func (sr *StreamResponse) UnmarshalJSON(data []byte) error {
 // MessageRole represents a set of possible values that identify the message sender.
 type MessageRole string
 
+// Role identifies the party that authored a message or artifact.
+type Role = MessageRole
+
 // MessageRole constants.
 const (
 	// MessageRoleUnspecified is an unspecified message role.
@@ -178,6 +181,13 @@ const (
 	MessageRoleAgent MessageRole = "ROLE_AGENT"
 	// MessageRoleUser is a user message role.
 	MessageRoleUser MessageRole = "ROLE_USER"
+
+	// RoleUnspecified is an unspecified role.
+	RoleUnspecified Role = MessageRoleUnspecified
+	// RoleAgent is an agent role.
+	RoleAgent Role = MessageRoleAgent
+	// RoleUser is a user role.
+	RoleUser Role = MessageRoleUser
 )
 
 // String implements fmt.Stringer.
@@ -601,6 +611,9 @@ type Artifact struct {
 	// EndGeneration is the task generation of the latest update to this artifact. It equals StartGeneration for an
 	// artifact written in a single update.
 	EndGeneration TaskGeneration `json:"endGeneration,omitempty" yaml:"endGeneration,omitempty" mapstructure:"endGeneration,omitempty"`
+
+	// Role records who originally created this artifact. Consumers treat RoleUnspecified as RoleAgent.
+	Role Role `json:"role,omitempty" yaml:"role,omitempty" mapstructure:"role,omitempty"`
 
 	// UpdatedAt is the time when this artifact was last created or updated.
 	UpdatedAt *Timestamp `json:"updatedAt,omitempty" yaml:"updatedAt,omitempty" mapstructure:"updatedAt,omitempty"`
@@ -1085,10 +1098,13 @@ type SendMessageRequest struct {
 	Config *SendMessageConfig `json:"configuration,omitempty" yaml:"configuration,omitempty" mapstructure:"configuration,omitempty"`
 
 	// Message is the message object being sent to the agent.
-	Message *Message `json:"message" yaml:"message" mapstructure:"message"`
+	Message *Message `json:"message,omitempty" yaml:"message,omitempty" mapstructure:"message,omitempty"`
 
 	// Metadata is an optional metadata for extensions.
 	Metadata map[string]any `json:"metadata,omitempty" yaml:"metadata,omitempty" mapstructure:"metadata,omitempty"`
+
+	// ArtifactUpdates is an optional list of client-written artifact updates.
+	ArtifactUpdates []*TaskArtifactUpdateEvent `json:"artifactUpdates,omitempty" yaml:"artifactUpdates,omitempty" mapstructure:"artifactUpdates,omitempty"`
 }
 
 // Meta implements MetadataCarrier.

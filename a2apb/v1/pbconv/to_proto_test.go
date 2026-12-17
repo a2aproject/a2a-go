@@ -1524,7 +1524,8 @@ func TestProtoRoundTrip_GenerationTimelineTimestampsAndView(t *testing.T) {
 	status := a2a.TaskStatus{State: a2a.TaskStateWorking}
 	gen := new(a2a.TaskGeneration(7))
 	ts := &a2a.Timestamp{Time: time.Date(2026, 10, 1, 8, 30, 0, 123000000, time.UTC)}
-	artifact := &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("out")}, StartGeneration: 2, EndGeneration: 3, UpdatedAt: ts}
+	artifact := &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("out")}, StartGeneration: 2, EndGeneration: 3, Role: a2a.RoleUser, UpdatedAt: ts}
+	artifactUpdate := &a2a.TaskArtifactUpdateEvent{TaskID: "t1", ContextID: "c1", Artifact: artifact, Append: true, LastChunk: true}
 
 	roundTrip(t, &a2a.Task{
 		ID:         "t1",
@@ -1551,7 +1552,10 @@ func TestProtoRoundTrip_GenerationTimelineTimestampsAndView(t *testing.T) {
 	}
 	roundTrip(t, &a2a.StreamRequest{Tenant: "tenant", Request: &a2a.SendMessageRequest{Message: msg}}, ToProtoStreamRequest, FromProtoStreamRequest)
 	roundTrip(t, &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: "t1", LastSeenGeneration: gen}}, ToProtoStreamRequest, FromProtoStreamRequest)
-	roundTrip(t, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{IfGenerationMatch: gen, TaskView: a2a.TaskViewSummary}}, ToProtoSendMessageRequest, FromProtoSendMessageRequest)
+	roundTrip(t, &a2a.SendMessageRequest{Message: msg, ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artifactUpdate}, Config: &a2a.SendMessageConfig{IfGenerationMatch: gen, TaskView: a2a.TaskViewSummary}}, ToProtoSendMessageRequest, FromProtoSendMessageRequest)
+	roundTrip(t, &a2a.SendMessageRequest{ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artifactUpdate}}, ToProtoSendMessageRequest, FromProtoSendMessageRequest)
+	roundTrip(t, a2a.AgentCapabilities{Extensions: []a2a.AgentExtension{}, UserArtifacts: true}, toProtoCapabilities, fromProtoCapabilities)
+	roundTrip(t, a2a.AgentCapabilities{Extensions: []a2a.AgentExtension{}}, toProtoCapabilities, fromProtoCapabilities)
 	roundTrip(t, &a2a.GetTaskRequest{ID: "t1", CurrentGeneration: gen, View: a2a.TaskViewSummary}, ToProtoGetTaskRequest, FromProtoGetTaskRequest)
 	roundTrip(t, &a2a.ListTasksRequest{View: a2a.TaskViewFull}, ToProtoListTasksRequest, FromProtoListTasksRequest)
 	roundTrip(t, &a2a.SubscribeToTaskRequest{ID: "t1", LastSeenGeneration: gen}, ToProtoSubscribeToTaskRequest, FromProtoSubscribeToTaskRequest)

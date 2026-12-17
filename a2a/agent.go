@@ -27,6 +27,9 @@ type AgentCapabilities struct {
 
 	// ExtendedAgentCard indicates if the agent supports providing an extended agent card when authenticated.
 	ExtendedAgentCard bool `json:"extendedAgentCard,omitempty" yaml:"extendedAgentCard,omitempty" mapstructure:"extendedAgentCard,omitempty"`
+
+	// UserArtifacts indicates if the agent accepts client-written artifacts in SendMessageRequest.ArtifactUpdates.
+	UserArtifacts bool `json:"userArtifacts,omitempty" yaml:"userArtifacts,omitempty" mapstructure:"userArtifacts,omitempty"`
 }
 
 // AgentCard is a self-describing manifest for an agent. It provides essential

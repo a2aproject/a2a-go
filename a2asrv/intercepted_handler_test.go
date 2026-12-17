@@ -705,7 +705,7 @@ func TestInterceptedHandler_AdaptsResultsToClientVersion(t *testing.T) {
 			ContextID:  "ctx",
 			Status:     status,
 			History:    []*a2a.Message{msg},
-			Artifacts:  []*a2a.Artifact{{ID: "art", StartGeneration: 1, EndGeneration: 2, UpdatedAt: ts}},
+			Artifacts:  []*a2a.Artifact{{ID: "art", StartGeneration: 1, EndGeneration: 2, Role: a2a.RoleAgent, UpdatedAt: ts}},
 			Generation: 3,
 			Timeline:   []*a2a.TimelineEntry{{Message: msg, Generation: 1, Timestamp: ts}},
 			CreatedAt:  ts,
@@ -716,7 +716,7 @@ func TestInterceptedHandler_AdaptsResultsToClientVersion(t *testing.T) {
 		return []a2a.Event{
 			newTask(),
 			&a2a.TaskStatusUpdateEvent{TaskID: "task", ContextID: "ctx", Status: status, Generation: 4, Timestamp: ts},
-			&a2a.TaskArtifactUpdateEvent{TaskID: "task", ContextID: "ctx", Artifact: &a2a.Artifact{ID: "art", StartGeneration: 5, UpdatedAt: ts}, Generation: 5},
+			&a2a.TaskArtifactUpdateEvent{TaskID: "task", ContextID: "ctx", Artifact: &a2a.Artifact{ID: "art", StartGeneration: 5, Role: a2a.RoleAgent, UpdatedAt: ts}, Generation: 5},
 			&a2a.TaskMessageUpdateEvent{TaskID: "task", ContextID: "ctx", Message: msg, Generation: 6, Timestamp: ts},
 			a2a.NewStreamError("task", msg.ID, a2a.ErrUnavailable),
 		}
