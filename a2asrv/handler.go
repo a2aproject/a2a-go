@@ -106,6 +106,7 @@ type defaultRequestHandler struct {
 	agentInactivityTimeout time.Duration
 	longPollTimeout        time.Duration
 	liveInput              bool
+	userArtifacts          *UserArtifactsConfig
 
 	authenticatedCardProducer ExtendedAgentCardProducer
 }
@@ -194,6 +195,22 @@ func WithPushNotifications(store push.ConfigStore, sender push.Sender) RequestHa
 	}
 }
 
+// UserArtifactsConfig configures support for client-written artifacts in [a2a.SendMessageRequest.ArtifactUpdates].
+type UserArtifactsConfig struct {
+	// DisallowCollaboration rejects updates to an existing artifact whose creator role differs from the sender's.
+	DisallowCollaboration bool
+}
+
+// WithUserArtifacts declares that the [AgentExecutor] handles client-written artifacts in
+// [ExecutorContext.ArtifactUpdates] and [ExecutorContext.StoredTask] (including requests where
+// [ExecutorContext.Message] is nil). Without this option, requests containing
+// [a2a.SendMessageRequest.ArtifactUpdates] are rejected with [a2a.ErrUnsupportedOperation].
+func WithUserArtifacts(config UserArtifactsConfig) RequestHandlerOption {
+	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
+		h.userArtifacts = &config
+	}
+}
+
 // WithTaskStore overrides TaskStore with a custom implementation. If not provided,
 // default to an in-memory implementation.
 func WithTaskStore(store taskstore.Store) RequestHandlerOption {
@@ -243,8 +260,13 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 		option(ih, h)
 	}
 	for _, interceptor := range ih.Interceptors {
-		if enforcer, ok := interceptor.(*agentCardEnforcer); ok && enforcer.capabilities.PushNotifications && (h.pushConfigStore == nil || h.pushSender == nil) {
-			panic("push notifications are enforced and supported but push config store or sender are not configured")
+		if enforcer, ok := interceptor.(*agentCardEnforcer); ok {
+			if enforcer.capabilities.PushNotifications && (h.pushConfigStore == nil || h.pushSender == nil) {
+				panic("push notifications are enforced and supported but push config store or sender are not configured")
+			}
+			if enforcer.capabilities.UserArtifacts && h.userArtifacts == nil {
+				panic("user artifacts are enforced and supported but WithUserArtifacts is not configured")
+			}
 		}
 	}
 
@@ -267,6 +289,10 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 		pushDelivery = adaptToPushVersion(wrapWithPlugins(pushDelivery, ih.plugins, Plugin.WrapPushDelivery))
 	}
 
+	var userArtifacts UserArtifactsConfig
+	if h.userArtifacts != nil {
+		userArtifacts = *h.userArtifacts
+	}
 	agent, cleaners := wrapExecutor(h.agentExecutor, ih.plugins)
 	execFactory := &factory{
 		agent:           agent,
@@ -276,6 +302,7 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 		pushConfigStore: h.pushConfigStore,
 		interceptors:    h.reqContextInterceptors,
 		materializer:    materializer,
+		userArtifacts:   userArtifacts,
 		// TODO(yarolegovich): there should be a flag to specify whether workqueue implementation supports
 		// retries or not to be able to opt-out of extra GetTask RPC
 		taskRetrySupported: h.workQueue != nil,
@@ -291,15 +318,16 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 			}
 		}
 		h.execManager = taskexec.NewDistributedManager(taskexec.DistributedManagerConfig{
-			WorkQueue:              h.workQueue,
-			TaskStore:              h.taskStore,
-			QueueManager:           h.queueManager,
-			ConcurrencyConfig:      h.concurrencyConfig,
-			Factory:                execFactory,
-			ContextCodec:           &callCtxCodec{AttrCodec: h.ctxCodec},
-			PanicHandler:           h.panicHandler,
-			AgentInactivityTimeout: h.agentInactivityTimeout,
-			LiveInput:              h.liveInput,
+			WorkQueue:                     h.workQueue,
+			TaskStore:                     h.taskStore,
+			QueueManager:                  h.queueManager,
+			ConcurrencyConfig:             h.concurrencyConfig,
+			Factory:                       execFactory,
+			ContextCodec:                  &callCtxCodec{AttrCodec: h.ctxCodec},
+			PanicHandler:                  h.panicHandler,
+			AgentInactivityTimeout:        h.agentInactivityTimeout,
+			LiveInput:                     h.liveInput,
+			DisallowArtifactCollaboration: userArtifacts.DisallowCollaboration,
 		})
 	} else {
 		if h.queueManager == nil {
@@ -511,10 +539,31 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 	if req.Config != nil {
 		view = req.Config.TaskView
 	}
+	var preludeArtifacts []*a2a.TaskArtifactUpdateEvent
+	if req.Config != nil && req.Config.ReturnImmediately && taskexec.RequestTaskID(req) != "" {
+		preludeArtifacts = req.ArtifactUpdates
+	}
 	var lastEvent a2a.Event
 	for event, err := range subscription.Events(ctx) {
 		if err != nil {
 			return nil, err
+		}
+
+		if len(preludeArtifacts) > 0 {
+			switch v := event.(type) {
+			case *a2a.TaskMessageUpdateEvent:
+				lastEvent = event
+				continue
+			case *a2a.TaskArtifactUpdateEvent:
+				if taskexec.SameClientArtifactUpdate(v, preludeArtifacts[0]) {
+					preludeArtifacts = preludeArtifacts[1:]
+					lastEvent = event
+					continue
+				}
+				preludeArtifacts = nil
+			default:
+				preludeArtifacts = nil
+			}
 		}
 
 		if taskID, interrupt := shouldInterruptNonStreaming(req, event); interrupt {
@@ -544,22 +593,68 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 }
 
 func validateSendMessageRequest(req *a2a.SendMessageRequest) error {
-	switch {
-	case req == nil:
+	if req == nil {
 		return fmt.Errorf("SendMessageRequest is required: %w", a2a.ErrInvalidParams)
-	case req.Message == nil:
+	}
+	if req.Message == nil && len(req.ArtifactUpdates) == 0 {
 		return fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
-	case req.Message.ID == "":
-		return fmt.Errorf("message ID is required: %w", a2a.ErrInvalidParams)
-	case len(req.Message.Parts) == 0:
-		return fmt.Errorf("message parts is required: %w", a2a.ErrInvalidParams)
-	case req.Message.Role == "":
-		return fmt.Errorf("message role is required: %w", a2a.ErrInvalidParams)
+	}
+	var taskID a2a.TaskID
+	var contextID string
+	if req.Message != nil {
+		switch {
+		case req.Message.ID == "":
+			return fmt.Errorf("message ID is required: %w", a2a.ErrInvalidParams)
+		case len(req.Message.Parts) == 0:
+			return fmt.Errorf("message parts is required: %w", a2a.ErrInvalidParams)
+		case req.Message.Role == "":
+			return fmt.Errorf("message role is required: %w", a2a.ErrInvalidParams)
+		}
+		taskID = req.Message.TaskID
+		contextID = req.Message.ContextID
+	}
+	if len(req.ArtifactUpdates) == 0 {
+		return nil
+	}
+	if req.Message == nil {
+		if req.ArtifactUpdates[0] == nil || req.ArtifactUpdates[0].TaskID == "" {
+			return fmt.Errorf("message is required when creating a task: %w", a2a.ErrInvalidParams)
+		}
+		taskID = req.ArtifactUpdates[0].TaskID
+	}
+	for _, u := range req.ArtifactUpdates {
+		if u == nil || u.Artifact == nil {
+			return fmt.Errorf("artifact update is required: %w", a2a.ErrInvalidParams)
+		}
+		if u.Artifact.ID == "" {
+			return fmt.Errorf("artifact ID is required: %w", a2a.ErrInvalidParams)
+		}
+		if len(u.Artifact.Parts) == 0 {
+			return fmt.Errorf("artifact parts is required: %w", a2a.ErrInvalidParams)
+		}
+		for _, part := range u.Artifact.Parts {
+			if part == nil {
+				return fmt.Errorf("artifact part cannot be nil: %w", a2a.ErrInvalidParams)
+			}
+		}
+		if u.TaskID != taskID {
+			return fmt.Errorf("artifact update taskID %q does not match request taskID %q: %w", u.TaskID, taskID, a2a.ErrInvalidParams)
+		}
+		if u.ContextID != "" {
+			if contextID == "" {
+				contextID = u.ContextID
+			} else if u.ContextID != contextID {
+				return fmt.Errorf("artifact update contextID %q does not match request contextID %q: %w", u.ContextID, contextID, a2a.ErrInvalidParams)
+			}
+		}
 	}
 	return nil
 }
 
 func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.SendMessageRequest) (taskexec.Subscription, error) {
+	if req != nil && len(req.ArtifactUpdates) > 0 && h.userArtifacts == nil {
+		return nil, a2a.ErrUnsupportedOperation
+	}
 	if err := validateSendMessageRequest(req); err != nil {
 		return nil, err
 	}

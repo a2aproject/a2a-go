@@ -193,7 +193,7 @@ func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest
 			lastSeenGen:     req.Subscribe.LastSeenGeneration,
 		}, nil
 	}
-	if m.liveInput && req.Request.Message != nil && len(req.Request.Message.TaskID) > 0 {
+	if m.liveInput && RequestTaskID(req.Request) != "" {
 		return m.subscribeLiveWithInput(ctx, req.Request)
 	}
 
@@ -215,7 +215,7 @@ func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest
 }
 
 func (m *localManager) subscribeLiveWithInput(ctx context.Context, req *a2a.SendMessageRequest) (LiveSubscription, error) {
-	tid := req.Message.TaskID
+	tid := RequestTaskID(req)
 	for {
 		m.mu.Lock()
 		execution := m.executions[tid]
@@ -262,14 +262,14 @@ func (m *localManager) subscribeLiveWithInput(ctx context.Context, req *a2a.Send
 }
 
 func (m *localManager) submit(ctx context.Context, req *a2a.SendMessageRequest) error {
-	if req == nil || req.Message == nil || len(req.Message.TaskID) == 0 {
-		return fmt.Errorf("message with task ID is required: %w", a2a.ErrInvalidParams)
+	tid := RequestTaskID(req)
+	if tid == "" {
+		return fmt.Errorf("request with task ID is required: %w", a2a.ErrInvalidParams)
 	}
 	if !m.liveInput {
 		_, _, _, err := m.startExecution(ctx, req, true, false)
 		return err
 	}
-	tid := req.Message.TaskID
 	for {
 		m.mu.Lock()
 		execution := m.executions[tid]
@@ -394,15 +394,16 @@ func (m *localManager) Execute(ctx context.Context, req *a2a.SendMessageRequest)
 }
 
 func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageRequest, syncSetup, liveSub bool) (eventqueue.Reader, *taskstore.StoredTask, *localExecution, error) {
-	if syncSetup && (req == nil || req.Message == nil) {
+	if syncSetup && (req == nil || (req.Message == nil && len(req.ArtifactUpdates) == 0)) {
 		return nil, nil, nil, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
 	}
-	isNewTask := req.Message == nil || len(req.Message.TaskID) == 0
+	reqTaskID := RequestTaskID(req)
+	isNewTask := reqTaskID == ""
 	var tid a2a.TaskID
 	if isNewTask {
 		tid = a2a.NewTaskID()
 	} else {
-		tid = req.Message.TaskID
+		tid = reqTaskID
 		if err := m.waitForExiting(ctx, tid); err != nil {
 			return nil, nil, nil, err
 		}

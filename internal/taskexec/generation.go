@@ -16,10 +16,58 @@ package taskexec
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
+
+// RequestTaskID returns the task ID referenced by req (from Message or ArtifactUpdates), or empty for a new task.
+func RequestTaskID(req *a2a.SendMessageRequest) a2a.TaskID {
+	if req == nil {
+		return ""
+	}
+	if req.Message != nil {
+		return req.Message.TaskID
+	}
+	if len(req.ArtifactUpdates) > 0 && req.ArtifactUpdates[0] != nil {
+		return req.ArtifactUpdates[0].TaskID
+	}
+	return ""
+}
+
+// RequestContextID returns the first non-empty context ID referenced by req, or empty if omitted.
+func RequestContextID(req *a2a.SendMessageRequest) string {
+	if req == nil {
+		return ""
+	}
+	if req.Message != nil && req.Message.ContextID != "" {
+		return req.Message.ContextID
+	}
+	for _, u := range req.ArtifactUpdates {
+		if u != nil && u.ContextID != "" {
+			return u.ContextID
+		}
+	}
+	return ""
+}
+
+// MessageGeneration returns the timeline generation of msgID if recorded on task, and whether it was found
+// in the timeline or history.
+func MessageGeneration(task *a2a.Task, msgID string) (a2a.TaskGeneration, bool) {
+	if task == nil || msgID == "" {
+		return 0, false
+	}
+	for _, e := range task.Timeline {
+		if e != nil && e.Message != nil && e.Message.ID == msgID {
+			return e.Generation, true
+		}
+	}
+	if slices.ContainsFunc(task.History, func(m *a2a.Message) bool { return m != nil && m.ID == msgID }) {
+		return 0, true
+	}
+	return 0, false
+}
 
 // CheckGeneration validates req.Config.IfGenerationMatch against current.
 // It returns nil if IfGenerationMatch is not set or matches current.

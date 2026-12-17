@@ -193,6 +193,12 @@ func newCallObserver(reqPayload any) *callObserver {
 			o.taskIDs.observe(string(req.Message.TaskID))
 			o.contextIDs.observe(req.Message.ContextID)
 		}
+		for _, u := range req.ArtifactUpdates {
+			if u != nil {
+				o.taskIDs.observe(string(u.TaskID))
+				o.contextIDs.observe(u.ContextID)
+			}
+		}
 	case *a2a.GetTaskRequest:
 		o.taskIDs.observe(string(req.ID))
 	case *a2a.CancelTaskRequest:
