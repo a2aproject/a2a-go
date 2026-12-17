@@ -162,17 +162,56 @@ func TestClient_SendLiveMessageTransportFails(t *testing.T) {
 		},
 	}}
 
-	session, err := client.SendLiveMessage(t.Context(), a2a.NewLiveSubscribe("task"))
+	if _, err := client.SendLiveMessage(t.Context(), a2a.NewLiveSubscribe("task")); !errors.Is(err, transportErr) {
+		t.Fatalf("client.SendLiveMessage() error = %v, want %v", err, transportErr)
+	}
+}
+
+func TestClient_SendLiveMessageFirstEventMessageRejectsSend(t *testing.T) {
+	t.Parallel()
+	msg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("done"))
+	client, conn := newTestLiveClient(t, msg)
+	close(conn.events)
+
+	session, err := client.SendLiveMessage(t.Context(), a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))))
 	if err != nil {
 		t.Fatalf("client.SendLiveMessage() error = %v, want nil", err)
 	}
-	for _, err := range session.Events() {
-		if !errors.Is(err, transportErr) {
-			t.Fatalf("session.Events() error = %v, want %v", err, transportErr)
-		}
-	}
+	defer session.Close()
 	if err := session.Send(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser)}); err == nil {
 		t.Fatalf("session.Send() error = nil, want an error")
+	}
+	var got []a2a.Event
+	for event, err := range session.Events() {
+		if err != nil {
+			t.Fatalf("session.Events() error = %v, want nil", err)
+		}
+		got = append(got, event)
+	}
+	if diff := cmp.Diff([]a2a.Event{msg}, got); diff != "" {
+		t.Fatalf("session.Events() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestClient_SendLiveMessageLastSeenGenerationDoesNotWaitForFirstEvent(t *testing.T) {
+	t.Parallel()
+	conn := &testLiveConn{events: make(chan a2a.Event, 4)}
+	client := &Client{protocolVersion: a2a.Version11, transport: &testLiveTransport{
+		SendLiveMessageFn: func(ctx context.Context, _ ServiceParams, _ *a2a.StreamRequest) (LiveConn, error) {
+			conn.ctx = ctx
+			return conn, nil
+		},
+	}}
+	gen := a2a.TaskGeneration(2)
+	req := &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: "task", LastSeenGeneration: &gen}}
+
+	session, err := client.SendLiveMessage(t.Context(), req)
+	if err != nil {
+		t.Fatalf("client.SendLiveMessage() error = %v, want nil", err)
+	}
+	defer session.Close()
+	if err := session.Send(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("next"))}); err != nil {
+		t.Fatalf("session.Send() error = %v, want nil", err)
 	}
 }
 
