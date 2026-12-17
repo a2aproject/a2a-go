@@ -46,20 +46,26 @@ func FromProtoSendMessageRequest(req *a2apb.SendMessageRequest) (*a2a.SendMessag
 		return nil, err
 	}
 
-	if msg == nil {
-		return nil, fmt.Errorf("message cannot be nil")
-	}
-
 	config, err := fromProtoSendMessageConfig(req.GetConfiguration())
 	if err != nil {
 		return nil, err
 	}
 
+	artifactUpdates, err := fromProtoTaskArtifactUpdateEvents(req.GetArtifactUpdates())
+	if err != nil {
+		return nil, err
+	}
+
+	if msg == nil && len(artifactUpdates) == 0 {
+		return nil, fmt.Errorf("message or artifact updates must be provided")
+	}
+
 	params := &a2a.SendMessageRequest{
-		Tenant:   req.GetTenant(),
-		Message:  msg,
-		Config:   config,
-		Metadata: fromProtoMap(req.GetMetadata()),
+		Tenant:          req.GetTenant(),
+		Message:         msg,
+		Config:          config,
+		Metadata:        fromProtoMap(req.GetMetadata()),
+		ArtifactUpdates: artifactUpdates,
 	}
 	return params, nil
 }
@@ -397,20 +403,7 @@ func FromProtoStreamResponse(resp *a2apb.StreamResponse) (a2a.Event, error) {
 			Timestamp:  fromProtoTimestamp(p.StatusUpdate.GetTimestamp()),
 		}, nil
 	case *a2apb.StreamResponse_ArtifactUpdate:
-		artifact, err := fromProtoArtifact(p.ArtifactUpdate.GetArtifact())
-		if err != nil {
-			return nil, err
-		}
-		taskID := a2a.TaskID(p.ArtifactUpdate.GetTaskId())
-		return &a2a.TaskArtifactUpdateEvent{
-			Append:     p.ArtifactUpdate.GetAppend(),
-			Artifact:   artifact,
-			ContextID:  p.ArtifactUpdate.GetContextId(),
-			LastChunk:  p.ArtifactUpdate.GetLastChunk(),
-			TaskID:     taskID,
-			Metadata:   fromProtoMap(p.ArtifactUpdate.GetMetadata()),
-			Generation: a2a.TaskGeneration(p.ArtifactUpdate.GetGeneration()),
-		}, nil
+		return fromProtoTaskArtifactUpdateEvent(p.ArtifactUpdate)
 	case *a2apb.StreamResponse_MessageUpdate:
 		msg, err := FromProtoMessage(p.MessageUpdate.GetMessage())
 		if err != nil {
@@ -590,8 +583,43 @@ func fromProtoArtifact(pArtifact *a2apb.Artifact) (*a2a.Artifact, error) {
 		Metadata:        fromProtoMap(pArtifact.GetMetadata()),
 		StartGeneration: a2a.TaskGeneration(pArtifact.GetStartGeneration()),
 		EndGeneration:   a2a.TaskGeneration(pArtifact.GetEndGeneration()),
+		Role:            fromProtoRole(pArtifact.GetRole()),
 		UpdatedAt:       fromProtoTimestamp(pArtifact.GetUpdatedAt()),
 	}, nil
+}
+
+func fromProtoTaskArtifactUpdateEvent(pEvent *a2apb.TaskArtifactUpdateEvent) (*a2a.TaskArtifactUpdateEvent, error) {
+	if pEvent == nil {
+		return nil, nil
+	}
+	artifact, err := fromProtoArtifact(pEvent.GetArtifact())
+	if err != nil {
+		return nil, err
+	}
+	return &a2a.TaskArtifactUpdateEvent{
+		Append:     pEvent.GetAppend(),
+		Artifact:   artifact,
+		ContextID:  pEvent.GetContextId(),
+		LastChunk:  pEvent.GetLastChunk(),
+		TaskID:     a2a.TaskID(pEvent.GetTaskId()),
+		Metadata:   fromProtoMap(pEvent.GetMetadata()),
+		Generation: a2a.TaskGeneration(pEvent.GetGeneration()),
+	}, nil
+}
+
+func fromProtoTaskArtifactUpdateEvents(pEvents []*a2apb.TaskArtifactUpdateEvent) ([]*a2a.TaskArtifactUpdateEvent, error) {
+	if len(pEvents) == 0 {
+		return nil, nil
+	}
+	result := make([]*a2a.TaskArtifactUpdateEvent, len(pEvents))
+	for i, pEvent := range pEvents {
+		event, err := fromProtoTaskArtifactUpdateEvent(pEvent)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert artifact update: %w", err)
+		}
+		result[i] = event
+	}
+	return result, nil
 }
 
 func fromProtoArtifacts(pArtifacts []*a2apb.Artifact) ([]*a2a.Artifact, error) {
@@ -776,6 +804,7 @@ func fromProtoCapabilities(pCapabilities *a2apb.AgentCapabilities) (a2a.AgentCap
 		Streaming:         pCapabilities.GetStreaming(),
 		Extensions:        extensions,
 		ExtendedAgentCard: pCapabilities.GetExtendedAgentCard(),
+		UserArtifacts:     pCapabilities.GetUserArtifacts(),
 	}
 	return result, nil
 }

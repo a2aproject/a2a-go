@@ -487,6 +487,19 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 				return task
 			},
 		},
+		{
+			name: "artifact append upgrades unspecified role",
+			event: &a2a.TaskArtifactUpdateEvent{
+				TaskID: ti.TaskID, ContextID: ti.ContextID,
+				Append: true, Generation: 2,
+				Artifact: &a2a.Artifact{ID: "a", Parts: makeTextParts("y"), EndGeneration: 2, Role: a2a.RoleAgent, UpdatedAt: ts2},
+			},
+			want: func(task *a2a.Task) *a2a.Task {
+				task.Artifacts = []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x", "y"), StartGeneration: 1, EndGeneration: 2, Role: a2a.RoleAgent, UpdatedAt: ts2}}
+				task.Generation, task.UpdatedAt = 2, ts2
+				return task
+			},
+		},
 	}
 
 	for _, mode := range modes {
@@ -503,6 +516,48 @@ func TestApplyUpdate_GenerationFields(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestApplyUpdate_ArtifactRolePreserved(t *testing.T) {
+	t.Parallel()
+
+	_, ti := newTestTaskInfo()
+	base := func() *a2a.Task {
+		return &a2a.Task{
+			ID: ti.TaskID, ContextID: ti.ContextID,
+			Status:    a2a.TaskStatus{State: a2a.TaskStateWorking},
+			Artifacts: []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), Role: a2a.RoleUser}},
+		}
+	}
+
+	testCases := []struct {
+		name      string
+		append    bool
+		eventRole a2a.Role
+		wantParts a2a.ContentParts
+	}{
+		{name: "replace preserves creator role", append: false, eventRole: a2a.RoleAgent, wantParts: makeTextParts("y")},
+		{name: "replace with empty role preserves creator role", append: false, eventRole: a2a.RoleUnspecified, wantParts: makeTextParts("y")},
+		{name: "append preserves creator role", append: true, eventRole: a2a.RoleAgent, wantParts: makeTextParts("x", "y")},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := a2aevent.ApplyUpdate(base(), &a2a.TaskArtifactUpdateEvent{
+				TaskID: ti.TaskID, ContextID: ti.ContextID, Append: tc.append,
+				Artifact: &a2a.Artifact{ID: "a", Parts: makeTextParts("y"), Role: tc.eventRole},
+			})
+			if err != nil {
+				t.Fatalf("ApplyUpdate() error = %v, want nil", err)
+			}
+			want := []*a2a.Artifact{{ID: "a", Parts: tc.wantParts, Role: a2a.RoleUser}}
+			if diff := cmp.Diff(want, got.Artifacts); diff != "" {
+				t.Fatalf("ApplyUpdate() wrong artifacts (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }
 
