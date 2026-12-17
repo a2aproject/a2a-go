@@ -4129,10 +4129,10 @@ func TestRequestHandler_UserArtifacts_CapabilityAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("SendLiveMessage rejects artifact updates in PR 2", func(t *testing.T) {
+	t.Run("SendLiveMessage rejects artifact updates without WithUserArtifacts", func(t *testing.T) {
 		t.Parallel()
 		v11Ctx, _ := NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
-		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(UserArtifactsConfig{}))
+		handler := NewHandler(&mockAgentExecutor{})
 		req := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
 			Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
 			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "", "a1")},

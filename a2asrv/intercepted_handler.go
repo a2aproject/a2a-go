@@ -158,13 +158,8 @@ func (h *InterceptedHandler) SendLiveMessage(ctx context.Context, input iter.Seq
 		if firstReq.Tenant != "" {
 			ctx, callCtx = attachMethodCallContext(ctx, "SendLiveMessage", firstReq.Tenant)
 		}
-		if msg := firstReq.Request; msg != nil && msg.Message != nil {
-			ctx = h.withLoggerContext(
-				ctx,
-				slog.String("message_id", msg.Message.ID),
-				slog.String("task_id", string(msg.Message.TaskID)),
-				slog.String("context_id", msg.Message.ContextID),
-			)
+		if firstReq.Request != nil {
+			ctx = h.withSendRequestLoggerContext(ctx, firstReq.Request)
 		} else if firstReq.Subscribe != nil {
 			ctx = h.withLoggerContext(ctx, slog.String("task_id", string(firstReq.Subscribe.ID)))
 		} else {
