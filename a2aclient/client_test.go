@@ -1237,3 +1237,117 @@ func TestClient_InterceptorChangesDoNotLeakIntoRetries(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_UserArtifacts_Unsupported(t *testing.T) {
+	t.Parallel()
+	newArtifactReq := func() *a2a.SendMessageRequest {
+		return &a2a.SendMessageRequest{
+			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+				Artifact: &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("doc")}},
+			}},
+		}
+	}
+	noUserArtifactsCard := &a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true, UserArtifacts: false}}
+	userArtifactsCard := &a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true, UserArtifacts: true}}
+
+	tests := []struct {
+		name    string
+		version a2a.ProtocolVersion
+		card    *a2a.AgentCard
+	}{
+		{name: "card disables user artifacts", version: a2a.Version11, card: noUserArtifactsCard},
+		{name: "protocol version below 1.1 with card", version: a2a.Version10, card: userArtifactsCard},
+		{name: "protocol version below 1.1 without card", version: a2a.Version10, card: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transport := &testLiveTransport{
+				testTransport: testTransport{
+					SendMessageFn: func(context.Context, ServiceParams, *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+						t.Fatalf("transport.SendMessage should not be called")
+						return nil, nil
+					},
+					SendStreamingMessageFn: func(context.Context, ServiceParams, *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
+						t.Fatalf("transport.SendStreamingMessage should not be called")
+						return nil
+					},
+				},
+				SendLiveMessageFn: func(context.Context, ServiceParams, *a2a.StreamRequest) (LiveConn, error) {
+					t.Fatalf("transport.SendLiveMessage should not be called")
+					return nil, nil
+				},
+			}
+			client := &Client{transport: transport, protocolVersion: tc.version}
+			if tc.card != nil {
+				client.card.Store(tc.card)
+			}
+
+			if _, err := client.SendMessage(t.Context(), newArtifactReq()); !errors.Is(err, a2a.ErrUnsupportedOperation) {
+				t.Fatalf("client.SendMessage() error = %v, want %v", err, a2a.ErrUnsupportedOperation)
+			}
+			var streamErr error
+			for _, err := range client.SendStreamingMessage(t.Context(), newArtifactReq()) {
+				streamErr = err
+			}
+			if !errors.Is(streamErr, a2a.ErrUnsupportedOperation) {
+				t.Fatalf("client.SendStreamingMessage() error = %v, want %v", streamErr, a2a.ErrUnsupportedOperation)
+			}
+			if _, err := client.SendLiveMessage(t.Context(), &a2a.StreamRequest{Request: newArtifactReq()}); !errors.Is(err, a2a.ErrUnsupportedOperation) {
+				t.Fatalf("client.SendLiveMessage() error = %v, want %v", err, a2a.ErrUnsupportedOperation)
+			}
+		})
+	}
+}
+
+func TestClient_UserArtifacts_ClearsGeneration(t *testing.T) {
+	t.Parallel()
+	newReq := func() *a2a.SendMessageRequest {
+		return &a2a.SendMessageRequest{
+			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+				{Generation: 7, Artifact: &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("v1")}}},
+				{Generation: 0, Artifact: &a2a.Artifact{ID: "a2", Parts: a2a.ContentParts{a2a.NewTextPart("v2")}}},
+			},
+		}
+	}
+	assertCleared := func(t *testing.T, orig, got *a2a.SendMessageRequest) {
+		t.Helper()
+		if got.ArtifactUpdates[0].Generation != 0 || got.ArtifactUpdates[1].Generation != 0 {
+			t.Fatalf("outgoing generations = (%d, %d), want (0, 0)", got.ArtifactUpdates[0].Generation, got.ArtifactUpdates[1].Generation)
+		}
+		if orig.ArtifactUpdates[0].Generation != 7 {
+			t.Fatalf("caller request was mutated: Generation = %d, want 7", orig.ArtifactUpdates[0].Generation)
+		}
+	}
+
+	var gotUnary, gotStream *a2a.SendMessageRequest
+	transport := &testTransport{
+		SendMessageFn: func(_ context.Context, _ ServiceParams, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+			gotUnary = req
+			return a2a.NewMessage(a2a.MessageRoleAgent), nil
+		},
+		SendStreamingMessageFn: func(_ context.Context, _ ServiceParams, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
+			gotStream = req
+			return func(yield func(a2a.Event, error) bool) { yield(a2a.NewMessage(a2a.MessageRoleAgent), nil) }
+		},
+	}
+	client := &Client{transport: transport, protocolVersion: a2a.Version11}
+	client.card.Store(&a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true, UserArtifacts: true}})
+
+	origUnary := newReq()
+	if _, err := client.SendMessage(t.Context(), origUnary); err != nil {
+		t.Fatalf("client.SendMessage() error = %v, want nil", err)
+	}
+	assertCleared(t, origUnary, gotUnary)
+
+	origStream := newReq()
+	for _, err := range client.SendStreamingMessage(t.Context(), origStream) {
+		if err != nil {
+			t.Fatalf("client.SendStreamingMessage() error = %v, want nil", err)
+		}
+	}
+	assertCleared(t, origStream, gotStream)
+}
