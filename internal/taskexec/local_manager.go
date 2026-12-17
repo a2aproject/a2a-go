@@ -440,7 +440,7 @@ func (m *localManager) executeLiveInput(ctx context.Context, req *a2a.SendMessag
 		in.following = true
 		var initialVersion taskstore.TaskVersion
 		var initialEventsRead int
-		queue, err := deliver(ctx, execution.pipe, execution.result.done, in, func() (eventqueue.Reader, error) {
+		queue, err := deliver(ctx, m.store, execution.pipe, execution.result.done, in, func() (eventqueue.Reader, error) {
 			initialVersion = execution.lastBroadcastVersion
 			initialEventsRead = execution.broadcastEvents
 			return m.queueManager.CreateReader(in.Ctx, tid)
@@ -515,7 +515,13 @@ var errRecorded = errors.New("the request was recorded before")
 // deliver offers an input to a running execution. When the input is recorded, before its event is broadcast,
 // subscribe creates a reader of the execution's events, which is returned. It returns errRecorded for an input
 // recorded before or without a reader, and a nil reader and error if the execution ended before the input was handled.
-func deliver(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, in *Input, subscribe func() (eventqueue.Reader, error)) (eventqueue.Reader, error) {
+func deliver(ctx context.Context, store taskstore.Store, pipe *eventpipe.Local, ended <-chan struct{}, in *Input, subscribe func() (eventqueue.Reader, error)) (eventqueue.Reader, error) {
+	if store != nil {
+		// Authorize: only callers with access to the task can send input to its execution.
+		if _, err := taskstore.GetView(ctx, store, in.Request.Message.TaskID, a2a.TaskViewSummary); err != nil {
+			return nil, fmt.Errorf("task loading failed: %w", err)
+		}
+	}
 	in.subscribe = subscribe
 	accepted, err := sendInput(ctx, pipe, ended, in)
 	if accepted && in.reader != nil {
