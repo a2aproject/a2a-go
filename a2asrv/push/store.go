@@ -22,7 +22,6 @@ import (
 	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/google/uuid"
 )
 
@@ -73,7 +72,7 @@ func (s *InMemoryPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, c
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	toSave, err := utils.DeepCopy(config)
+	toSave, err := config.Clone()
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +92,7 @@ func (s *InMemoryPushConfigStore) Save(ctx context.Context, taskID a2a.TaskID, c
 	}
 	configs[toSave.ID] = toSave
 
-	savedCopy, err := utils.DeepCopy(toSave)
+	savedCopy, err := toSave.Clone()
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +107,7 @@ func (s *InMemoryPushConfigStore) Get(ctx context.Context, taskID a2a.TaskID, co
 
 	if configs, ok := s.configs[taskID]; ok {
 		if config, ok := configs[configID]; ok {
-			return utils.DeepCopy(config)
+			return config.Clone()
 		}
 	}
 
@@ -127,7 +126,7 @@ func (s *InMemoryPushConfigStore) List(ctx context.Context, taskID a2a.TaskID) (
 
 	result := make([]*a2a.PushConfig, 0, len(configs))
 	for _, config := range configs {
-		cp, err := utils.DeepCopy(config)
+		cp, err := config.Clone()
 		if err != nil {
 			return nil, err
 		}

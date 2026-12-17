@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/internal/utils"
 )
 
 type storedTask struct {
@@ -89,7 +88,7 @@ func (s *InMemory) Create(ctx context.Context, task *a2a.Task) (TaskVersion, err
 		return TaskVersionMissing, fmt.Errorf("taskstore auth failed: %w", err)
 	}
 
-	taskCopy, err := utils.DeepCopy(task)
+	taskCopy, err := task.Clone()
 	if err != nil {
 		return TaskVersionMissing, err
 	}
@@ -121,7 +120,7 @@ func (s *InMemory) Update(ctx context.Context, req *UpdateRequest) (TaskVersion,
 		return TaskVersionMissing, fmt.Errorf("taskstore auth failed: %w", err)
 	}
 
-	taskCopy, err := utils.DeepCopy(req.Task)
+	taskCopy, err := req.Task.Clone()
 	if err != nil {
 		return TaskVersionMissing, err
 	}
@@ -171,7 +170,7 @@ func (s *InMemory) Get(ctx context.Context, taskID a2a.TaskID) (*StoredTask, err
 		return nil, a2a.ErrTaskNotFound
 	}
 
-	task, err := utils.DeepCopy(storedTask.task)
+	task, err := storedTask.task.Clone()
 	if err != nil {
 		return nil, fmt.Errorf("task copy failed: %w", err)
 	}
@@ -289,7 +288,7 @@ func toListTasksResult(tasks []*storedTask, req *a2a.ListTasksRequest) ([]*a2a.T
 	var result []*a2a.Task
 	const defaultMaxHistoryLength = 100
 	for _, storedTask := range tasks {
-		taskCopy, err := utils.DeepCopy(storedTask.task)
+		taskCopy, err := storedTask.task.Clone()
 		if err != nil {
 			return nil, err
 		}
