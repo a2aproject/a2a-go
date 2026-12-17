@@ -108,6 +108,18 @@ func taskAppliedRequest(stored *taskstore.StoredTask, req appliedRequest, fromVe
 	return false
 }
 
+// CountRecordedArtifacts returns how many leading artifact updates following baseGen have already been recorded on task.
+func CountRecordedArtifacts(task *a2a.Task, baseGen a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
+	applied := 0
+	for i, u := range updates {
+		if !ArtifactRecordedAt(task, baseGen+1+a2a.TaskGeneration(i), u) {
+			break
+		}
+		applied++
+	}
+	return applied
+}
+
 type generationGuard struct {
 	store           taskstore.Store
 	tid             a2a.TaskID

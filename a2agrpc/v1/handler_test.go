@@ -1377,6 +1377,16 @@ var invalidLiveRequests = []struct {
 		wantStreamErr: "error INVALID_ARGUMENT m2",
 		wantCallErr:   a2a.ErrInvalidParams,
 	},
+	{
+		name: "malformed artifact request",
+		req: &a2apb.StreamRequest{Payload: &a2apb.StreamRequest_Request{Request: &a2apb.SendMessageRequest{
+			ArtifactUpdates: []*a2apb.TaskArtifactUpdateEvent{{
+				Artifact: &a2apb.Artifact{ArtifactId: "art-bad", Parts: []*a2apb.Part{{}}},
+			}},
+		}}},
+		wantStreamErr: "error INVALID_ARGUMENT art-bad",
+		wantCallErr:   a2a.ErrInvalidParams,
+	},
 }
 
 func TestGrpcHandler_SendLiveMessage(t *testing.T) {

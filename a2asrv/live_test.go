@@ -209,6 +209,8 @@ func describeLiveEvent(event a2a.Event) string {
 		return "status " + string(v.Status.State)
 	case *a2a.TaskMessageUpdateEvent:
 		return "message " + v.Message.Parts[0].Text()
+	case *a2a.TaskArtifactUpdateEvent:
+		return "artifact " + string(v.Artifact.ID) + " " + v.Artifact.Parts[0].Text()
 	case *a2a.StreamError:
 		return "error " + a2a.ErrorReason(v.Err)
 	case *a2a.Message:
@@ -1437,6 +1439,371 @@ func TestSendLiveMessage_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
 			if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, sse.ContentEventStream) {
 				t.Fatalf("Content-Type = %q, want prefix %q", got, sse.ContentEventStream)
 			}
+		})
+	}
+}
+
+func liveArtifactUpdate(tid a2a.TaskID, id a2a.ArtifactID, text string, appendChunk bool) *a2a.TaskArtifactUpdateEvent {
+	return &a2a.TaskArtifactUpdateEvent{
+		TaskID:   tid,
+		Append:   appendChunk,
+		Artifact: &a2a.Artifact{ID: id, Parts: a2a.ContentParts{a2a.NewTextPart(text)}},
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_UserArtifacts(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var seen []*ExecutorContext
+			agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					mu.Lock()
+					seen = append(seen, execCtx)
+					mu.Unlock()
+					if execCtx.StoredTask == nil && !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+						return
+					}
+					state := a2a.TaskStateInputRequired
+					if execCtx.Message != nil && execCtx.Message.Parts[0].Text() == "done" {
+						state = a2a.TaskStateCompleted
+					}
+					yield(a2a.NewStatusUpdateEvent(execCtx, state, nil), nil)
+				}
+			}}
+			store := testutil.NewTestTaskStore()
+			handler := newLiveHandler(t, agent, cluster, store, WithUserArtifacts(nil))
+
+			openReq := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("start")),
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "a1", "v1", false)},
+			}}
+			stream := openLiveStream(t, handler, openReq)
+			task := stream.opening(a2a.TaskStateInputRequired).(*a2a.Task)
+			if len(task.Artifacts) != 1 || task.Artifacts[0].ID != "a1" || task.Artifacts[0].Role != a2a.RoleUser {
+				t.Fatalf("opening task artifacts = %+v, want [a1 ROLE_USER]", task.Artifacts)
+			}
+
+			stream.requests <- &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "a1", "-v2", true)},
+			}}
+			if diff := cmp.Diff([]string{"artifact a1 -v2", "status TASK_STATE_INPUT_REQUIRED"}, stream.read(2)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+
+			stream.requests <- &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("done")),
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "a2", "final", false)},
+			}}
+			close(stream.requests)
+			if diff := cmp.Diff([]string{"message done", "artifact a2 final", "status TASK_STATE_COMPLETED"}, stream.read(3)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			stream.end()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) != 3 {
+				t.Fatalf("agent executions = %d, want 3", len(seen))
+			}
+			if seen[1].Message != nil {
+				t.Fatalf("seen[1].Message = %v, want nil", seen[1].Message)
+			}
+			if len(seen[1].ArtifactUpdates) != 1 || seen[1].ArtifactUpdates[0].Artifact.Role != a2a.RoleUser || seen[1].ArtifactUpdates[0].Generation == 0 {
+				t.Fatalf("seen[1].ArtifactUpdates = %+v, want stamped ROLE_USER update", seen[1].ArtifactUpdates)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_UserArtifacts_OpenExistingArtifactOnly(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			task := &a2a.Task{
+				ID:         a2a.NewTaskID(),
+				ContextID:  a2a.NewContextID(),
+				Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
+				Generation: 2,
+			}
+			store := testutil.NewTestTaskStore().WithTasks(t, task)
+			agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			}}
+			handler := newLiveHandler(t, agent, cluster, store, WithUserArtifacts(nil))
+			stream := openLiveStream(t, handler, &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate(task.ID, "a1", "doc", false)},
+			}})
+			opened := stream.opening(a2a.TaskStateCompleted).(*a2a.Task)
+			stream.end()
+			if len(opened.Artifacts) != 1 || opened.Artifacts[0].ID != "a1" || opened.Artifacts[0].Role != a2a.RoleUser {
+				t.Fatalf("opened task artifacts = %+v, want [a1 ROLE_USER]", opened.Artifacts)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_UserArtifacts_LiveInput(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []liveCluster{noCluster, inProcessCluster, pullCluster, pushCluster} {
+		t.Run(string(cluster), func(t *testing.T) {
+			t.Parallel()
+			var mu sync.Mutex
+			var gotInputs []*ClientInput
+			agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					if execCtx.StoredTask == nil && !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+						return
+					}
+					if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+						return
+					}
+					for in := range execCtx.Inputs.All(ctx) {
+						mu.Lock()
+						gotInputs = append(gotInputs, in)
+						count := len(gotInputs)
+						mu.Unlock()
+						if count == 2 {
+							yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+							return
+						}
+					}
+				}
+			}}
+			store := testutil.NewTestTaskStore()
+			handler := newLiveInputHandler(t, agent, cluster, store, WithUserArtifacts(nil))
+
+			stream := openLiveStream(t, handler, liveRequest(nil, "start"))
+			stream.opening(a2a.TaskStateWorking)
+
+			stream.requests <- &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "a1", "chunk1", false)},
+			}}
+			if diff := cmp.Diff([]string{"artifact a1 chunk1"}, stream.read(1)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+
+			stream.requests <- &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("finish")),
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+					liveArtifactUpdate("", "a1", "chunk2", true),
+					liveArtifactUpdate("", "a2", "other", false),
+				},
+			}}
+			close(stream.requests)
+			want := []string{"message finish", "artifact a1 chunk2", "artifact a2 other", "status TASK_STATE_COMPLETED"}
+			if diff := cmp.Diff(want, stream.read(4)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			stream.end()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(gotInputs) != 2 {
+				t.Fatalf("inputs count = %d, want 2", len(gotInputs))
+			}
+			if gotInputs[0].Message != nil || len(gotInputs[0].ArtifactUpdates) != 1 {
+				t.Fatalf("gotInputs[0] = %+v, want nil Message and 1 artifact", gotInputs[0])
+			}
+			if gotInputs[0].ArtifactUpdates[0].Artifact.Role != a2a.RoleUser || gotInputs[0].Generation != gotInputs[0].ArtifactUpdates[0].Generation {
+				t.Fatalf("gotInputs[0] role/gen = (%v, %d), want (ROLE_USER, %d)", gotInputs[0].ArtifactUpdates[0].Artifact.Role, gotInputs[0].Generation, gotInputs[0].ArtifactUpdates[0].Generation)
+			}
+			if gotInputs[1].Message == nil || len(gotInputs[1].ArtifactUpdates) != 2 {
+				t.Fatalf("gotInputs[1] = %+v, want Message and 2 artifacts", gotInputs[1])
+			}
+			if gotInputs[1].Generation != gotInputs[1].ArtifactUpdates[1].Generation {
+				t.Fatalf("gotInputs[1].Generation = %d, want %d", gotInputs[1].Generation, gotInputs[1].ArtifactUpdates[1].Generation)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_UserArtifacts_UnreadInput(t *testing.T) {
+	t.Parallel()
+	for _, cluster := range []liveCluster{noCluster, inProcessCluster} {
+		t.Run(string(cluster), func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			var mu sync.Mutex
+			var calls []*ExecutorContext
+			agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					mu.Lock()
+					calls = append(calls, execCtx)
+					callNum := len(calls)
+					mu.Unlock()
+					if callNum == 1 {
+						if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+							return
+						}
+						if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+							return
+						}
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return
+						}
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil)
+						return
+					}
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			}}
+			store := testutil.NewTestTaskStore()
+			handler := newLiveInputHandler(t, agent, cluster, store, WithUserArtifacts(nil))
+
+			stream := openLiveStream(t, handler, liveRequest(nil, "start"))
+			task := stream.opening(a2a.TaskStateWorking).(*a2a.Task)
+			curGen := a2a.TaskGeneration(2)
+
+			stream.requests <- &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "a1", "unread", false)},
+				Config:          &a2a.SendMessageConfig{IfGenerationMatch: new(curGen)},
+			}}
+			close(stream.requests)
+			if diff := cmp.Diff([]string{"artifact a1 unread"}, stream.read(1)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			close(release)
+			if diff := cmp.Diff([]string{"status TASK_STATE_INPUT_REQUIRED", "status TASK_STATE_COMPLETED"}, stream.read(2)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			stream.end()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != 2 {
+				t.Fatalf("agent calls = %d, want 2", len(calls))
+			}
+			if calls[1].Message != nil {
+				t.Fatalf("calls[1].Message = %v, want nil", calls[1].Message)
+			}
+			if len(calls[1].ArtifactUpdates) != 1 || calls[1].ArtifactUpdates[0].Artifact.ID != "a1" || calls[1].ArtifactUpdates[0].Generation != 3 {
+				t.Fatalf("calls[1].ArtifactUpdates = %+v, want [a1 gen=3]", calls[1].ArtifactUpdates)
+			}
+			stored, err := store.Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatalf("store.Get() error = %v, want nil", err)
+			}
+			// 1:submitted, 2:working, 3:artifact, 4:input-required, 5:completed (no double recording)
+			if stored.Task.Generation != 5 {
+				t.Fatalf("task.Generation = %d, want 5", stored.Task.Generation)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_UserArtifacts_StreamErrors(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		opts      []RequestHandlerOption
+		req       *a2a.StreamRequest
+		wantErr   error
+		wantRefID string
+	}{
+		{
+			name: "user artifacts disabled",
+			req: &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "art-1", "x", false)},
+			}},
+			wantErr:   a2a.ErrUnsupportedOperation,
+			wantRefID: "art-1",
+		},
+		{
+			name: "disallow collaboration on agent artifact",
+			opts: []RequestHandlerOption{WithUserArtifacts(&UserArtifactsConfig{DisallowCollaboration: true})},
+			req: &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "agent-art", "edit", false)},
+			}},
+			wantErr:   a2a.ErrInvalidParams,
+			wantRefID: "agent-art",
+		},
+		{
+			name: "append to missing artifact",
+			opts: []RequestHandlerOption{WithUserArtifacts(nil)},
+			req: &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("", "missing-art", "chunk", true)},
+			}},
+			wantErr:   a2a.ErrInvalidParams,
+			wantRefID: "missing-art",
+		},
+		{
+			name: "wrong task ID on artifact update",
+			opts: []RequestHandlerOption{WithUserArtifacts(nil)},
+			req: &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+				ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{liveArtifactUpdate("other-task", "art-2", "x", false)},
+			}},
+			wantErr:   a2a.ErrInvalidParams,
+			wantRefID: "art-2",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					if execCtx.StoredTask == nil {
+						if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+							return
+						}
+						art := a2a.NewArtifactUpdateEvent(execCtx, "agent-art", a2a.NewTextPart("from-agent"))
+						art.Append = false
+						if !yield(art, nil) {
+							return
+						}
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil)
+						return
+					}
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			}}
+			store := testutil.NewTestTaskStore()
+			handler := newLiveHandler(t, agent, false, store, tc.opts...)
+			stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+			task := stream.opening(a2a.TaskStateInputRequired).(*a2a.Task)
+			before, err := store.Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatalf("store.Get() error = %v, want nil", err)
+			}
+
+			stream.requests <- tc.req
+			ev, err, ok := stream.next()
+			if err != nil || !ok {
+				t.Fatalf("SendLiveMessage() = (%v, %v, %v), want StreamError", ev, err, ok)
+			}
+			streamErr, ok := ev.(*a2a.StreamError)
+			if !ok {
+				t.Fatalf("event = %T, want *a2a.StreamError", ev)
+			}
+			if !errors.Is(streamErr.Err, tc.wantErr) {
+				t.Fatalf("StreamError.Err = %v, want %v", streamErr.Err, tc.wantErr)
+			}
+			if streamErr.ReferenceID != tc.wantRefID {
+				t.Fatalf("StreamError.ReferenceID = %q, want %q", streamErr.ReferenceID, tc.wantRefID)
+			}
+
+			after, err := store.Get(t.Context(), task.ID)
+			if err != nil {
+				t.Fatalf("store.Get() error = %v, want nil", err)
+			}
+			if after.Task.Generation != before.Task.Generation {
+				t.Fatalf("task.Generation mutated on StreamError: got %d, want %d", after.Task.Generation, before.Task.Generation)
+			}
+
+			stream.requests <- liveRequest(task, "done")
+			close(stream.requests)
+			if diff := cmp.Diff([]string{"message done", "status TASK_STATE_COMPLETED"}, stream.read(2)); diff != "" {
+				t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+			}
+			stream.end()
 		})
 	}
 }
