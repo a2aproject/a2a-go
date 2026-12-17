@@ -221,20 +221,16 @@ func (m *localManager) subscribeLiveWithInput(ctx context.Context, req *a2a.Send
 		execution := m.executions[tid]
 		m.mu.Unlock()
 		if execution != nil {
-			reader, err := m.acquireLiveSub(ctx, tid)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create a queue reader: %w", err)
-			}
 			delivered, err := m.offerToExecution(ctx, execution, req)
 			if err != nil {
-				safeCloseReader(ctx, reader)
-				m.releaseLiveSub(ctx, tid)
 				return nil, err
 			}
 			if !delivered {
-				safeCloseReader(ctx, reader)
-				m.releaseLiveSub(ctx, tid)
 				continue
+			}
+			reader, err := m.acquireLiveSub(ctx, tid)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create a queue reader: %w", err)
 			}
 			storedTask, err := m.store.Get(ctx, tid)
 			if err != nil {

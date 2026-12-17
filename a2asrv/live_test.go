@@ -887,6 +887,64 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 		first.end()
 	})
 
+	t.Run("opening a stream with live input does not deadlock on a full event queue", func(t *testing.T) {
+		t.Parallel()
+		task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+		burst, flooded := make(chan struct{}), make(chan struct{})
+		agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+			return func(yield func(a2a.Event, error) bool) {
+				<-burst
+				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil)
+				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil)
+				for range execCtx.Inputs.All(ctx) {
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+					return
+				}
+			}
+		}}
+		store := testutil.NewTestTaskStore().WithTasks(t, task)
+		var updates atomic.Int32
+		store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+			v, err := store.InMemory.Update(ctx, req)
+			if _, ok := req.Event.(*a2a.TaskStatusUpdateEvent); ok && updates.Add(1) == 2 {
+				close(flooded)
+			}
+			return v, err
+		}
+		var arm atomic.Bool
+		var once sync.Once
+		store.GetFunc = func(ctx context.Context, tid a2a.TaskID) (*taskstore.StoredTask, error) {
+			if arm.Load() {
+				once.Do(func() {
+					close(burst)
+					select {
+					case <-flooded:
+					case <-ctx.Done():
+					}
+				})
+			}
+			return store.InMemory.Get(ctx, tid)
+		}
+		handler := newLiveHandler(t, agent, false, store, WithLiveInput(), WithEventQueueManager(eventqueue.NewInMemoryManager(eventqueue.WithQueueBufferSize(1))))
+		first := openLiveStream(t, handler, liveRequest(task, "a"))
+		first.read(1)
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			for _, _, ok := first.next(); ok; _, _, ok = first.next() {
+			}
+		}()
+
+		arm.Store(true)
+		second := openLiveStream(t, handler, liveRequest(task, "b"))
+		for _, err, ok := second.next(); ok; _, err, ok = second.next() {
+			if err != nil {
+				t.Fatalf("SendLiveMessage() error = %v, want nil", err)
+			}
+		}
+		<-drained
+	})
+
 	t.Run("a message sent again is accepted without being recorded or delivered again", func(t *testing.T) {
 		t.Parallel()
 		handler := newLiveHandler(t, newInputAgent(nil), false, testutil.NewTestTaskStore(), WithLiveInput())
