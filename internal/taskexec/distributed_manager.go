@@ -92,7 +92,7 @@ func (m *distributedManager) Resubscribe(ctx context.Context, req *a2a.Subscribe
 }
 
 func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRequest) (Subscription, error) {
-	taskID, queue, fromVersion, isNewTask, _, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeExecute, true)
+	taskID, queue, fromVersion, isNewTask, _, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeExecute, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +135,7 @@ func (m *distributedManager) SubscribeLive(ctx context.Context, req *a2a.StreamR
 		return m.subscribeLiveWithInput(ctx, sendReq)
 	}
 
-	taskID, queue, fromVersion, isNewTask, _, err := m.enqueueExecute(ctx, sendReq, workqueue.PayloadTypeExecute, true)
+	taskID, queue, fromVersion, isNewTask, _, err := m.enqueueExecute(ctx, sendReq, workqueue.PayloadTypeExecute, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +154,11 @@ func (m *distributedManager) SubscribeLive(ctx context.Context, req *a2a.StreamR
 func (m *distributedManager) subscribeLiveWithInput(ctx context.Context, req *a2a.SendMessageRequest) (LiveSubscription, error) {
 	tid := req.Message.TaskID
 	for attempt := 1; ; attempt++ {
+		// Authorize: only callers with access to the task can send input to its execution.
+		summary, err := taskstore.GetView(ctx, m.taskStore, tid, a2a.TaskViewSummary)
+		if err != nil {
+			return nil, fmt.Errorf("task loading failed: %w", err)
+		}
 		if execution := m.workHandler.runningExecution(tid); execution != nil {
 			queue, err := m.queueManager.CreateReader(ctx, tid)
 			if err != nil {
@@ -178,7 +183,7 @@ func (m *distributedManager) subscribeLiveWithInput(ctx context.Context, req *a2
 			return &remoteLiveSubscription{manager: m, remoteSubscription: sub}, nil
 		}
 
-		taskID, queue, fromVersion, _, recorded, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeInput, true)
+		taskID, queue, fromVersion, _, recorded, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeInput, true, summary)
 		if err != nil {
 			if attempt >= leaseAttempts || !errors.Is(err, workqueue.ErrLeaseAlreadyTaken) {
 				return nil, err
@@ -215,11 +220,16 @@ func (m *distributedManager) submit(ctx context.Context, req *a2a.SendMessageReq
 		return fmt.Errorf("message with task ID is required: %w", a2a.ErrInvalidParams)
 	}
 	if !m.workHandler.liveInput {
-		_, _, _, _, _, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeExecute, false)
+		_, _, _, _, _, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeExecute, false, nil)
 		return err
 	}
 	tid := req.Message.TaskID
 	for attempt := 1; ; attempt++ {
+		// Authorize: only callers with access to the task can send input to its execution.
+		summary, err := taskstore.GetView(ctx, m.taskStore, tid, a2a.TaskViewSummary)
+		if err != nil {
+			return fmt.Errorf("task loading failed: %w", err)
+		}
 		if execution := m.workHandler.runningExecution(tid); execution != nil {
 			delivered, err := offerInput(ctx, execution.pipe, execution.ended, req)
 			if err != nil {
@@ -230,7 +240,7 @@ func (m *distributedManager) submit(ctx context.Context, req *a2a.SendMessageReq
 			}
 			continue
 		}
-		_, _, _, _, _, err := m.enqueueExecute(ctx, req, workqueue.PayloadTypeInput, false)
+		_, _, _, _, _, err = m.enqueueExecute(ctx, req, workqueue.PayloadTypeInput, false, summary)
 		if attempt >= leaseAttempts || !errors.Is(err, workqueue.ErrLeaseAlreadyTaken) {
 			return err
 		}
@@ -242,7 +252,7 @@ func (m *distributedManager) submit(ctx context.Context, req *a2a.SendMessageReq
 	}
 }
 
-func (m *distributedManager) enqueueExecute(ctx context.Context, req *a2a.SendMessageRequest, payloadType workqueue.PayloadType, subscribe bool) (a2a.TaskID, eventqueue.Reader, taskstore.TaskVersion, bool, bool, error) {
+func (m *distributedManager) enqueueExecute(ctx context.Context, req *a2a.SendMessageRequest, payloadType workqueue.PayloadType, subscribe bool, preloaded *taskstore.StoredTask) (a2a.TaskID, eventqueue.Reader, taskstore.TaskVersion, bool, bool, error) {
 	if req == nil || req.Message == nil {
 		return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("message is required: %w", a2a.ErrInvalidParams)
 	}
@@ -258,13 +268,13 @@ func (m *distributedManager) enqueueExecute(ctx context.Context, req *a2a.SendMe
 	msg := req.Message
 	var fromVersion taskstore.TaskVersion
 	if !isNewTask {
-		view := a2a.TaskViewSummary
-		if payloadType == workqueue.PayloadTypeInput {
-			view = a2a.TaskViewFull
-		}
-		taskStoreTask, err := taskstore.GetView(ctx, m.taskStore, msg.TaskID, view)
-		if err != nil {
-			return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("task loading failed: %w", err)
+		taskStoreTask := preloaded
+		if taskStoreTask == nil {
+			var err error
+			taskStoreTask, err = taskstore.GetView(ctx, m.taskStore, msg.TaskID, a2a.TaskViewSummary)
+			if err != nil {
+				return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("task loading failed: %w", err)
+			}
 		}
 		storedTask := taskStoreTask.Task
 		if storedTask == nil {
@@ -275,15 +285,29 @@ func (m *distributedManager) enqueueExecute(ctx context.Context, req *a2a.SendMe
 			return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("message contextID different from task contextID: %w", a2a.ErrInvalidParams)
 		}
 
-		if payloadType == workqueue.PayloadTypeInput && MessageRecorded(storedTask, msg.ID) {
-			var queue eventqueue.Reader
-			if subscribe {
-				queue, err = m.queueManager.CreateReader(ctx, msg.TaskID)
+		if payloadType == workqueue.PayloadTypeInput {
+			if _, ok := m.taskStore.(taskstore.ViewGetter); ok {
+				var err error
+				taskStoreTask, err = m.taskStore.Get(ctx, msg.TaskID)
 				if err != nil {
-					return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("failed to subscribe to execution events: %w", err)
+					return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("task loading failed: %w", err)
+				}
+				storedTask = taskStoreTask.Task
+				if storedTask == nil {
+					return "", nil, taskstore.TaskVersionMissing, false, false, a2a.ErrTaskNotFound
 				}
 			}
-			return msg.TaskID, queue, taskStoreTask.Version, false, true, nil
+			if MessageRecorded(storedTask, msg.ID) {
+				var queue eventqueue.Reader
+				if subscribe {
+					var err error
+					queue, err = m.queueManager.CreateReader(ctx, msg.TaskID)
+					if err != nil {
+						return "", nil, taskstore.TaskVersionMissing, false, false, fmt.Errorf("failed to subscribe to execution events: %w", err)
+					}
+				}
+				return msg.TaskID, queue, taskStoreTask.Version, false, true, nil
+			}
 		}
 
 		if err := CheckGeneration(msg.TaskID, req, storedTask.Generation); err != nil {
