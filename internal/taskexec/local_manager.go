@@ -225,7 +225,7 @@ func (m *localManager) subscribeLiveWithInput(ctx context.Context, req *a2a.Send
 			if err != nil {
 				return nil, fmt.Errorf("failed to create a queue reader: %w", err)
 			}
-			delivered, err := offerToExecution(ctx, execution, req)
+			delivered, err := m.offerToExecution(ctx, execution, req)
 			if err != nil {
 				safeCloseReader(ctx, reader)
 				m.releaseLiveSub(ctx, tid)
@@ -279,7 +279,7 @@ func (m *localManager) submit(ctx context.Context, req *a2a.SendMessageRequest) 
 		execution := m.executions[tid]
 		m.mu.Unlock()
 		if execution != nil {
-			delivered, err := offerToExecution(ctx, execution, req)
+			delivered, err := m.offerToExecution(ctx, execution, req)
 			if err != nil {
 				return err
 			}
@@ -298,7 +298,11 @@ func (m *localManager) submit(ctx context.Context, req *a2a.SendMessageRequest) 
 
 // offerToExecution writes req to the event pipe of a running execution and waits until it is processed
 // or the execution ends. It returns false if the execution ended before processing the input.
-func offerToExecution(ctx context.Context, execution *localExecution, req *a2a.SendMessageRequest) (bool, error) {
+func (m *localManager) offerToExecution(ctx context.Context, execution *localExecution, req *a2a.SendMessageRequest) (bool, error) {
+	// Authorize: only callers with access to the task can send input to its execution.
+	if _, err := taskstore.GetView(ctx, m.store, execution.tid, a2a.TaskViewSummary); err != nil {
+		return false, fmt.Errorf("task loading failed: %w", err)
+	}
 	in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
 	if err := execution.pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
 		return false, ctx.Err()

@@ -592,7 +592,7 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 // processInput records a client input sent while the agent works and queues it in the inbox of the execution.
 // A rejection is reported only to the sender of the input.
 func (p *processor) processInput(ctx context.Context, in *taskexec.Input) (*taskexec.ProcessorResult, error) {
-	recorded, version, err := p.recordInput(ctx, in)
+	recorded, version, err := p.recordInput(in)
 	if err != nil {
 		in.Reject(err)
 		return &taskexec.ProcessorResult{}, nil
@@ -603,7 +603,7 @@ func (p *processor) processInput(ctx context.Context, in *taskexec.Input) (*task
 	}
 	in.Accept()
 	// Like a follow-up message, the event is not sent in the legacy mode.
-	if recorded == nil || taskupdate.LegacyMessageUpdate(ctx) {
+	if recorded == nil || taskupdate.LegacyMessageUpdate(in.Ctx) {
 		return &taskexec.ProcessorResult{}, nil
 	}
 	if err := p.sendPushNotifications(ctx, recorded); err != nil {
@@ -614,8 +614,8 @@ func (p *processor) processInput(ctx context.Context, in *taskexec.Input) (*task
 
 // recordInput returns a nil event if the message was already recorded, for example when a client sends it again after
 // reconnecting. The agent has it already or gets it with unread input, so it is accepted without being queued.
-func (p *processor) recordInput(ctx context.Context, in *taskexec.Input) (a2a.Event, taskstore.TaskVersion, error) {
-	current, err := p.loadResult(ctx)
+func (p *processor) recordInput(in *taskexec.Input) (a2a.Event, taskstore.TaskVersion, error) {
+	current, err := p.loadResult(in.Ctx)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load a task: %w", err)
 	}
@@ -629,7 +629,7 @@ func (p *processor) recordInput(ctx context.Context, in *taskexec.Input) (a2a.Ev
 	if err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request); err != nil {
 		return nil, taskstore.TaskVersionMissing, err
 	}
-	return p.updateManager.AppendMessage(ctx, in.Request.Message)
+	return p.updateManager.AppendMessage(in.Ctx, in.Request.Message)
 }
 
 // ProcessError implements taskexec.ProcessError interface method.
