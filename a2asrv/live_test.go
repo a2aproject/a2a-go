@@ -909,8 +909,11 @@ func testLiveInput(t *testing.T, cluster liveCluster) {
 		event := stream.opening(a2a.TaskStateWorking)
 
 		stream.requests <- req
+		if diff := cmp.Diff([]string{"message a"}, stream.read(1)); diff != "" {
+			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+		}
 		stream.requests <- liveRequest(nil, "b")
-		if diff := cmp.Diff([]string{"message a", "message b"}, stream.read(2)); diff != "" {
+		if diff := cmp.Diff([]string{"message b"}, stream.read(1)); diff != "" {
 			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
 		}
 		close(release)
@@ -948,12 +951,30 @@ func testLiveInput(t *testing.T, cluster liveCluster) {
 				}
 			}
 		}}
-		handler := newLiveInputHandler(t, agent, cluster, testutil.NewTestTaskStore().WithTasks(t, task))
+		store := testutil.NewTestTaskStore().WithTasks(t, task)
+		recordedFirst := make(chan struct{}, 1)
+		store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+			v, err := store.InMemory.Update(ctx, req)
+			if event, ok := req.Event.(*a2a.TaskMessageUpdateEvent); ok && event.Message.Parts[0].Text() == "1" {
+				select {
+				case recordedFirst <- struct{}{}:
+				default:
+				}
+			}
+			return v, err
+		}
+		handler := newLiveInputHandler(t, agent, cluster, store)
 		stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
 		stream.read(1)
 
 		stream.requests <- liveRequest(task, "1")
-		stream.requests <- liveRequest(task, "2")
+		go func() {
+			select {
+			case <-recordedFirst:
+				stream.requests <- liveRequest(task, "2")
+			case <-t.Context().Done():
+			}
+		}()
 		want := []string{"message 1", "message 2", "status TASK_STATE_COMPLETED"}
 		if diff := cmp.Diff(want, stream.read(3)); diff != "" {
 			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
