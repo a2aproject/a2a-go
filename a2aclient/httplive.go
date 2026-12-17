@@ -15,7 +15,6 @@
 package a2aclient
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +22,7 @@ import (
 	"sync/atomic"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/live"
 )
 
 // liveCall opens a streaming call with a single live request.
@@ -73,8 +73,14 @@ func requestTaskID(req *a2a.StreamRequest) a2a.TaskID {
 	if req.Subscribe != nil {
 		return req.Subscribe.ID
 	}
-	if req.Request != nil && req.Request.Message != nil {
+	if req.Request == nil {
+		return ""
+	}
+	if req.Request.Message != nil {
 		return req.Request.Message.TaskID
+	}
+	if len(req.Request.ArtifactUpdates) > 0 && req.Request.ArtifactUpdates[0] != nil {
+		return req.Request.ArtifactUpdates[0].TaskID
 	}
 	return ""
 }
@@ -90,12 +96,16 @@ func (c *httpLiveConn) Send(ctx context.Context, params ServiceParams, req *a2a.
 		return fmt.Errorf("stream is not bound to a task: %w", a2a.ErrInvalidParams)
 	}
 	taskID := *tidPtr
-	if req.Request == nil || req.Request.Message == nil || cmp.Or(req.Request.Message.TaskID, taskID) != taskID {
-		return fmt.Errorf("a later request must be a message for the task %q of the stream: %w", taskID, a2a.ErrInvalidParams)
+	if req == nil || req.Request == nil || (req.Request.Message == nil && len(req.Request.ArtifactUpdates) == 0) {
+		return fmt.Errorf("a later request must be a message or artifact update for the task %q of the stream: %w", taskID, a2a.ErrInvalidParams)
 	}
-	if msg := req.Request.Message; msg.TaskID == "" {
-		m, sr, r := *msg, *req.Request, *req
-		m.TaskID, sr.Message, r.Request = taskID, &m, &sr
+	bound, err := live.BindTaskID(req.Request, taskID)
+	if err != nil {
+		return err
+	}
+	if bound != req.Request {
+		r := *req
+		r.Request = bound
 		req = &r
 	}
 	callCtx, cancel := context.WithCancel(ctx)
