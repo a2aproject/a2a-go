@@ -15,7 +15,6 @@
 package a2aclient
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -73,8 +72,14 @@ func requestTaskID(req *a2a.StreamRequest) a2a.TaskID {
 	if req.Subscribe != nil {
 		return req.Subscribe.ID
 	}
-	if req.Request != nil && req.Request.Message != nil {
+	if req.Request == nil {
+		return ""
+	}
+	if req.Request.Message != nil {
 		return req.Request.Message.TaskID
+	}
+	if len(req.Request.ArtifactUpdates) > 0 && req.Request.ArtifactUpdates[0] != nil {
+		return req.Request.ArtifactUpdates[0].TaskID
 	}
 	return ""
 }
@@ -89,15 +94,11 @@ func (c *httpLiveConn) Send(ctx context.Context, params ServiceParams, req *a2a.
 	if tidPtr == nil {
 		return fmt.Errorf("stream is not bound to a task: %w", a2a.ErrInvalidParams)
 	}
-	taskID := *tidPtr
-	if req.Request == nil || req.Request.Message == nil || cmp.Or(req.Request.Message.TaskID, taskID) != taskID {
-		return fmt.Errorf("a later request must be a message for the task %q of the stream: %w", taskID, a2a.ErrInvalidParams)
+	boundReq, err := bindHTTPLiveTaskID(req, *tidPtr)
+	if err != nil {
+		return err
 	}
-	if msg := req.Request.Message; msg.TaskID == "" {
-		m, sr, r := *msg, *req.Request, *req
-		m.TaskID, sr.Message, r.Request = taskID, &m, &sr
-		req = &r
-	}
+	req = boundReq
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -131,6 +132,54 @@ func (c *httpLiveConn) Send(ctx context.Context, params ServiceParams, req *a2a.
 
 // CloseSend implements [LiveConn]. It does nothing, because every request is sent in a separate call.
 func (*httpLiveConn) CloseSend() error { return nil }
+
+func bindHTTPLiveTaskID(req *a2a.StreamRequest, taskID a2a.TaskID) (*a2a.StreamRequest, error) {
+	if req == nil || req.Request == nil || (req.Request.Message == nil && len(req.Request.ArtifactUpdates) == 0) {
+		return nil, fmt.Errorf("a later request must be a message or artifact update for the task %q of the stream: %w", taskID, a2a.ErrInvalidParams)
+	}
+	sendReq := req.Request
+	needCopyMsg := false
+	if msg := sendReq.Message; msg != nil && msg.TaskID != taskID {
+		if msg.TaskID != "" {
+			return nil, fmt.Errorf("a later request must be for the task %q of the stream: %w", taskID, a2a.ErrInvalidParams)
+		}
+		needCopyMsg = true
+	}
+	needCopyArtifacts := false
+	for _, u := range sendReq.ArtifactUpdates {
+		if u == nil || u.TaskID == taskID {
+			continue
+		}
+		if u.TaskID != "" {
+			return nil, fmt.Errorf("a later request must be for the task %q of the stream: %w", taskID, a2a.ErrInvalidParams)
+		}
+		needCopyArtifacts = true
+	}
+	if !needCopyMsg && !needCopyArtifacts {
+		return req, nil
+	}
+	sr, r := *sendReq, *req
+	if needCopyMsg {
+		m := *sendReq.Message
+		m.TaskID = taskID
+		sr.Message = &m
+	}
+	if needCopyArtifacts {
+		updates := make([]*a2a.TaskArtifactUpdateEvent, len(sendReq.ArtifactUpdates))
+		for i, u := range sendReq.ArtifactUpdates {
+			if u != nil && u.TaskID == "" {
+				uCopy := *u
+				uCopy.TaskID = taskID
+				updates[i] = &uCopy
+			} else {
+				updates[i] = u
+			}
+		}
+		sr.ArtifactUpdates = updates
+	}
+	r.Request = &sr
+	return &r, nil
+}
 
 // Events implements [LiveConn].
 func (c *httpLiveConn) Events() iter.Seq2[a2a.Event, error] {

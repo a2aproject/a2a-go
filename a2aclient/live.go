@@ -151,11 +151,15 @@ func (s *LiveSession) connState() (*liveConnState, error) {
 
 // Send sends a later request on the stream.
 func (s *LiveSession) Send(ctx context.Context, req *a2a.SendMessageRequest) error {
+	prepared, err := s.client.prepareSendRequest(req)
+	if err != nil {
+		return err
+	}
 	state, err := s.connState()
 	if err != nil {
 		return err
 	}
-	streamReq := &a2a.StreamRequest{Tenant: state.tenant, Request: s.client.withDefaultSendConfig(req)}
+	streamReq := &a2a.StreamRequest{Tenant: state.tenant, Request: prepared}
 	ctx = context.WithValue(ctx, liveFollowUpKeyType{}, true)
 	_, err = doCall(ctx, s.client, "SendLiveMessage", streamReq, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (struct{}, error) {
 		return struct{}{}, state.conn.Send(ctx, params, req)

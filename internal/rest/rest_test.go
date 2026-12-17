@@ -982,6 +982,11 @@ func TestParseStreamError(t *testing.T) {
 			want: &a2a.StreamError{Err: a2a.ErrInvalidParams, Message: "invalid params", ReferenceID: "m1"},
 		},
 		{
+			name: "unsupported operation",
+			json: `{"error":{"code":"FAILED_PRECONDITION","message":"unsupported","referenceId":"a1"}}`,
+			want: &a2a.StreamError{Err: a2a.ErrUnsupportedOperation, Message: "unsupported", ReferenceID: "a1"},
+		},
+		{
 			name: "unknown error",
 			json: `{"error":{"code":"INTERNAL","message":"boom"}}`,
 			want: &a2a.StreamError{Err: a2a.ErrInternalError, Message: "boom"},

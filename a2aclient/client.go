@@ -81,14 +81,21 @@ func (c *Client) CancelTask(ctx context.Context, req *a2a.CancelTaskRequest) (*a
 
 // SendMessage implements the 'SendMessage' protocol method (non-streaming).
 func (c *Client) SendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
-	req = c.withDefaultSendConfig(req)
+	req, err := c.prepareSendRequest(req)
+	if err != nil {
+		return nil, err
+	}
 	return doCall(ctx, c, "SendMessage", req, c.transport.SendMessage)
 }
 
 // SendStreamingMessage implements the 'SendStreamingMessage' protocol method (streaming).
 func (c *Client) SendStreamingMessage(ctx context.Context, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		req = c.withDefaultSendConfig(req)
+		req, err := c.prepareSendRequest(req)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
 		streamCall(ctx, c, "SendStreamingMessage", req, sendStreamingMessage(c), yield)
 	}
 }
@@ -109,8 +116,12 @@ func (c *Client) SendLiveMessage(ctx context.Context, req *a2a.StreamRequest) (*
 		return nil, fmt.Errorf("SendLiveMessage is not supported: %w", a2a.ErrUnsupportedOperation)
 	}
 	if req != nil && req.Request != nil {
+		prepared, err := c.prepareSendRequest(req.Request)
+		if err != nil {
+			return nil, err
+		}
 		reqCopy := *req
-		reqCopy.Request = c.withDefaultSendConfig(req.Request)
+		reqCopy.Request = prepared
 		req = &reqCopy
 	}
 	return openLiveSession(ctx, c, transport, req)
@@ -173,6 +184,48 @@ func (c *Client) Card() *a2a.AgentCard {
 // Destroy cleans up resources associated with the client.
 func (c *Client) Destroy() error {
 	return c.transport.Destroy()
+}
+
+func (c *Client) prepareSendRequest(req *a2a.SendMessageRequest) (*a2a.SendMessageRequest, error) {
+	if req == nil {
+		return nil, nil
+	}
+	if len(req.ArtifactUpdates) > 0 {
+		card := c.card.Load()
+		if (card != nil && !card.Capabilities.UserArtifacts) || compat.Compare(c.protocolVersion, a2a.Version11) < 0 {
+			return nil, fmt.Errorf("client-written artifacts are not supported: %w", a2a.ErrUnsupportedOperation)
+		}
+	}
+	return clearArtifactGenerations(c.withDefaultSendConfig(req)), nil
+}
+
+func clearArtifactGenerations(req *a2a.SendMessageRequest) *a2a.SendMessageRequest {
+	if len(req.ArtifactUpdates) == 0 {
+		return req
+	}
+	needCopy := false
+	for _, u := range req.ArtifactUpdates {
+		if u != nil && u.Generation != 0 {
+			needCopy = true
+			break
+		}
+	}
+	if !needCopy {
+		return req
+	}
+	copied := *req
+	updates := make([]*a2a.TaskArtifactUpdateEvent, len(req.ArtifactUpdates))
+	for i, u := range req.ArtifactUpdates {
+		if u != nil && u.Generation != 0 {
+			uCopy := *u
+			uCopy.Generation = 0
+			updates[i] = &uCopy
+		} else {
+			updates[i] = u
+		}
+	}
+	copied.ArtifactUpdates = updates
+	return &copied
 }
 
 func (c *Client) withDefaultSendConfig(message *a2a.SendMessageRequest) *a2a.SendMessageRequest {

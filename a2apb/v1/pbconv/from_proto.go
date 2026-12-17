@@ -418,9 +418,14 @@ func FromProtoStreamResponse(resp *a2apb.StreamResponse) (a2a.Event, error) {
 			Timestamp:  fromProtoTimestamp(p.MessageUpdate.GetTimestamp()),
 		}, nil
 	case *a2apb.StreamResponse_Error:
+		code := codes.Code(rpccode.Code_value[p.Error.GetCode()])
+		err := grpcutil.ErrorFromCode(code)
+		if code == codes.FailedPrecondition {
+			err = a2a.ErrUnsupportedOperation
+		}
 		return &a2a.StreamError{
 			TaskID:      a2a.TaskID(p.Error.GetTaskId()),
-			Err:         grpcutil.ErrorFromCode(codes.Code(rpccode.Code_value[p.Error.GetCode()])),
+			Err:         err,
 			Message:     p.Error.GetMessage(),
 			ReferenceID: p.Error.GetReferenceId(),
 			Metadata:    fromProtoMap(p.Error.GetMetadata()),

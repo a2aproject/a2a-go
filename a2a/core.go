@@ -641,14 +641,14 @@ type TaskArtifactUpdateEvent struct {
 	// Artifact is the artifact that was generated or updated.
 	Artifact *Artifact `json:"artifact" yaml:"artifact" mapstructure:"artifact"`
 
-	// ContextID is the context ID associated with the task. Required to be non-empty.
-	ContextID string `json:"contextId" yaml:"contextId" mapstructure:"contextId"`
+	// ContextID is the context ID associated with the task.
+	ContextID string `json:"contextId,omitempty" yaml:"contextId,omitempty" mapstructure:"contextId,omitempty"`
 
 	// LastChunk indicates if this is the final chunk of the artifact.
 	LastChunk bool `json:"lastChunk,omitempty" yaml:"lastChunk,omitempty" mapstructure:"lastChunk,omitempty"`
 
 	// TaskID is the ID of the task this artifact belongs to.
-	TaskID TaskID `json:"taskId" yaml:"taskId" mapstructure:"taskId"`
+	TaskID TaskID `json:"taskId,omitempty" yaml:"taskId,omitempty" mapstructure:"taskId,omitempty"`
 
 	// Metadata is an optional metadata for extensions.
 	Metadata map[string]any `json:"metadata,omitempty" yaml:"metadata,omitempty" mapstructure:"metadata,omitempty"`

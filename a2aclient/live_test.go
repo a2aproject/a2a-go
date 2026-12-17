@@ -237,3 +237,156 @@ func TestClient_SendLiveMessageUnsupported(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveSession_Send_UserArtifactsChecksAndClearsGeneration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	task := a2a.NewSubmittedTask(a2a.TaskInfo{TaskID: "task", ContextID: "ctx"}, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")))
+	var gotOpenReq *a2a.StreamRequest
+	conn := &testLiveConn{events: make(chan a2a.Event, 8)}
+	conn.events <- task
+	transport := &testLiveTransport{SendLiveMessageFn: func(ctx context.Context, _ ServiceParams, req *a2a.StreamRequest) (LiveConn, error) {
+		conn.ctx = ctx
+		gotOpenReq = req
+		return conn, nil
+	}}
+	client := &Client{transport: transport, protocolVersion: a2a.Version11}
+	client.card.Store(&a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true, UserArtifacts: true}})
+
+	openReq := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+			Generation: 5,
+			Artifact:   &a2a.Artifact{ID: "init", Parts: a2a.ContentParts{a2a.NewTextPart("open")}},
+		}},
+	}}
+	session, err := client.SendLiveMessage(ctx, openReq)
+	if err != nil {
+		t.Fatalf("client.SendLiveMessage() error = %v, want nil", err)
+	}
+	next, stop := iter.Pull2(session.Events())
+	defer stop()
+	if _, err, _ := next(); err != nil {
+		t.Fatalf("session.Events() error = %v, want nil", err)
+	}
+	if gotOpenReq.Request.ArtifactUpdates[0].Generation != 0 || openReq.Request.ArtifactUpdates[0].Generation != 5 {
+		t.Fatalf("open request generation = (sent=%d, caller=%d), want (0, 5)", gotOpenReq.Request.ArtifactUpdates[0].Generation, openReq.Request.ArtifactUpdates[0].Generation)
+	}
+
+	artReq := &a2a.SendMessageRequest{
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+			Generation: 9,
+			Artifact:   &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("doc")}},
+		}},
+	}
+	client.card.Store(&a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true, UserArtifacts: false}})
+	if err := session.Send(ctx, artReq); !errors.Is(err, a2a.ErrUnsupportedOperation) {
+		t.Fatalf("session.Send() error = %v, want %v", err, a2a.ErrUnsupportedOperation)
+	}
+
+	client.card.Store(&a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true, UserArtifacts: true}})
+	if err := session.Send(ctx, artReq); err != nil {
+		t.Fatalf("session.Send() error = %v, want nil", err)
+	}
+	close(conn.events)
+	for _, err, ok := next(); ok; _, err, ok = next() {
+		if err != nil {
+			t.Fatalf("session.Events() error = %v, want nil", err)
+		}
+	}
+	if len(conn.sent) != 1 || conn.sent[0].Request.ArtifactUpdates[0].Generation != 0 {
+		t.Fatalf("conn.sent = %+v, want 1 request with cleared Generation", conn.sent)
+	}
+	if artReq.ArtifactUpdates[0].Generation != 9 {
+		t.Fatalf("caller request was mutated: Generation = %d, want 9", artReq.ArtifactUpdates[0].Generation)
+	}
+}
+
+func TestHTTPLiveConn_ArtifactUpdatesTaskBinding(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	task := a2a.NewSubmittedTask(a2a.TaskInfo{TaskID: "task-1", ContextID: "ctx-1"}, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")))
+	var mu sync.Mutex
+	var followUps []*a2a.StreamRequest
+	openDone := make(chan struct{})
+	call := func(callCtx context.Context, _ ServiceParams, req *a2a.StreamRequest) (iter.Seq2[a2a.Event, error], error) {
+		return func(yield func(a2a.Event, error) bool) {
+			if req.Subscribe != nil {
+				if !yield(task, nil) {
+					return
+				}
+				select {
+				case <-openDone:
+				case <-callCtx.Done():
+				}
+				return
+			}
+			mu.Lock()
+			followUps = append(followUps, req)
+			mu.Unlock()
+			yield(task, nil)
+		}, nil
+	}
+
+	conn, err := newHTTPLiveConn(ctx, nil, a2a.NewLiveSubscribe(task.ID), call)
+	if err != nil {
+		t.Fatalf("newHTTPLiveConn() error = %v, want nil", err)
+	}
+	next, stop := iter.Pull2(conn.Events())
+	defer func() {
+		close(openDone)
+		stop()
+	}()
+	if _, err, _ := next(); err != nil {
+		t.Fatalf("conn.Events() error = %v, want nil", err)
+	}
+
+	artOnly := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+			Artifact: &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("v1")}},
+		}},
+	}}
+	if err := conn.Send(ctx, nil, artOnly); err != nil {
+		t.Fatalf("conn.Send(artifact-only) error = %v, want nil", err)
+	}
+	if artOnly.Request.ArtifactUpdates[0].TaskID != "" {
+		t.Fatalf("caller artifact update mutated: TaskID = %q, want empty", artOnly.Request.ArtifactUpdates[0].TaskID)
+	}
+
+	combined := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("more")),
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+			Artifact: &a2a.Artifact{ID: "a2", Parts: a2a.ContentParts{a2a.NewTextPart("v2")}},
+		}},
+	}}
+	if err := conn.Send(ctx, nil, combined); err != nil {
+		t.Fatalf("conn.Send(combined) error = %v, want nil", err)
+	}
+
+	badCases := []*a2a.StreamRequest{
+		{Request: &a2a.SendMessageRequest{}},
+		{Request: &a2a.SendMessageRequest{
+			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+				TaskID:   "other-task",
+				Artifact: &a2a.Artifact{ID: "a3", Parts: a2a.ContentParts{a2a.NewTextPart("bad")}},
+			}},
+		}},
+	}
+	for _, bad := range badCases {
+		if err := conn.Send(ctx, nil, bad); !errors.Is(err, a2a.ErrInvalidParams) {
+			t.Fatalf("conn.Send(invalid) error = %v, want %v", err, a2a.ErrInvalidParams)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(followUps) != 2 {
+		t.Fatalf("followUps count = %d, want 2", len(followUps))
+	}
+	if followUps[0].Request.ArtifactUpdates[0].TaskID != task.ID {
+		t.Fatalf("followUps[0] TaskID = %q, want %q", followUps[0].Request.ArtifactUpdates[0].TaskID, task.ID)
+	}
+	if followUps[1].Request.Message.TaskID != task.ID || followUps[1].Request.ArtifactUpdates[0].TaskID != task.ID {
+		t.Fatalf("followUps[1] TaskIDs = (%q, %q), want (%q, %q)", followUps[1].Request.Message.TaskID, followUps[1].Request.ArtifactUpdates[0].TaskID, task.ID, task.ID)
+	}
+}

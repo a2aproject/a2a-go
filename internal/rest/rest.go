@@ -442,10 +442,14 @@ func (e *streamResponseError) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	baseErr := a2a.ErrInternalError
-	for _, mapping := range errorMappings {
-		if mapping.grpcStatus == se.Code {
-			baseErr = mapping.err
-			break
+	if se.Code == "FAILED_PRECONDITION" {
+		baseErr = a2a.ErrUnsupportedOperation
+	} else {
+		for _, mapping := range errorMappings {
+			if mapping.grpcStatus == se.Code {
+				baseErr = mapping.err
+				break
+			}
 		}
 	}
 	e.stream = &a2a.StreamError{TaskID: se.TaskID, Err: baseErr, Message: se.Message, ReferenceID: se.ReferenceID, Metadata: se.Metadata}
