@@ -20,10 +20,10 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
-	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/internal/eventpipe"
@@ -217,7 +217,7 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx,
 		f.taskStore,
 	)
-	processor.prelude, processor.inbox = prelude, inbox
+	processor.prelude, processor.inbox, processor.userArtifacts = prelude, inbox, f.userArtifacts
 	return executor, processor, &cleaner{cleaners: f.cleaners, execCtx: execCtx.ctx}, nil
 }
 
@@ -280,13 +280,9 @@ func (f *factory) applyFollowUp(ctx context.Context, tid a2a.TaskID, params *a2a
 		return nil, fmt.Errorf("task state update: %w", err)
 	}
 	if len(recordedArtifacts) > 0 {
-		copiedArtifacts := make([]*a2a.TaskArtifactUpdateEvent, len(recordedArtifacts))
-		for i, ev := range recordedArtifacts {
-			copied, copyErr := utils.DeepCopy(ev)
-			if copyErr != nil {
-				return nil, fmt.Errorf("artifact update copy: %w", copyErr)
-			}
-			copiedArtifacts[i] = copied
+		copiedArtifacts, copyErr := copyArtifactUpdates(recordedArtifacts)
+		if copyErr != nil {
+			return nil, fmt.Errorf("artifact update copy: %w", copyErr)
 		}
 		offset := len(execCtx.ctx.ArtifactUpdates) - len(copiedArtifacts)
 		if offset >= 0 {
@@ -296,6 +292,18 @@ func (f *factory) applyFollowUp(ctx context.Context, tid a2a.TaskID, params *a2a
 		}
 	}
 	return prelude, nil
+}
+
+func copyArtifactUpdates(events []*a2a.TaskArtifactUpdateEvent) ([]*a2a.TaskArtifactUpdateEvent, error) {
+	copied := make([]*a2a.TaskArtifactUpdateEvent, len(events))
+	for i, ev := range events {
+		c, err := utils.DeepCopy(ev)
+		if err != nil {
+			return nil, err
+		}
+		copied[i] = c
+	}
+	return copied, nil
 }
 
 func savePushConfig(ctx context.Context, store push.ConfigStore, delivery push.DeliveryHandler, tid a2a.TaskID, params *a2a.SendMessageRequest) error {
@@ -342,6 +350,28 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 
 	if storedTask == nil {
 		return nil, fmt.Errorf("bug: nil task returned instead of ErrTaskNotFound")
+	}
+
+	if recordedArtifacts, ok := taskexec.RecordedInputFrom(ctx, tid, params); ok {
+		if storedTask.Status.State.Terminal() {
+			return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
+		}
+		if len(recordedArtifacts) == 0 && len(params.ArtifactUpdates) > 0 {
+			recordedArtifacts = normalizeClientArtifacts(storedTask.ID, storedTask.ContextID, storedTask.Artifacts, params.ArtifactUpdates)
+		}
+		return &executionContext{
+			ctx: &ExecutorContext{
+				Message:             params.Message,
+				ArtifactUpdates:     recordedArtifacts,
+				StoredTask:          storedTask,
+				TaskID:              storedTask.ID,
+				ContextID:           storedTask.ContextID,
+				AcceptedOutputModes: acceptedOutputModes(params),
+				Metadata:            params.Metadata,
+				Tenant:              params.Tenant,
+			},
+			task: taskStoreTask,
+		}, nil
 	}
 
 	// The message (and any accompanying artifacts) may already be recorded if we're retrying the execution.
@@ -392,7 +422,7 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, []*a2a
 	if msg := params.Message; msg != nil {
 		if msgGen, recorded := taskexec.MessageGeneration(task, msg.ID); recorded {
 			if msgGen > 0 && len(params.ArtifactUpdates) > 0 {
-				applied := countRecordedArtifacts(task, msgGen, params.ArtifactUpdates)
+				applied := taskexec.CountRecordedArtifacts(task, msgGen, params.ArtifactUpdates)
 				if applied < len(params.ArtifactUpdates) {
 					return false, params.ArtifactUpdates[applied:], nil
 				}
@@ -405,35 +435,6 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, []*a2a
 		return true, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
 	}
 	return false, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
-}
-
-func countRecordedArtifacts(task *a2a.Task, msgGen a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
-	applied := 0
-	for i, u := range updates {
-		gen := msgGen + 1 + a2a.TaskGeneration(i)
-		if task.Generation < gen || u == nil || u.Artifact == nil {
-			break
-		}
-		if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool { return e != nil && e.Generation == gen }) {
-			break
-		}
-		found := false
-		for _, a := range task.Artifacts {
-			if a == nil {
-				continue
-			}
-			if a.ID == u.Artifact.ID {
-				found = a.EndGeneration >= gen
-			} else if a.StartGeneration == gen || a.EndGeneration == gen {
-				return applied
-			}
-		}
-		if !found {
-			break
-		}
-		applied++
-	}
-	return applied
 }
 
 func (f *factory) createNewExecutionContext(tid a2a.TaskID, params *a2a.SendMessageRequest) (*executionContext, error) {
@@ -645,7 +646,8 @@ type processor struct {
 	// prelude holds stored client request events which the processor broadcasts and pushes before agent events.
 	prelude []preludeEvent
 	// inbox receives the recorded inputs. It is nil if live input is off.
-	inbox *taskexec.Inbox[*taskexec.Input]
+	inbox         *taskexec.Inbox[*taskexec.Input]
+	userArtifacts UserArtifactsConfig
 }
 
 var _ taskexec.Processor = (*processor)(nil)
@@ -741,61 +743,116 @@ func (p *processor) Process(ctx context.Context, event a2a.Event) (*taskexec.Pro
 	return result, nil
 }
 
+type recordedInput struct {
+	events    []*eventqueue.Message
+	artifacts []*a2a.TaskArtifactUpdateEvent
+	lastGen   a2a.TaskGeneration
+}
+
 // processInput records a client input sent while the agent works and queues it in the inbox of the execution.
 // A rejection is reported only to the sender of the input.
 func (p *processor) processInput(ctx context.Context, in *taskexec.Input) (*taskexec.ProcessorResult, error) {
-	recorded, version, err := p.recordInput(in)
+	rec, err := p.recordInput(in)
 	if err != nil {
 		in.Reject(err)
+	} else {
+		if rec != nil {
+			in.Generation = rec.lastGen
+			in.ArtifactUpdates = rec.artifacts
+			p.inbox.Write(in)
+		}
+		in.Accept()
+	}
+	if rec == nil || len(rec.events) == 0 {
 		return &taskexec.ProcessorResult{}, nil
 	}
-	if recorded != nil {
-		in.Generation = eventGeneration(recorded)
-		p.inbox.Write(in)
+	for _, msg := range rec.events {
+		if pushErr := p.sendPushNotifications(ctx, msg.Event); pushErr != nil {
+			return p.setTaskFailed(ctx, pushErr)
+		}
 	}
-	in.Accept()
-	// Like a follow-up message, the event is not sent in the legacy mode.
-	if recorded == nil || taskupdate.LegacyMessageUpdate(in.Ctx) {
-		return &taskexec.ProcessorResult{}, nil
-	}
-	if err := p.sendPushNotifications(ctx, recorded); err != nil {
-		return p.setTaskFailed(ctx, err)
-	}
-	return &taskexec.ProcessorResult{TaskVersion: version, EventOverride: recorded}, nil
+	return &taskexec.ProcessorResult{BroadcastEvents: rec.events}, nil
 }
 
-// recordInput returns a nil event if the message was already recorded, for example when a client sends it again after
+// recordInput returns a nil result if the request was already recorded, for example when a client sends it again after
 // reconnecting. The agent has it already or gets it with unread input, so it is accepted without being queued.
-func (p *processor) recordInput(in *taskexec.Input) (a2a.Event, taskstore.TaskVersion, error) {
-	if len(in.Request.ArtifactUpdates) > 0 {
-		return nil, taskstore.TaskVersionMissing, a2a.ErrUnsupportedOperation
-	}
+func (p *processor) recordInput(in *taskexec.Input) (*recordedInput, error) {
 	current, err := p.loadResult(in.Ctx)
 	if err != nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load a task: %w", err)
+		return nil, fmt.Errorf("failed to load a task: %w", err)
 	}
 	task, ok := current.ExecutionResult.(*a2a.Task)
 	if !ok {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: loaded %T instead of a task", current.ExecutionResult)
+		return nil, fmt.Errorf("bug: loaded %T instead of a task", current.ExecutionResult)
 	}
-	if record, _, err := checkFollowUp(task, in.Request); err != nil || !record {
-		return nil, taskstore.TaskVersionMissing, err
+	appendMessage, appendArtifacts, err := checkFollowUp(task, in.Request)
+	if err != nil || (!appendMessage && len(appendArtifacts) == 0) {
+		return nil, err
+	}
+	if task.Status.State.Terminal() {
+		return nil, fmt.Errorf("task in a terminal state %q: %w", task.Status.State, a2a.ErrUnsupportedOperation)
+	}
+	if err := taskupdate.ValidateClientArtifacts(task, appendArtifacts, p.userArtifacts.DisallowCollaboration); err != nil {
+		return nil, err
 	}
 	if err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request); err != nil {
-		return nil, taskstore.TaskVersionMissing, err
+		return nil, err
 	}
-	recorded, version, err := p.updateManager.AppendMessage(in.Ctx, in.Request.Message)
-	if !errors.Is(err, taskstore.ErrConcurrentModification) {
-		return recorded, version, err
+
+	handleOCC := func(err error) error {
+		if !errors.Is(err, taskstore.ErrConcurrentModification) {
+			return err
+		}
+		stored, getErr := p.store.Get(in.Ctx, task.ID)
+		if getErr != nil {
+			return fmt.Errorf("failed to load a task: %w: %w", getErr, err)
+		}
+		if state := stored.Task.Status.State; state.Terminal() {
+			return fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
+		}
+		return err
 	}
-	stored, getErr := p.store.Get(in.Ctx, task.ID)
-	if getErr != nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to load a task: %w: %w", getErr, err)
+
+	var broadcast []*eventqueue.Message
+	var recordedArtifacts []*a2a.TaskArtifactUpdateEvent
+	var lastGen a2a.TaskGeneration
+
+	if appendMessage {
+		recorded, version, err := p.updateManager.AppendMessage(in.Ctx, in.Request.Message)
+		if err != nil {
+			return nil, handleOCC(err)
+		}
+		lastGen = eventGeneration(recorded)
+		if !taskupdate.LegacyMessageUpdate(in.Ctx) {
+			broadcast = append(broadcast, &eventqueue.Message{Event: recorded, TaskVersion: version})
+		}
 	}
-	if state := stored.Task.Status.State; state.Terminal() {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
+
+	for _, u := range appendArtifacts {
+		emitted, version, err := p.updateManager.AppendArtifactUpdate(in.Ctx, u)
+		if err != nil {
+			return &recordedInput{events: broadcast}, handleOCC(err)
+		}
+		lastGen = eventGeneration(emitted)
+		recordedArtifacts = append(recordedArtifacts, emitted)
+		broadcast = append(broadcast, &eventqueue.Message{Event: emitted, TaskVersion: version})
 	}
-	return nil, taskstore.TaskVersionMissing, err
+
+	var inputArtifacts []*a2a.TaskArtifactUpdateEvent
+	if len(in.Request.ArtifactUpdates) > 0 {
+		copiedArtifacts, copyErr := copyArtifactUpdates(recordedArtifacts)
+		if copyErr != nil {
+			return &recordedInput{events: broadcast}, fmt.Errorf("artifact update copy: %w", copyErr)
+		}
+		if len(copiedArtifacts) == len(in.Request.ArtifactUpdates) {
+			inputArtifacts = copiedArtifacts
+		} else {
+			inputArtifacts = normalizeClientArtifacts(task.ID, task.ContextID, task.Artifacts, in.Request.ArtifactUpdates)
+			copy(inputArtifacts[len(inputArtifacts)-len(copiedArtifacts):], copiedArtifacts)
+		}
+	}
+
+	return &recordedInput{events: broadcast, artifacts: inputArtifacts, lastGen: lastGen}, nil
 }
 
 // ProcessError implements taskexec.ProcessError interface method.

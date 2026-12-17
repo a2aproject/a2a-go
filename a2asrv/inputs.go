@@ -32,7 +32,8 @@ var ErrInputArrived = taskexec.ErrInputArrived
 // [workqueue.Queue] that supports live input routing.
 //
 // Input which the agent did not read starts the next execution, unless the task ended, the execution failed or the
-// task is being canceled: the first one becomes its [ExecutorContext.Message] and the rest are queued in its Inputs.
+// task is being canceled: the first one becomes its [ExecutorContext.Message] and [ExecutorContext.ArtifactUpdates]
+// and the rest are queued in its Inputs.
 // An execution should still end on an interrupted state, such as [a2a.TaskStateInputRequired], because other methods
 // wait for it to end. Closing the uplink of a live stream ends only its input: the stream still ends at a terminal
 // state, a Message reply, an error or a client cancel.
@@ -44,11 +45,14 @@ func WithLiveInput() RequestHandlerOption {
 
 // ClientInput is a client request accepted while an execution is running.
 type ClientInput struct {
-	// Message is the message of the request.
+	// Message is the message of the request. It is nil for artifact-only requests.
 	Message *a2a.Message
+	// ArtifactUpdates are the client-written artifact updates of the request.
+	// They are already recorded on the task and MUST NOT be modified.
+	ArtifactUpdates []*a2a.TaskArtifactUpdateEvent
 	// Metadata of the request.
 	Metadata map[string]any
-	// Generation is the task generation after the message was recorded.
+	// Generation is the task generation after the input was recorded.
 	Generation a2a.TaskGeneration
 	// User of the live stream which sent the input. It can differ from [ExecutorContext.User].
 	User *User
@@ -105,6 +109,7 @@ func (in executionInputs) All(ctx context.Context) iter.Seq[*ClientInput] {
 func newClientInput(in *taskexec.Input) *ClientInput {
 	input := &ClientInput{
 		Message:             in.Request.Message,
+		ArtifactUpdates:     in.ArtifactUpdates,
 		Metadata:            in.Request.Metadata,
 		Generation:          in.Generation,
 		AcceptedOutputModes: acceptedOutputModes(in.Request),

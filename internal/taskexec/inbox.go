@@ -27,7 +27,7 @@ import (
 var ErrInputArrived = errors.New("client input arrived")
 
 // Input is a client request offered to a running execution. It is written to the event pipe of the execution, so
-// that the processor, the only writer of the task, records it. The embedded event is the request message.
+// that the processor, the only writer of the task, records it.
 type Input struct {
 	a2a.Event
 	// Ctx is the detached context of the request.
@@ -35,9 +35,43 @@ type Input struct {
 	Request *a2a.SendMessageRequest
 	// Generation is the task generation after the input was recorded, or 0 if it was recorded before.
 	Generation a2a.TaskGeneration
+	// ArtifactUpdates holds the server-stamped artifact updates recorded for the input.
+	ArtifactUpdates []*a2a.TaskArtifactUpdateEvent
 
 	err  error
 	done chan struct{}
+}
+
+// TaskInfo implements [a2a.TaskInfoProvider] safely even when the input has no message.
+func (in *Input) TaskInfo() a2a.TaskInfo {
+	return a2a.TaskInfo{
+		TaskID:    RequestTaskID(in.Request),
+		ContextID: RequestContextID(in.Request),
+	}
+}
+
+type recordedInputKey struct{}
+
+type recordedInputValue struct {
+	tid       a2a.TaskID
+	req       *a2a.SendMessageRequest
+	artifacts []*a2a.TaskArtifactUpdateEvent
+}
+
+// WithRecordedInput marks ctx as carrying an unread live input for (tid, req) whose message and artifact updates
+// were already persisted to the task store and broadcast.
+func WithRecordedInput(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, artifacts []*a2a.TaskArtifactUpdateEvent) context.Context {
+	return context.WithValue(ctx, recordedInputKey{}, recordedInputValue{tid: tid, req: req, artifacts: artifacts})
+}
+
+// RecordedInputFrom reports whether ctx carries an unread live input matching (tid, req) that was already recorded,
+// returning its server-stamped artifact updates.
+func RecordedInputFrom(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest) ([]*a2a.TaskArtifactUpdateEvent, bool) {
+	v, ok := ctx.Value(recordedInputKey{}).(recordedInputValue)
+	if !ok || v.tid != tid || v.req != req {
+		return nil, false
+	}
+	return v.artifacts, true
 }
 
 // Accept reports to the sender that the input was accepted.
