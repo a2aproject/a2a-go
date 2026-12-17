@@ -171,12 +171,22 @@ func (t *RESTTransport) doRequest(ctx context.Context, req *restRequest, result 
 // doStreamingRequest is an adapter for Streaming Response calls
 func (t *RESTTransport) doStreamingRequest(ctx context.Context, req *restRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		req.streaming = true
-		resp, err := t.sendRequest(ctx, req)
+		stream, err := t.openStream(ctx, req)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
+		stream(yield)
+	}
+}
+
+func (t *RESTTransport) openStream(ctx context.Context, req *restRequest) (iter.Seq2[a2a.Event, error], error) {
+	req.streaming = true
+	resp, err := t.sendRequest(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return func(yield func(a2a.Event, error) bool) {
 		defer func() {
 			if err := resp.Body.Close(); err != nil {
 				log.Error(ctx, "failed to close http response body", err)
@@ -202,7 +212,7 @@ func (t *RESTTransport) doStreamingRequest(ctx context.Context, req *restRequest
 				return
 			}
 		}
-	}
+	}, nil
 }
 
 // GetTask implements [a2a.Transport].
@@ -365,15 +375,15 @@ func (t *RESTTransport) SendStreamingMessage(ctx context.Context, params Service
 
 // SendLiveMessage implements [LiveTransport]. Every request is sent in a separate streaming call.
 func (t *RESTTransport) SendLiveMessage(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (LiveConn, error) {
-	return newHTTPLiveConn(ctx, params, req, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
-		return t.doStreamingRequest(ctx, &restRequest{
+	return newHTTPLiveConn(ctx, params, req, func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) (iter.Seq2[a2a.Event, error], error) {
+		return t.openStream(ctx, &restRequest{
 			method:  "POST",
 			params:  params,
 			path:    rest.MakeSendLiveMessagePath(),
 			tenant:  req.Tenant,
 			payload: req,
 		})
-	}), nil
+	})
 }
 
 // GetTaskPushConfig implements [a2a.Transport].
