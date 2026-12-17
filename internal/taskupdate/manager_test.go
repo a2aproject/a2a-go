@@ -1375,3 +1375,209 @@ func TestManager_ArtifactRole(t *testing.T) {
 		})
 	}
 }
+
+func TestManager_InitialClientArtifacts(t *testing.T) {
+	t.Parallel()
+
+	for _, terminal := range []bool{false, true} {
+		name := "submitted"
+		if terminal {
+			name = "terminal on creation"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			task := newSubmittedTask()
+			if terminal {
+				task.Status.State = a2a.TaskStateCompleted
+			}
+			msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
+			initial := []*a2a.TaskArtifactUpdateEvent{
+				{Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("a")}, Generation: 99},
+				{Append: true, LastChunk: true, Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("b")}, Generation: 100},
+			}
+			store := testutil.NewTestTaskStore()
+			m, err := NewManager(store, task.TaskInfo(), nil, msg, taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate), WithInitialArtifacts(initial))
+			if err != nil {
+				t.Fatalf("NewManager() error = %v, want nil", err)
+			}
+
+			emitted, _, err := m.Process(t.Context(), task)
+			if err != nil {
+				t.Fatalf("m.Process() error = %v, want nil", err)
+			}
+			got := emitted.(*a2a.Task)
+			if got.Generation != 3 {
+				t.Fatalf("created Task.Generation = %d, want 3", got.Generation)
+			}
+			wantArtifacts := []*a2a.Artifact{{ID: "u1", Parts: makeTextParts("a", "b"), StartGeneration: 2, EndGeneration: 3, Role: a2a.RoleUser}}
+			if diff := cmp.Diff(wantArtifacts, got.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
+				t.Fatalf("created Task.Artifacts mismatch (-want +got) diff = %s", diff)
+			}
+			if got.Artifacts[0].UpdatedAt == nil {
+				t.Fatal("created Task.Artifacts[0].UpdatedAt = nil, want non-nil")
+			}
+		})
+	}
+
+	t.Run("agent initial artifact colliding with user artifact respects collaboration policy", func(t *testing.T) {
+		t.Parallel()
+		for _, disallow := range []bool{false, true} {
+			task := newSubmittedTask()
+			task.Artifacts = []*a2a.Artifact{{ID: "u1", Parts: makeTextParts("agent-edit")}}
+			initial := []*a2a.TaskArtifactUpdateEvent{{Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("user-init")}}}
+			m, err := NewManager(testutil.NewTestTaskStore(), task.TaskInfo(), nil, nil, taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate), WithInitialArtifacts(initial), WithDisallowCollaboration(disallow))
+			if err != nil {
+				t.Fatalf("NewManager() error = %v, want nil", err)
+			}
+			emitted, _, err := m.Process(t.Context(), task)
+			if disallow {
+				if !errors.Is(err, a2a.ErrInvalidAgentResponse) {
+					t.Fatalf("m.Process(disallow=true) error = %v, want %v", err, a2a.ErrInvalidAgentResponse)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("m.Process(disallow=false) error = %v, want nil", err)
+			}
+			got := emitted.(*a2a.Task)
+			if got.Generation != 3 || got.Artifacts[0].Role != a2a.RoleUser {
+				t.Fatalf("created task gen=%d role=%q, want gen=3 role=ROLE_USER", got.Generation, got.Artifacts[0].Role)
+			}
+		}
+	})
+}
+
+func TestManager_ArtifactCollaboration(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		disallow     bool
+		clientUpdate bool
+		initialRole  a2a.Role
+		append       bool
+		materializer func() taskstore.UpdateMaterializer
+		wantErr      error
+		wantRole     a2a.Role
+	}{
+		{
+			name:         "client replaces agent artifact when allowed",
+			clientUpdate: true,
+			initialRole:  a2a.RoleAgent,
+			materializer: func() taskstore.UpdateMaterializer {
+				return taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate)
+			},
+			wantRole: a2a.RoleAgent,
+		},
+		{
+			name:         "client update to agent artifact rejected when disallowed",
+			disallow:     true,
+			clientUpdate: true,
+			initialRole:  a2a.RoleAgent,
+			materializer: func() taskstore.UpdateMaterializer { return taskstore.NewNoOpUpdateMaterializer() },
+			wantErr:      a2a.ErrInvalidParams,
+		},
+		{
+			name:         "agent update to user artifact rejected when disallowed",
+			disallow:     true,
+			clientUpdate: false,
+			initialRole:  a2a.RoleUser,
+			materializer: func() taskstore.UpdateMaterializer { return taskstore.NewNoOpUpdateMaterializer() },
+			wantErr:      a2a.ErrInvalidAgentResponse,
+		},
+		{
+			name:         "client appends to missing artifact returns ErrInvalidParams",
+			clientUpdate: true,
+			append:       true,
+			materializer: func() taskstore.UpdateMaterializer {
+				return taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate)
+			},
+			wantErr: a2a.ErrInvalidParams,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			task := newSubmittedTask()
+			if tc.initialRole != "" {
+				task.Artifacts = []*a2a.Artifact{{ID: "a1", Parts: makeTextParts("x"), Role: tc.initialRole}}
+			}
+			store := testutil.NewTestTaskStore().WithTasks(t, task)
+			m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, tc.materializer(), WithDisallowCollaboration(tc.disallow))
+			if err != nil {
+				t.Fatalf("NewManager() error = %v, want nil", err)
+			}
+
+			ev := &a2a.TaskArtifactUpdateEvent{
+				TaskID:    task.ID,
+				ContextID: task.ContextID,
+				Append:    tc.append,
+				Artifact:  &a2a.Artifact{ID: "a1", Parts: makeTextParts("y")},
+			}
+			var emitted *a2a.TaskArtifactUpdateEvent
+			if tc.clientUpdate {
+				emitted, _, err = m.AppendArtifactUpdate(t.Context(), ev)
+			} else {
+				var raw a2a.Event
+				raw, _, err = m.Process(t.Context(), ev)
+				if raw != nil {
+					emitted = raw.(*a2a.TaskArtifactUpdateEvent)
+				}
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("update error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && emitted.Artifact.Role != tc.wantRole {
+				t.Fatalf("emitted Artifact.Role = %q, want %q", emitted.Artifact.Role, tc.wantRole)
+			}
+		})
+	}
+}
+
+func TestValidateClientArtifacts(t *testing.T) {
+	t.Parallel()
+
+	existing := &a2a.Task{Artifacts: []*a2a.Artifact{{ID: "agent-art", Parts: makeTextParts("x"), Role: a2a.RoleAgent}}}
+	tests := []struct {
+		name     string
+		task     *a2a.Task
+		updates  []*a2a.TaskArtifactUpdateEvent
+		disallow bool
+		wantErr  error
+	}{
+		{
+			name: "create then append in same batch on new task",
+			updates: []*a2a.TaskArtifactUpdateEvent{
+				{Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("a")}},
+				{Append: true, Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("b")}},
+			},
+		},
+		{
+			name:    "append to missing artifact on new task",
+			updates: []*a2a.TaskArtifactUpdateEvent{{Append: true, Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("a")}}},
+			wantErr: a2a.ErrInvalidParams,
+		},
+		{
+			name:     "disallowed update to agent artifact fails batch",
+			task:     existing,
+			disallow: true,
+			updates: []*a2a.TaskArtifactUpdateEvent{
+				{Artifact: &a2a.Artifact{ID: "u1", Parts: makeTextParts("ok")}},
+				{Artifact: &a2a.Artifact{ID: "agent-art", Parts: makeTextParts("bad")}},
+			},
+			wantErr: a2a.ErrInvalidParams,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := ValidateClientArtifacts(tc.task, tc.updates, tc.disallow); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateClientArtifacts() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
