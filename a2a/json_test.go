@@ -1044,3 +1044,66 @@ func TestInt64FieldsJSONCodec(t *testing.T) {
 		})
 	}
 }
+
+func TestUserArtifactsJSON(t *testing.T) {
+	t.Parallel()
+
+	update := &TaskArtifactUpdateEvent{
+		TaskID:    "t1",
+		ContextID: "c1",
+		Artifact:  &Artifact{ID: "a1", Parts: ContentParts{NewTextPart("doc")}, Role: RoleUser},
+	}
+	tests := []struct {
+		name     string
+		in       any
+		wantJSON string
+		newOut   func() any
+	}{
+		{
+			name:     "artifact role omitted when unspecified",
+			in:       &Artifact{ID: "a1", Parts: ContentParts{NewTextPart("doc")}},
+			wantJSON: `{"artifactId":"a1","parts":[{"text":"doc"}]}`,
+			newOut:   func() any { return &Artifact{} },
+		},
+		{
+			name:     "artifact role set",
+			in:       &Artifact{ID: "a1", Parts: ContentParts{NewTextPart("doc")}, Role: RoleUser},
+			wantJSON: `{"artifactId":"a1","parts":[{"text":"doc"}],"role":"ROLE_USER"}`,
+			newOut:   func() any { return &Artifact{} },
+		},
+		{
+			name:     "send message request with artifact updates only",
+			in:       &SendMessageRequest{ArtifactUpdates: []*TaskArtifactUpdateEvent{update}},
+			wantJSON: `{"artifactUpdates":[{"artifact":{"artifactId":"a1","parts":[{"text":"doc"}],"role":"ROLE_USER"},"contextId":"c1","taskId":"t1"}]}`,
+			newOut:   func() any { return &SendMessageRequest{} },
+		},
+		{
+			name:     "capabilities userArtifacts true",
+			in:       &AgentCapabilities{UserArtifacts: true},
+			wantJSON: `{"pushNotifications":false,"streaming":false,"userArtifacts":true}`,
+			newOut:   func() any { return &AgentCapabilities{} },
+		},
+		{
+			name:     "capabilities userArtifacts false omitted",
+			in:       &AgentCapabilities{},
+			wantJSON: `{"pushNotifications":false,"streaming":false}`,
+			newOut:   func() any { return &AgentCapabilities{} },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotJSON := mustMarshal(t, tc.in)
+			if gotJSON != tc.wantJSON {
+				t.Fatalf("json.Marshal() = %s, want %s", gotJSON, tc.wantJSON)
+			}
+			out := tc.newOut()
+			mustUnmarshal(t, []byte(gotJSON), out)
+			if diff := cmp.Diff(tc.in, out); diff != "" {
+				t.Fatalf("json.Unmarshal() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
