@@ -15,13 +15,16 @@
 package a2aclient
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"io"
 	"iter"
 	"sync"
 	"sync/atomic"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aevent"
 )
 
 type liveFollowUpKeyType struct{}
@@ -39,60 +42,116 @@ type liveConnState struct {
 
 // LiveSession is a live stream bound to a task.
 type LiveSession struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	client    *Client
-	transport LiveTransport
-	req       *a2a.StreamRequest
-	openOnce  sync.Once
-	opened    chan struct{}
-	state     atomic.Pointer[liveConnState]
+	ctx           context.Context
+	cancel        context.CancelFunc
+	client        *Client
+	state         atomic.Pointer[liveConnState]
+	first         a2a.Event
+	next          func() (a2a.Event, error, bool)
+	stop          func()
+	eventsStarted atomic.Bool
 }
 
-// Events opens the stream and yields its events until it ends. It must be iterated once.
+func openLiveSession(ctx context.Context, c *Client, transport LiveTransport, req *a2a.StreamRequest) (*LiveSession, error) {
+	liveCtx, cancel := context.WithCancel(ctx)
+	s := &LiveSession{ctx: liveCtx, cancel: cancel, client: c}
+
+	opened := make(chan struct{})
+	var openOnce sync.Once
+	handler := streamHandler(func(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			conn, err := transport.SendLiveMessage(ctx, params, req)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			s.state.Store(&liveConnState{conn: conn, tenant: req.Tenant})
+			openOnce.Do(func() { close(opened) })
+			conn.Events()(yield)
+		}
+	})
+	next, stop := iter.Pull2(func(yield func(a2a.Event, error) bool) {
+		streamCall(liveCtx, c, "SendLiveMessage", req, handler, yield)
+	})
+	s.next, s.stop = next, stop
+
+	var first a2a.Event
+	var err error
+	var ok bool
+	if req != nil && req.Subscribe != nil && req.Subscribe.LastSeenGeneration != nil {
+		done := make(chan struct{})
+		go func() {
+			first, err, ok = next()
+			close(done)
+		}()
+		select {
+		case <-opened:
+			s.next = func() (a2a.Event, error, bool) {
+				if done != nil {
+					<-done
+					done = nil
+					return first, err, ok
+				}
+				return next()
+			}
+			s.stop = func() {
+				if done != nil {
+					<-done
+				}
+				stop()
+			}
+			return s, nil
+		case <-done:
+		}
+	} else {
+		first, err, ok = next()
+	}
+
+	if err != nil || !ok {
+		stop()
+		cancel()
+		return nil, cmp.Or(err, io.EOF)
+	}
+	if a2aevent.IsTerminal(first) {
+		s.state.Store(nil)
+	}
+	s.first = first
+	return s, nil
+}
+
+// Events yields the stream's events until it ends. It must be iterated once.
 func (s *LiveSession) Events() iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		defer s.cancel()
-		defer s.markOpened()
-		streamCall(s.ctx, s.client, "SendLiveMessage", s.req, streamHandler(s.open), yield)
-	}
-}
-
-func (s *LiveSession) open(ctx context.Context, params ServiceParams, req *a2a.StreamRequest) iter.Seq2[a2a.Event, error] {
-	return func(yield func(a2a.Event, error) bool) {
-		conn, err := s.transport.SendLiveMessage(ctx, params, req)
-		if err != nil {
-			yield(nil, err)
+		if s.eventsStarted.Swap(true) {
 			return
 		}
-		s.state.Store(&liveConnState{conn: conn, tenant: req.Tenant})
-		s.markOpened()
-		conn.Events()(yield)
+		defer s.cancel()
+		defer s.stop()
+
+		if s.first != nil && !yield(s.first, nil) {
+			return
+		}
+		for event, err, ok := s.next(); ok; event, err, ok = s.next() {
+			if !yield(event, err) {
+				return
+			}
+		}
 	}
 }
 
-func (s *LiveSession) markOpened() {
-	s.openOnce.Do(func() { close(s.opened) })
+func (s *LiveSession) connState() (*liveConnState, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if state := s.state.Load(); state != nil {
+		return state, nil
+	}
+	return nil, errors.New("live stream is not open for sending")
 }
 
-func (s *LiveSession) openedConn(ctx context.Context) (*liveConnState, error) {
-	select {
-	case <-s.opened:
-	case <-s.ctx.Done():
-		return nil, s.ctx.Err()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	state := s.state.Load()
-	if state == nil {
-		return nil, errors.New("live stream failed to open")
-	}
-	return state, nil
-}
-
-// Send sends a later request on the stream. It waits until Events opens the stream.
+// Send sends a later request on the stream.
 func (s *LiveSession) Send(ctx context.Context, req *a2a.SendMessageRequest) error {
-	state, err := s.openedConn(ctx)
+	state, err := s.connState()
 	if err != nil {
 		return err
 	}
@@ -106,7 +165,7 @@ func (s *LiveSession) Send(ctx context.Context, req *a2a.SendMessageRequest) err
 
 // CloseSend tells the server that no more requests will be sent; it does not close the stream (use Close).
 func (s *LiveSession) CloseSend() error {
-	state, err := s.openedConn(s.ctx)
+	state, err := s.connState()
 	if err != nil {
 		return err
 	}
@@ -116,4 +175,7 @@ func (s *LiveSession) CloseSend() error {
 // Close shuts down the live session and releases its resources. It does not cancel the task.
 func (s *LiveSession) Close() {
 	s.cancel()
+	if !s.eventsStarted.Swap(true) {
+		s.stop()
+	}
 }
