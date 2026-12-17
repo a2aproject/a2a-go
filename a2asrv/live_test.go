@@ -29,6 +29,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/limiter"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
@@ -70,6 +71,61 @@ func newLiveHandler(t *testing.T, executor AgentExecutor, cluster bool, store ta
 	return NewHandler(executor, opts...)
 }
 
+type liveCluster string
+
+const (
+	noCluster        liveCluster = "local"
+	inProcessCluster liveCluster = "in-process cluster"
+	pullCluster      liveCluster = "pull cluster"
+	pushCluster      liveCluster = "push cluster"
+)
+
+func newLiveInputHandler(t *testing.T, executor AgentExecutor, cluster liveCluster, store *testutil.TestTaskStore, opts ...RequestHandlerOption) RequestHandler {
+	t.Helper()
+	opts = append(opts, WithLiveInput())
+	queues := newCleanableQueueManager(t)
+	withQueue := func(queue workqueue.Queue) []RequestHandlerOption {
+		return append(slices.Clone(opts), WithClusterMode(ClusterConfig{QueueManager: queues, WorkQueue: queue, TaskStore: store}))
+	}
+	switch cluster {
+	case inProcessCluster:
+		return NewHandler(executor, withQueue(workqueue.NewInMemory(nil))...)
+	case pullCluster:
+		inputs := testutil.NewInputQueue()
+		t.Cleanup(inputs.Close)
+		NewHandler(executor, withQueue(workqueue.NewPullQueue(inputs, nil))...)
+		return NewHandler(executor, withQueue(workqueue.NewPullQueue(inputs.WriteOnly(), nil))...)
+	case pushCluster:
+		var pushFn workqueue.HandlerFn
+		var wg sync.WaitGroup
+		t.Cleanup(wg.Wait)
+		writer := workqueue.WriterFunc(func(ctx context.Context, p *workqueue.Payload) (a2a.TaskID, error) {
+			wg.Add(1)
+			go func(ctx context.Context) {
+				defer wg.Done()
+				for {
+					if _, err := pushFn(ctx, p); !errors.Is(err, workqueue.ErrConcurrencyLimitExceeded) {
+						return
+					}
+					select {
+					case <-time.After(time.Millisecond):
+					case <-ctx.Done():
+						return
+					}
+				}
+			}(context.WithoutCancel(ctx))
+			return p.TaskID, nil
+		})
+		var workerQueue workqueue.Queue
+		workerQueue, pushFn = workqueue.NewPushQueueWithConfig(writer, &workqueue.PushQueueConfig{RoutedInput: true})
+		NewHandler(executor, withQueue(workerQueue)...)
+		frontendQueue, _ := workqueue.NewPushQueueWithConfig(writer, &workqueue.PushQueueConfig{RoutedInput: true})
+		return NewHandler(executor, withQueue(frontendQueue)...)
+	default:
+		return newLiveHandler(t, executor, false, store, opts...)
+	}
+}
+
 // liveStream sends requests to SendLiveMessage and reads its events one at a time.
 type liveStream struct {
 	t        *testing.T
@@ -80,7 +136,12 @@ type liveStream struct {
 
 func openLiveStream(t *testing.T, handler RequestHandler, first *a2a.StreamRequest) *liveStream {
 	t.Helper()
-	ctx, callCtx := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+	return openLiveStreamWithContext(t, t.Context(), handler, first)
+}
+
+func openLiveStreamWithContext(t *testing.T, ctx context.Context, handler RequestHandler, first *a2a.StreamRequest) *liveStream {
+	t.Helper()
+	ctx, callCtx := NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
 	requests := make(chan *a2a.StreamRequest, 8)
 	requests <- first
 	input := func(yield func(*a2a.StreamRequest, error) bool) {
@@ -114,12 +175,16 @@ func (s *liveStream) read(n int) []string {
 	return got
 }
 
-// opening reads the events of the execution started by the opening request until the agent reports the provided
-// state. The agent's events can be merged into the opening snapshot.
-func (s *liveStream) opening(state a2a.TaskState) {
+// opening reads events until the agent reports state and returns the first event.
+func (s *liveStream) opening(state a2a.TaskState) a2a.Event {
 	s.t.Helper()
-	for got := ""; !strings.HasSuffix(got, string(state)); got = s.read(1)[0] {
+	first, err, ok := s.next()
+	for event := first; !strings.HasSuffix(describeLiveEvent(event), string(state)); event, err, ok = s.next() {
+		if err != nil || !ok {
+			s.t.Fatalf("SendLiveMessage() = (%v, %v, %v), want an event", event, err, ok)
+		}
 	}
+	return first
 }
 
 // end checks that the stream ends without an error.
@@ -677,7 +742,7 @@ func (s ctxCheckedStore) Update(ctx context.Context, req *taskstore.UpdateReques
 // newInputAgent creates a task in a working state if there is none. It reports a working state for every input it reads
 // until it reads "done", and sends the inputs to seen if it is not nil.
 func newInputAgent(seen chan<- *ClientInput) *mockAgentExecutor {
-	return &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return &mockAgentExecutor{CancelFunc: newLiveAgent().CancelFunc, ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
 		return func(yield func(a2a.Event, error) bool) {
 			if execCtx.StoredTask == nil && (!yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) || !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil)) {
 				return
@@ -727,7 +792,15 @@ func newBlockingAgent(release <-chan struct{}, final a2a.TaskState, followUps ch
 
 func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 	t.Parallel()
+	for _, cluster := range []liveCluster{noCluster, inProcessCluster, pullCluster, pushCluster} {
+		t.Run(string(cluster), func(t *testing.T) {
+			t.Parallel()
+			testLiveInput(t, cluster)
+		})
+	}
+}
 
+func testLiveInput(t *testing.T, cluster liveCluster) {
 	t.Run("input is delivered to the running execution", func(t *testing.T) {
 		t.Parallel()
 		var executions atomic.Int32
@@ -738,9 +811,9 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 			executions.Add(1)
 			return execute(ctx, execCtx)
 		}
-		handler := newLiveHandler(t, agent, false, testutil.NewTestTaskStore(), WithLiveInput())
+		handler := newLiveInputHandler(t, agent, cluster, testutil.NewTestTaskStore(), WithConcurrencyConfig(limiter.ConcurrencyConfig{MaxExecutions: 1}))
 		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
-		stream.read(2)
+		stream.opening(a2a.TaskStateWorking)
 
 		req := liveRequest(nil, "more")
 		req.Request.Metadata = map[string]any{"key": "value"}
@@ -770,9 +843,9 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 
 	t.Run("input with a different generation is rejected", func(t *testing.T) {
 		t.Parallel()
-		handler := newLiveHandler(t, newInputAgent(nil), false, testutil.NewTestTaskStore(), WithLiveInput())
+		handler := newLiveInputHandler(t, newInputAgent(nil), cluster, testutil.NewTestTaskStore())
 		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
-		stream.read(2)
+		stream.opening(a2a.TaskStateWorking)
 
 		req := liveRequest(nil, "more")
 		generation := a2a.TaskGeneration(100)
@@ -788,26 +861,59 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 		stream.end()
 	})
 
+	t.Run("a cancelation ends an execution waiting for input", func(t *testing.T) {
+		t.Parallel()
+		exited := make(chan struct{})
+		agent := newInputAgent(nil)
+		execute := agent.ExecuteFunc
+		agent.ExecuteFunc = func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+			return func(yield func(a2a.Event, error) bool) {
+				defer close(exited)
+				execute(ctx, execCtx)(yield)
+			}
+		}
+		handler := newLiveInputHandler(t, agent, cluster, testutil.NewTestTaskStore())
+		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+		event := stream.opening(a2a.TaskStateWorking)
+
+		if _, err := handler.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: event.TaskInfo().TaskID}); err != nil {
+			t.Fatalf("handler.CancelTask() error = %v, want nil", err)
+		}
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("agent.Execute() still runs after the task was canceled")
+		}
+	})
+
 	t.Run("unread input starts the next execution", func(t *testing.T) {
 		t.Parallel()
-		release, followUps := make(chan struct{}), make(chan []string, 1)
-		pushStore, sender := push.NewInMemoryStore(), testutil.NewTestPushSender(t).SetSendPushError(nil)
-		handler := newLiveHandler(
-			t, newBlockingAgent(release, a2a.TaskStateInputRequired, followUps), false, testutil.NewTestTaskStore(),
-			WithLiveInput(), WithPushNotifications(pushStore, sender),
-		)
-		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
-		event, err, _ := stream.next()
-		if err != nil {
-			t.Fatalf("SendLiveMessage() error = %v, want nil", err)
-		}
-		stream.read(1)
-
+		release, followUps, completed := make(chan struct{}), make(chan []string, 1), make(chan struct{})
 		req := liveRequest(nil, "a")
 		req.Request.Config = &a2a.SendMessageConfig{PushConfig: &a2a.PushConfig{URL: "https://example.com/push"}}
+		pushStore, sender, pushed := push.NewInMemoryStore(), testutil.NewTestPushSender(t), make(chan struct{})
+		sender.SendPushFunc = func(ctx context.Context, config *a2a.PushConfig, event a2a.Event) error {
+			if update, ok := event.(*a2a.TaskMessageUpdateEvent); ok && update.Message.ID == req.Request.Message.ID {
+				close(pushed)
+			}
+			return nil
+		}
+		agent := newBlockingAgent(release, a2a.TaskStateInputRequired, followUps)
+		agent.CleanupFn = func(ctx context.Context, result a2a.SendMessageResult, err error) {
+			if task, ok := result.(*a2a.Task); ok && task.Status.State == a2a.TaskStateCompleted {
+				close(completed)
+			}
+		}
+		handler := newLiveInputHandler(t, agent, cluster, testutil.NewTestTaskStore(), WithPushNotifications(pushStore, sender))
+		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+		event := stream.opening(a2a.TaskStateWorking)
+
 		stream.requests <- req
+		if diff := cmp.Diff([]string{"message a"}, stream.read(1)); diff != "" {
+			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+		}
 		stream.requests <- liveRequest(nil, "b")
-		if diff := cmp.Diff([]string{"message a", "message b"}, stream.read(2)); diff != "" {
+		if diff := cmp.Diff([]string{"message b"}, stream.read(1)); diff != "" {
 			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
 		}
 		close(release)
@@ -824,12 +930,12 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 		if err != nil || len(configs) != 1 {
 			t.Fatalf("pushStore.List() = (%v, %v), want one config", configs, err)
 		}
-		if !slices.ContainsFunc(sender.PushedEvents, func(e a2a.Event) bool {
-			update, ok := e.(*a2a.TaskMessageUpdateEvent)
-			return ok && update.Message.ID == req.Request.Message.ID
-		}) {
-			t.Fatalf("sender.SendPush() events = %v, want the recorded input", sender.PushedEvents)
+		select {
+		case <-pushed:
+		default:
+			t.Fatalf("sender.SendPush() was not called for the recorded input")
 		}
+		<-completed
 	})
 
 	t.Run("the request which started the execution is recorded before an input delivered to it", func(t *testing.T) {
@@ -845,12 +951,30 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 				}
 			}
 		}}
-		handler := newLiveHandler(t, agent, false, testutil.NewTestTaskStore().WithTasks(t, task), WithLiveInput())
+		store := testutil.NewTestTaskStore().WithTasks(t, task)
+		recordedFirst := make(chan struct{}, 1)
+		store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+			v, err := store.InMemory.Update(ctx, req)
+			if event, ok := req.Event.(*a2a.TaskMessageUpdateEvent); ok && event.Message.Parts[0].Text() == "1" {
+				select {
+				case recordedFirst <- struct{}{}:
+				default:
+				}
+			}
+			return v, err
+		}
+		handler := newLiveInputHandler(t, agent, cluster, store)
 		stream := openLiveStream(t, handler, a2a.NewLiveSubscribe(task.ID))
 		stream.read(1)
 
 		stream.requests <- liveRequest(task, "1")
-		stream.requests <- liveRequest(task, "2")
+		go func() {
+			select {
+			case <-recordedFirst:
+				stream.requests <- liveRequest(task, "2")
+			case <-t.Context().Done():
+			}
+		}()
 		want := []string{"message 1", "message 2", "status TASK_STATE_COMPLETED"}
 		if diff := cmp.Diff(want, stream.read(3)); diff != "" {
 			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
@@ -861,7 +985,7 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 	t.Run("a stream opened with a request delivers it to the running execution", func(t *testing.T) {
 		t.Parallel()
 		task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
-		handler := newLiveHandler(t, newInputAgent(nil), false, testutil.NewTestTaskStore().WithTasks(t, task), WithLiveInput())
+		handler := newLiveInputHandler(t, newInputAgent(nil), cluster, testutil.NewTestTaskStore().WithTasks(t, task))
 		first := openLiveStream(t, handler, liveRequest(task, "a"))
 		if diff := cmp.Diff([]string{"task TASK_STATE_INPUT_REQUIRED"}, first.read(1)); diff != "" {
 			t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
@@ -947,9 +1071,9 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 
 	t.Run("a message sent again is accepted without being recorded or delivered again", func(t *testing.T) {
 		t.Parallel()
-		handler := newLiveHandler(t, newInputAgent(nil), false, testutil.NewTestTaskStore(), WithLiveInput())
+		handler := newLiveInputHandler(t, newInputAgent(nil), cluster, testutil.NewTestTaskStore())
 		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
-		stream.read(2)
+		stream.opening(a2a.TaskStateWorking)
 
 		req := liveRequest(nil, "more")
 		stream.requests <- req
@@ -965,7 +1089,7 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 	})
 
 	for _, ended := range []bool{false, true} {
-		t.Run(fmt.Sprintf("a stream closed after input waits for it behind an interrupted state, ended=%v", ended), func(t *testing.T) {
+		t.Run(fmt.Sprintf("a stream closed after input waits for its result, ended=%v", ended), func(t *testing.T) {
 			t.Parallel()
 			interrupt, finish, blocked, unblock := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 			wait := func(ctx context.Context, ch <-chan struct{}) bool {
@@ -998,18 +1122,16 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 				}
 				return store.InMemory.Update(ctx, req)
 			}
-			handler := newLiveHandler(t, agent, false, store, WithLiveInput())
+			handler := newLiveInputHandler(t, agent, cluster, store)
 			stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
-			stream.read(2)
+			stream.opening(a2a.TaskStateWorking)
 
 			if ended { // the input is offered after the execution ended, and starts the next one
 				close(finish)
 			}
 			close(interrupt)
 			<-blocked
-			time.Sleep(20 * time.Millisecond)
 			stream.requests <- liveRequest(nil, "a")
-			time.Sleep(50 * time.Millisecond) // the input is offered before the interrupted state is sent
 			close(stream.requests)
 			close(unblock)
 			if !ended {
@@ -1027,37 +1149,144 @@ func TestRequestHandler_SendLiveMessage_LiveInput(t *testing.T) {
 			}
 		})
 	}
+}
 
-	t.Run("cluster mode rejects input while the agent works", func(t *testing.T) {
-		t.Parallel()
-		release := make(chan struct{})
-		handler := NewHandler(
-			newBlockingAgent(release, a2a.TaskStateCompleted, nil),
-			WithClusterMode(ClusterConfig{
+func TestRequestHandler_SendLiveMessage_ClusterQueueWithoutLiveInputSupportRejectsInput(t *testing.T) {
+	t.Parallel()
+	queues := map[string]func(*testing.T) workqueue.Queue{
+		"custom queue": func(*testing.T) workqueue.Queue {
+			return struct{ workqueue.Queue }{workqueue.NewInMemory(nil)}
+		},
+		"in-memory queue with a custom lease manager": func(*testing.T) workqueue.Queue {
+			return workqueue.NewInMemory(&workqueue.InMemoryQueueConfig{LeaseManager: struct{ workqueue.LeaseManager }{workqueue.NewInMemoryLeaseManager()}})
+		},
+		"push queue without routed input": func(t *testing.T) workqueue.Queue {
+			var pushFn workqueue.HandlerFn
+			var wg sync.WaitGroup
+			t.Cleanup(wg.Wait)
+			leases := workqueue.NewInMemoryLeaseManager()
+			q, fn := workqueue.NewPushQueue(workqueue.WriterFunc(func(ctx context.Context, p *workqueue.Payload) (a2a.TaskID, error) {
+				lease, err := leases.Acquire(ctx, p)
+				if err != nil {
+					return "", err
+				}
+				wg.Add(1)
+				go func(ctx context.Context) {
+					defer wg.Done()
+					defer lease.Release(ctx)
+					if _, err := pushFn(ctx, p); err != nil {
+						t.Errorf("pushFn() error = %v, want nil", err)
+					}
+				}(context.WithoutCancel(ctx))
+				return lease.TaskID(), nil
+			}))
+			pushFn = fn
+			return q
+		},
+	}
+	for name, queue := range queues {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			handler := NewHandler(newBlockingAgent(release, a2a.TaskStateCompleted, nil), WithLiveInput(), WithClusterMode(ClusterConfig{
 				QueueManager: newCleanableQueueManager(t),
-				WorkQueue:    workqueue.NewInMemory(nil),
+				WorkQueue:    queue(t),
 				TaskStore:    testutil.NewTestTaskStore(),
-			}),
-			WithLiveInput(),
-		)
-		stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
-		stream.read(1) // the agent's events can be merged into the opening snapshot
+			}))
+			stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+			stream.read(1)
 
-		stream.requests <- liveRequest(nil, "more")
-		got := stream.read(1)[0]
-		for ; !strings.HasPrefix(got, "error"); got = stream.read(1)[0] {
-		}
-		if got != "error UNAVAILABLE" {
-			t.Fatalf("SendLiveMessage() = %q, want error UNAVAILABLE", got)
-		}
-		// The execution must end before the test destroys the event queues.
-		close(release)
-		for _, err, ok := stream.next(); ok; _, err, ok = stream.next() {
-			if err != nil {
-				t.Fatalf("SendLiveMessage() error = %v, want nil", err)
+			stream.requests <- liveRequest(nil, "more")
+			got := stream.read(1)[0]
+			for ; !strings.HasPrefix(got, "error"); got = stream.read(1)[0] {
+			}
+			if got != "error UNAVAILABLE" {
+				t.Fatalf("SendLiveMessage() = %q, want error UNAVAILABLE", got)
+			}
+			close(release)
+			for _, err, ok := stream.next(); ok; _, err, ok = stream.next() {
+				if err != nil {
+					t.Fatalf("SendLiveMessage() error = %v, want nil", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_ClusterInputAfterCancelIsRejected(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	agent := &mockAgentExecutor{CancelFunc: newLiveAgent().CancelFunc, ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			if yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) && yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+				<-release
 			}
 		}
-	})
+	}}
+	handler := newLiveInputHandler(t, agent, inProcessCluster, testutil.NewTestTaskStore())
+	stream := openLiveStream(t, handler, liveRequest(nil, "hi"))
+	task := stream.opening(a2a.TaskStateWorking).(*a2a.Task)
+	if _, err := handler.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task.ID}); err != nil {
+		t.Fatalf("handler.CancelTask() error = %v, want nil", err)
+	}
+
+	late := openLiveStream(t, handler, liveRequest(task, "late"))
+	if _, err, _ := late.next(); !errors.Is(err, a2a.ErrUnsupportedOperation) {
+		t.Fatalf("SendLiveMessage() error = %v, want %v", err, a2a.ErrUnsupportedOperation)
+	}
+	close(release)
+}
+
+type frontendCtxKey struct{}
+
+// delayFrontendSnapshots delays frontend store reads until ready returns true (up to 200ms).
+func delayFrontendSnapshots(store *testutil.TestTaskStore, ready func(*a2a.Task) bool) {
+	store.GetFunc = func(ctx context.Context, tid a2a.TaskID) (*taskstore.StoredTask, error) {
+		for deadline := time.Now().Add(200 * time.Millisecond); ctx.Value(frontendCtxKey{}) != nil && ctx.Done() != nil && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if stored, err := store.InMemory.Get(ctx, tid); err != nil || ready(stored.Task) {
+				return stored, err
+			}
+		}
+		return store.InMemory.Get(ctx, tid)
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_ClusterOpeningRequestStoredBeforeSnapshot(t *testing.T) {
+	t.Parallel()
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}, Generation: 3}
+	store := testutil.NewTestTaskStore().WithTasks(t, task)
+	delayFrontendSnapshots(store, func(task *a2a.Task) bool { return task.Generation >= 5 })
+	handler := newLiveHandler(t, newLiveAgent(), true, store)
+	stream := openLiveStreamWithContext(t, context.WithValue(t.Context(), frontendCtxKey{}, true), handler, liveRequest(task, "a"))
+	if diff := cmp.Diff([]string{"task TASK_STATE_INPUT_REQUIRED"}, stream.read(1)); diff != "" {
+		t.Fatalf("SendLiveMessage() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestRequestHandler_SendLiveMessage_ClusterLaterRequestStoredBeforeSnapshot(t *testing.T) {
+	t.Parallel()
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+	agent := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			for input := range execCtx.Inputs.All(ctx) {
+				if input.Message.Parts[0].Text() == "2" {
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+					return
+				}
+			}
+		}
+	}}
+	store := testutil.NewTestTaskStore().WithTasks(t, task)
+	delayFrontendSnapshots(store, func(task *a2a.Task) bool { return len(task.Timeline) > 0 })
+	handler := newLiveInputHandler(t, agent, inProcessCluster, store)
+	stream := openLiveStreamWithContext(t, context.WithValue(t.Context(), frontendCtxKey{}, true), handler, a2a.NewLiveSubscribe(task.ID))
+	stream.read(1)
+
+	stream.requests <- liveRequest(task, "1")
+	stream.requests <- liveRequest(task, "2")
+	for got := stream.read(1)[0]; !strings.HasSuffix(got, string(a2a.TaskStateCompleted)); got = stream.read(1)[0] {
+	}
+	stream.end()
 }
 
 func TestNewClientInputPipe(t *testing.T) {

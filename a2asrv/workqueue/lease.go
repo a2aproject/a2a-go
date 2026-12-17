@@ -68,7 +68,7 @@ func (q *inMemoryLeaseManager) Acquire(ctx context.Context, p *Payload) (Lease, 
 
 	tid := p.TaskID
 	switch p.Type {
-	case PayloadTypeExecute:
+	case PayloadTypeExecute, PayloadTypeInput:
 		if _, ok := q.executions[tid]; ok {
 			return nil, ErrLeaseAlreadyTaken
 		}

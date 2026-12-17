@@ -25,6 +25,10 @@ import (
 // ErrMalformedPayload is a non-retryable error which can be returned by [HandlerFn].
 var ErrMalformedPayload = errors.New("malformed payload")
 
+// ErrExecutionNotRunning is returned by [HandlerFn] for a [PayloadTypeInput] payload when no execution
+// is currently running for the task in this process.
+var ErrExecutionNotRunning = errors.New("no running execution for task")
+
 // PayloadType defines the type of payload.
 type PayloadType string
 
@@ -33,6 +37,8 @@ const (
 	PayloadTypeExecute = "execute"
 	// PayloadTypeCancel defines the payload type for cancelation.
 	PayloadTypeCancel = "cancel"
+	// PayloadTypeInput defines the payload type for a client input for the running execution of a task.
+	PayloadTypeInput = "input"
 )
 
 // Payload defines the payload for execution or cancelation.
@@ -43,7 +49,7 @@ type Payload struct {
 	TaskID a2a.TaskID
 	// CancelRequest defines the cancelation parameters. It is only set for [PayloadTypeCancel].
 	CancelRequest *a2a.CancelTaskRequest
-	// ExecuteRequest defines the execution parameters. It is only set for [PayloadTypeExecute].
+	// ExecuteRequest defines the execution parameters. It is only set for [PayloadTypeExecute] and [PayloadTypeInput].
 	ExecuteRequest *a2a.SendMessageRequest
 	// CallContext carries serializable call context data (user identity, service params, tenant)
 	// for cross-process propagation in distributed mode.
@@ -80,4 +86,17 @@ type Queue interface {
 
 	// RegisterHandler registers an executor. This method is called by the SDK.
 	RegisterHandler(HandlerConfig, HandlerFn)
+}
+
+// Capabilities describes optional features supported by a [Queue] implementation.
+type Capabilities struct {
+	// LiveInput reports whether the queue routes [PayloadTypeInput] and [PayloadTypeCancel]
+	// to the process running the task.
+	LiveInput bool
+}
+
+// CapabilitiesGetter is an optional interface implemented by [Queue] implementations to report their [Capabilities].
+type CapabilitiesGetter interface {
+	// GetCapabilities returns the optional features supported by the queue.
+	GetCapabilities() Capabilities
 }
