@@ -57,7 +57,7 @@ func (e *liveExecution) Execute(ctx context.Context, q eventpipe.Writer) error {
 	return nil
 }
 
-func (e *liveExecution) Prelude() a2a.Event {
+func (e *liveExecution) Prelude() []a2a.Event {
 	return nil
 }
 
