@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/internal/compat"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 )
 
@@ -97,6 +98,22 @@ func (c *Client) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRe
 	return func(yield func(a2a.Event, error) bool) {
 		streamCall(ctx, c, "SubscribeToTask", req, streamHandler(c.transport.SubscribeToTask), yield)
 	}
+}
+
+// SendLiveMessage opens a live stream and waits for the first event (unless reconnecting with LastSeenGeneration).
+// The stream lives until Close is called, ctx is done, Events iteration stops, or the server ends it.
+func (c *Client) SendLiveMessage(ctx context.Context, req *a2a.StreamRequest) (*LiveSession, error) {
+	transport, ok := c.transport.(LiveTransport)
+	card := c.card.Load()
+	if !ok || (card != nil && !card.Capabilities.Streaming) || compat.Compare(c.protocolVersion, a2a.Version11) < 0 {
+		return nil, fmt.Errorf("SendLiveMessage is not supported: %w", a2a.ErrUnsupportedOperation)
+	}
+	if req != nil && req.Request != nil {
+		reqCopy := *req
+		reqCopy.Request = c.withDefaultSendConfig(req.Request)
+		req = &reqCopy
+	}
+	return openLiveSession(ctx, c, transport, req)
 }
 
 // GetTaskPushConfig implements the `GetTaskPushNotificationConfig` protocol method.
@@ -237,6 +254,8 @@ func (c *Client) withTenant(ctx context.Context, payload any) any {
 		return setTenant(c, ctx, req, func(r *a2a.SendMessageRequest) *string { return &r.Tenant })
 	case *a2a.SubscribeToTaskRequest:
 		return setTenant(c, ctx, req, func(r *a2a.SubscribeToTaskRequest) *string { return &r.Tenant })
+	case *a2a.StreamRequest:
+		return setTenant(c, ctx, req, func(r *a2a.StreamRequest) *string { return &r.Tenant })
 	case *a2a.GetTaskPushConfigRequest:
 		return setTenant(c, ctx, req, func(r *a2a.GetTaskPushConfigRequest) *string { return &r.Tenant })
 	case *a2a.ListTaskPushConfigRequest:
