@@ -71,29 +71,32 @@ func newHTTPLiveHandler(cluster bool) a2asrv.RequestHandler {
 
 func TestSendLiveMessage_HTTP(t *testing.T) {
 	t.Parallel()
-	bindings := map[a2a.TransportProtocol]struct {
-		server func(a2asrv.RequestHandler, ...a2asrv.TransportOption) http.Handler
-		client func(serverURL string) (a2aclient.Transport, error)
-	}{
-		a2a.TransportProtocolJSONRPC: {a2asrv.NewJSONRPCHandler, func(u string) (a2aclient.Transport, error) { return a2aclient.NewJSONRPCTransport(u, nil), nil }},
-		a2a.TransportProtocolHTTPJSON: {a2asrv.NewRESTHandler, func(u string) (a2aclient.Transport, error) {
-			parsed, err := url.Parse(u)
-			return a2aclient.NewRESTTransport(parsed, nil), err
-		}},
-	}
-	for binding, transport := range bindings {
+	bindings := []a2a.TransportProtocol{a2a.TransportProtocolJSONRPC, a2a.TransportProtocolHTTPJSON}
+	for _, binding := range bindings {
 		for _, cluster := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s cluster=%v", binding, cluster), func(t *testing.T) {
 				t.Parallel()
 				ctx := t.Context()
-				server := httptest.NewServer(transport.server(newHTTPLiveHandler(cluster)))
+				handler := newHTTPLiveHandler(cluster)
+				var httpHandler http.Handler
+				switch binding {
+				case a2a.TransportProtocolJSONRPC:
+					httpHandler = a2asrv.NewJSONRPCHandler(handler)
+				case a2a.TransportProtocolHTTPJSON:
+					httpHandler = a2asrv.NewRESTHandler(handler)
+				}
+				server := httptest.NewServer(httpHandler)
 				t.Cleanup(server.Close)
 				card := &a2a.AgentCard{
 					SupportedInterfaces: []*a2a.AgentInterface{{URL: server.URL, ProtocolBinding: binding, ProtocolVersion: a2a.Version11}},
 					Capabilities:        a2a.AgentCapabilities{Streaming: true},
 				}
 				factory := a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
-					return transport.client(iface.URL)
+					if binding == a2a.TransportProtocolJSONRPC {
+						return a2aclient.NewJSONRPCTransport(iface.URL, server.Client()), nil
+					}
+					parsed, err := url.Parse(iface.URL)
+					return a2aclient.NewRESTTransport(parsed, server.Client()), err
 				})
 				client, err := a2aclient.NewFromCard(ctx, card, a2aclient.WithCompatTransport(a2a.Version11, binding, factory))
 				if err != nil {
