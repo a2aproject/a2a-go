@@ -154,19 +154,8 @@ func TestSendLiveMessage_HTTP(t *testing.T) {
 				staleOpen := *stale
 				staleOpen.TaskID = taskID
 				staleOpenReq := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{Message: &staleOpen, Config: staleReq.Config}}
-				staleSession, err := client.SendLiveMessage(ctx, staleOpenReq)
-				if err != nil {
-					t.Fatalf("client.SendLiveMessage() error = %v, want nil", err)
-				}
-				var staleErr error
-				for event, err := range staleSession.Events() {
-					if err == nil {
-						t.Fatalf("staleSession.Events() = (%v, nil), want error %v", event, a2a.ErrTaskGenerationMismatch)
-					}
-					staleErr = err
-				}
-				if !errors.Is(staleErr, a2a.ErrTaskGenerationMismatch) {
-					t.Fatalf("staleSession.Events() error = %v, want %v", staleErr, a2a.ErrTaskGenerationMismatch)
+				if _, err := client.SendLiveMessage(ctx, staleOpenReq); !errors.Is(err, a2a.ErrTaskGenerationMismatch) {
+					t.Fatalf("client.SendLiveMessage() error = %v, want %v", err, a2a.ErrTaskGenerationMismatch)
 				}
 				if err := session.Send(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("done"))}); err != nil {
 					t.Fatalf("session.Send() error = %v, want nil", err)
