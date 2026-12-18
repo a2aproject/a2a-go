@@ -87,7 +87,7 @@ func stripArtifact(artifact *a2a.Artifact) *a2a.Artifact {
 		return nil
 	}
 	res := *artifact
-	res.StartGeneration, res.EndGeneration, res.UpdatedAt = 0, 0, nil
+	res.StartGeneration, res.EndGeneration, res.Role, res.UpdatedAt = 0, 0, "", nil
 	return &res
 }
 

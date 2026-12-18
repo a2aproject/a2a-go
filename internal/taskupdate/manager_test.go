@@ -485,7 +485,7 @@ func TestManager_ArtifactUpdates(t *testing.T) {
 			}
 
 			got := saver.MustGet(t, task.ID).Task.Artifacts
-			ignoreGeneration := cmpopts.IgnoreFields(a2a.Artifact{}, "StartGeneration", "EndGeneration", "UpdatedAt")
+			ignoreGeneration := cmpopts.IgnoreFields(a2a.Artifact{}, "StartGeneration", "EndGeneration", "Role", "UpdatedAt")
 			if diff := cmp.Diff(tc.want, got, ignoreGeneration); diff != "" {
 				t.Errorf("wrong artifacts saved (-want +got)\ngot = %v\nwant = %v\ndiff=%s", got, tc.want, diff)
 			}
@@ -1077,7 +1077,7 @@ func TestManager_AssignsGenerations(t *testing.T) {
 		Status:    a2a.TaskStatus{State: a2a.TaskStateCompleted},
 		History:   []*a2a.Message{msg},
 		Artifacts: []*a2a.Artifact{
-			{ID: artifact.Artifact.ID, Parts: makeTextParts("foo", "bar"), StartGeneration: 3, EndGeneration: 4},
+			{ID: artifact.Artifact.ID, Parts: makeTextParts("foo", "bar"), StartGeneration: 3, EndGeneration: 4, Role: a2a.RoleAgent},
 		},
 		Generation: 5,
 		Timeline: []*a2a.TimelineEntry{
@@ -1215,7 +1215,7 @@ func TestManager_TaskSnapshotGenerations(t *testing.T) {
 			if !createdTask.CreatedAt.After(agentTime.Time) || !createdTask.UpdatedAt.Equal(*createdTask.CreatedAt) || !createdTask.Status.Timestamp.Equal(createdTask.CreatedAt.Time) {
 				t.Fatalf("m.Process() CreatedAt = %v, UpdatedAt = %v, Status.Timestamp = %v, want server time", createdTask.CreatedAt, createdTask.UpdatedAt, createdTask.Status.Timestamp)
 			}
-			wantArtifacts := []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), StartGeneration: 1, EndGeneration: 1}}
+			wantArtifacts := []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), StartGeneration: 1, EndGeneration: 1, Role: a2a.RoleAgent}}
 			if diff := cmp.Diff(wantArtifacts, createdTask.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
 				t.Fatalf("m.Process() wrong Artifacts (-want +got) diff = %s", diff)
 			}
@@ -1325,6 +1325,52 @@ func TestManager_MidStreamTask(t *testing.T) {
 			_, _, err := m.Process(t.Context(), &next)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("m.Process() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestManager_ArtifactRole(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		initialRole a2a.Role
+		append      bool
+		wantRole    a2a.Role
+	}{
+		{name: "new agent artifact", wantRole: a2a.RoleAgent},
+		{name: "append preserves user role", initialRole: a2a.RoleUser, append: true, wantRole: a2a.RoleUser},
+		{name: "replace preserves user role", initialRole: a2a.RoleUser, append: false, wantRole: a2a.RoleUser},
+		{name: "append upgrades unspecified role to agent", initialRole: a2a.RoleUnspecified, append: true, wantRole: a2a.RoleAgent},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			task := newSubmittedTask()
+			if tc.name != "new agent artifact" {
+				task.Artifacts = []*a2a.Artifact{{ID: "a", Parts: makeTextParts("x"), Role: tc.initialRole}}
+			}
+			m, store := newUpdaterWithStoredTask(t, task)
+
+			emitted, _, err := m.Process(t.Context(), &a2a.TaskArtifactUpdateEvent{
+				TaskID:    task.ID,
+				ContextID: task.ContextID,
+				Append:    tc.append,
+				Artifact:  &a2a.Artifact{ID: "a", Parts: makeTextParts("y")},
+			})
+			if err != nil {
+				t.Fatalf("m.Process() error = %v, want nil", err)
+			}
+			gotEmitted := emitted.(*a2a.TaskArtifactUpdateEvent).Artifact.Role
+			if gotEmitted != tc.wantRole {
+				t.Fatalf("emitted Artifact.Role = %q, want %q", gotEmitted, tc.wantRole)
+			}
+			gotStored := store.MustGet(t, task.ID).Task.Artifacts[0].Role
+			if gotStored != tc.wantRole {
+				t.Fatalf("stored Artifact.Role = %q, want %q", gotStored, tc.wantRole)
 			}
 		})
 	}

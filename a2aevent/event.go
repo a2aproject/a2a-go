@@ -113,12 +113,21 @@ func applyShallowArtifactUpdate(src *a2a.Task, event *a2a.TaskArtifactUpdateEven
 		return &task, nil
 	}
 
+	existing := task.Artifacts[updateIdx]
 	if !event.Append {
+		if existing.Role != a2a.RoleUnspecified && artifact.Role != existing.Role {
+			replaced := *artifact
+			replaced.Role = existing.Role
+			artifact = &replaced
+		}
 		task.Artifacts[updateIdx] = artifact
 		return &task, nil
 	}
 
-	toUpdate := *task.Artifacts[updateIdx]
+	toUpdate := *existing
+	if toUpdate.Role == a2a.RoleUnspecified && artifact.Role != a2a.RoleUnspecified {
+		toUpdate.Role = artifact.Role
+	}
 	toUpdate.Parts = slices.Clone(toUpdate.Parts)
 	toUpdate.Parts = append(toUpdate.Parts, artifact.Parts...)
 	if artifact.EndGeneration != 0 {
