@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/internal/jsonrpc"
 	"github.com/a2aproject/a2a-go/v2/internal/rest"
 	"github.com/a2aproject/a2a-go/v2/internal/sse"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
@@ -1495,5 +1497,136 @@ func TestREST_NegotiateContentType(t *testing.T) {
 				t.Fatalf("response Content-Type = %q, want %q", resp.Header.Get("Content-Type"), tc.wantContentType)
 			}
 		})
+	}
+}
+
+type v11SubscribeHandler struct{ RequestHandler }
+
+func (h v11SubscribeHandler) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
+	if callCtx, ok := CallContextFrom(ctx); ok {
+		callCtx.ProtocolVersion = a2a.Version11
+	}
+	return h.RequestHandler.SubscribeToTask(ctx, req)
+}
+
+func TestSubscribeToTask_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
+	t.Parallel()
+	bindings := []struct {
+		name       string
+		newHandler func(RequestHandler) http.Handler
+		newRequest func(ctx context.Context, baseURL string, taskID a2a.TaskID, gen a2a.TaskGeneration) (*http.Request, error)
+	}{
+		{
+			name:       "REST",
+			newHandler: func(h RequestHandler) http.Handler { return NewRESTHandler(h) },
+			newRequest: func(ctx context.Context, baseURL string, taskID a2a.TaskID, gen a2a.TaskGeneration) (*http.Request, error) {
+				u := fmt.Sprintf("%s/tasks/%s:subscribe?%s=%d", baseURL, taskID, rest.QueryLastSeenGeneration, gen)
+				return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			},
+		},
+		{
+			name:       "JSON-RPC",
+			newHandler: func(h RequestHandler) http.Handler { return NewJSONRPCHandler(h) },
+			newRequest: func(ctx context.Context, baseURL string, taskID a2a.TaskID, gen a2a.TaskGeneration) (*http.Request, error) {
+				body, err := json.Marshal(map[string]any{
+					"jsonrpc": jsonrpc.Version,
+					"id":      1,
+					"method":  jsonrpc.MethodTasksResubscribe,
+					"params":  &a2a.SubscribeToTaskRequest{ID: taskID, LastSeenGeneration: &gen},
+				})
+				if err != nil {
+					return nil, err
+				}
+				return http.NewRequestWithContext(ctx, http.MethodPost, baseURL, bytes.NewReader(body))
+			},
+		},
+	}
+
+	for _, b := range bindings {
+		for _, mode := range []struct {
+			name    string
+			cluster bool
+		}{{name: "local"}, {name: "cluster", cluster: true}} {
+			t.Run(b.name+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+				release := make(chan struct{})
+				executor := &mockAgentExecutor{
+					ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+						return func(yield func(a2a.Event, error) bool) {
+							if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+								return
+							}
+							if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+								return
+							}
+							select {
+							case <-release:
+							case <-ctx.Done():
+								return
+							}
+							yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+						}
+					},
+				}
+
+				store := testutil.NewTestTaskStore()
+				handler := newLiveHandler(t, executor, mode.cluster, store)
+				next, stop := iter.Pull2(handler.SendStreamingMessage(t.Context(), &a2a.SendMessageRequest{
+					Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+				}))
+				defer func() {
+					close(release)
+					for {
+						if _, _, ok := next(); !ok {
+							break
+						}
+					}
+					stop()
+				}()
+
+				firstEv, err, ok := next()
+				if !ok || err != nil {
+					t.Fatalf("SendStreamingMessage() first event = (%v, %v, %v), want task", firstEv, err, ok)
+				}
+				taskID := firstEv.TaskInfo().TaskID
+				if _, err, ok := next(); !ok || err != nil {
+					t.Fatalf("SendStreamingMessage() working event = (%v, %v), want nil error", err, ok)
+				}
+				stored, err := store.Get(t.Context(), taskID)
+				if err != nil {
+					t.Fatalf("store.Get() error = %v, want nil", err)
+				}
+
+				srv := httptest.NewServer(b.newHandler(v11SubscribeHandler{handler}))
+				defer srv.Close()
+
+				reqCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+				defer cancel()
+
+				httpReq, err := b.newRequest(reqCtx, srv.URL, taskID, stored.Task.Generation)
+				if err != nil {
+					t.Fatalf("newRequest() error = %v, want nil", err)
+				}
+				httpReq.Header.Set(a2a.SvcParamVersion, string(a2a.Version11))
+				httpReq.Header.Set("Accept", sse.ContentEventStream+", "+rest.ContentJSON)
+
+				resp, err := srv.Client().Do(httpReq)
+				if err != nil {
+					t.Fatalf("client.Do() error = %v, want nil", err)
+				}
+				defer func() {
+					if err := resp.Body.Close(); err != nil {
+						t.Errorf("resp.Body.Close() error = %v", err)
+					}
+				}()
+
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+				}
+				if got := resp.Header.Get("Content-Type"); got != sse.ContentEventStream {
+					t.Fatalf("Content-Type = %q, want %q", got, sse.ContentEventStream)
+				}
+			})
+		}
 	}
 }

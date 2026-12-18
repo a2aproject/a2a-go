@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
@@ -81,6 +82,8 @@ func (s *localSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event, err
 					if !yield(task, nil) || terminal {
 						return
 					}
+				} else {
+					notifyStreamEstablished(ctx)
 				}
 				emittedTaskVersion = storedTask.Version
 			}
@@ -246,8 +249,12 @@ func (s *localLiveSubscription) Events(ctx context.Context) iter.Seq2[a2a.Event,
 			task := s.initialSnapshot.Task
 			emittedTaskVersion, lastGen = s.initialSnapshot.Version, task.Generation
 			terminal := task.Status.State.Terminal()
-			if (!skipSnapshot(task, s.lastSeenGen) || terminal) && (!yield(task, nil) || terminal) {
-				return
+			if !skipSnapshot(task, s.lastSeenGen) || terminal {
+				if !yield(task, nil) || terminal {
+					return
+				}
+			} else {
+				notifyStreamEstablished(ctx)
 			}
 		}
 
@@ -383,6 +390,8 @@ func (s *remoteSubscription) emitInitialSnapshot(
 		task := storedTask.Task
 		if (!s.skipActiveSnapshot && !skipSnapshot(task, s.lastSeenGen)) || task.Status.State.Terminal() {
 			emit = task
+		} else if !s.skipActiveSnapshot {
+			notifyStreamEstablished(ctx)
 		}
 	}
 	if err != nil {
@@ -622,4 +631,19 @@ func taskHasMessageAt(ctx context.Context, task *a2a.Task, gen a2a.TaskGeneratio
 // doesn't track generations, so it never matches.
 func skipSnapshot(task *a2a.Task, lastSeen *a2a.TaskGeneration) bool {
 	return lastSeen != nil && *lastSeen > 0 && *lastSeen == task.Generation
+}
+
+type streamEstablishedKey struct{}
+
+// WithStreamEstablished attaches a one-shot signal to ctx that closes when a subscription is
+// established without emitting an opening snapshot, so HTTP handlers can flush SSE response headers.
+func WithStreamEstablished(ctx context.Context) (context.Context, <-chan struct{}) {
+	ch := make(chan struct{})
+	return context.WithValue(ctx, streamEstablishedKey{}, sync.OnceFunc(func() { close(ch) })), ch
+}
+
+func notifyStreamEstablished(ctx context.Context) {
+	if notify, ok := ctx.Value(streamEstablishedKey{}).(func()); ok {
+		notify()
+	}
 }

@@ -54,7 +54,7 @@ func NewWriter(w http.ResponseWriter) (*SSEWriter, error) {
 	return &SSEWriter{writer: w, flusher: flusher}, nil
 }
 
-// WriteHeaders writes the standard SSE headers.
+// WriteHeaders writes and flushes the standard SSE headers.
 func (w *SSEWriter) WriteHeaders() {
 	header := w.writer.Header()
 	header.Set("Content-Type", ContentEventStream)
@@ -62,6 +62,7 @@ func (w *SSEWriter) WriteHeaders() {
 	header.Set("Connection", "keep-alive")
 	header.Set("X-Accel-Buffering", "no")
 	w.writer.WriteHeader(http.StatusOK)
+	w.flusher.Flush()
 }
 
 // WriteKeepAlive writes an SSE comment to keep the connection alive.
