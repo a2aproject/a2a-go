@@ -937,6 +937,9 @@ func TestParseStreamResponse(t *testing.T) {
 		if !errors.Is(err, a2a.ErrInvalidRequest) {
 			t.Fatalf("got error %v, want %v", err, a2a.ErrInvalidRequest)
 		}
+		if got := ParseStreamError(data); got != nil {
+			t.Fatalf("ParseStreamError() = %v, want nil", got)
+		}
 	})
 
 	t.Run("multiple discriminators", func(t *testing.T) {
@@ -959,6 +962,48 @@ func TestParseStreamResponse(t *testing.T) {
 			t.Fatal("ParseStreamResponse() returned nil error, want error")
 		}
 	})
+}
+
+func TestParseStreamError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		json string
+		want *a2a.StreamError
+	}{
+		{
+			name: "unavailable",
+			json: `{"error":{"taskId":"t1","code":"UNAVAILABLE","message":"busy","referenceId":"m1","metadata":{"k":"v"}}}`,
+			want: &a2a.StreamError{TaskID: "t1", Err: a2a.ErrUnavailable, Message: "busy", ReferenceID: "m1", Metadata: map[string]any{"k": "v"}},
+		},
+		{
+			name: "invalid params",
+			json: `{"error":{"code":"INVALID_ARGUMENT","message":"invalid params","referenceId":"m1"}}`,
+			want: &a2a.StreamError{Err: a2a.ErrInvalidParams, Message: "invalid params", ReferenceID: "m1"},
+		},
+		{
+			name: "unknown error",
+			json: `{"error":{"code":"INTERNAL","message":"boom"}}`,
+			want: &a2a.StreamError{Err: a2a.ErrInternalError, Message: "boom"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			data := []byte(tc.json)
+			event, err := ParseStreamResponse(t.Context(), data)
+			if err != nil {
+				t.Fatalf("ParseStreamResponse() error = %v, want nil", err)
+			}
+			opts := cmp.Comparer(func(a, b error) bool { return a == b })
+			if diff := cmp.Diff(tc.want, event, opts); diff != "" {
+				t.Fatalf("ParseStreamResponse() wrong result (-want +got) diff = %s", diff)
+			}
+			if diff := cmp.Diff(tc.want, ParseStreamError(data), opts); diff != "" {
+				t.Fatalf("ParseStreamError() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
 }
 
 func toHTTPResponse(t *testing.T, restErr *Error) *http.Response {
