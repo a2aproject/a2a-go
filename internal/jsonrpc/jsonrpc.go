@@ -41,6 +41,7 @@ const (
 	// JSON-RPC method names per A2A spec §7
 	MethodMessageSend          = "SendMessage"
 	MethodMessageStream        = "SendStreamingMessage"
+	MethodSendLiveMessage      = "SendLiveMessage"
 	MethodTasksGet             = "GetTask"
 	MethodTasksList            = "ListTasks"
 	MethodTasksCancel          = "CancelTask"

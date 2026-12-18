@@ -53,6 +53,7 @@ func NewRESTHandler(handler RequestHandler, opts ...TransportOption) http.Handle
 
 	mux.HandleFunc("POST "+rest.MakeSendMessagePath(), h.handleSendMessage)
 	mux.HandleFunc("POST "+rest.MakeStreamMessagePath(), h.handleStreamMessage)
+	mux.HandleFunc("POST "+rest.MakeSendLiveMessagePath(), h.handleSendLiveMessage)
 	mux.HandleFunc("GET "+rest.MakeListTasksPath(), h.handleListTasks)
 	mux.HandleFunc("GET /tasks/{idAndAction}", h.handleGetOrSubscribeTask)
 	mux.HandleFunc("POST /tasks/{idAndAction}", h.handleCancelOrSubscribeTask)
@@ -164,7 +165,22 @@ func (h *restHandler) handleStreamMessage(rw http.ResponseWriter, req *http.Requ
 		return
 	}
 	fillTenant(ctx, &message.Tenant)
-	h.handleStreamingRequest(h.handler.SendStreamingMessage(ctx, &message), rw, req)
+	h.handleStreamingRequest(func(ctx context.Context) iter.Seq2[a2a.Event, error] {
+		return h.handler.SendStreamingMessage(ctx, &message)
+	}, rw, req)
+}
+
+func (h *restHandler) handleSendLiveMessage(rw http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	var streamReq a2a.StreamRequest
+	if err := utils.DecodeJSON(req.Body, &streamReq); err != nil {
+		writeRESTError(ctx, rw, a2a.ErrParseError, a2a.TaskID(""))
+		return
+	}
+	fillTenant(ctx, &streamReq.Tenant)
+	h.handleStreamingRequest(func(ctx context.Context) iter.Seq2[a2a.Event, error] {
+		return h.handler.SendLiveMessage(ctx, singleRequest(&streamReq))
+	}, rw, req)
 }
 
 func (h *restHandler) handleGetTask(taskID string, rw http.ResponseWriter, req *http.Request) {
@@ -300,7 +316,9 @@ func (h *restHandler) handleSubscribeToTask(taskID string, rw http.ResponseWrite
 	}
 	subReq := &a2a.SubscribeToTaskRequest{ID: a2a.TaskID(taskID), LastSeenGeneration: lastSeenGeneration}
 	fillTenant(ctx, &subReq.Tenant)
-	h.handleStreamingRequest(h.handler.SubscribeToTask(ctx, subReq), rw, req)
+	h.handleStreamingRequest(func(ctx context.Context) iter.Seq2[a2a.Event, error] {
+		return h.handler.SubscribeToTask(ctx, subReq)
+	}, rw, req)
 }
 
 func (h *restHandler) handleCancelTask(taskID string, rw http.ResponseWriter, req *http.Request) {
@@ -327,7 +345,7 @@ func (h *restHandler) handleCancelTask(taskID string, rw http.ResponseWriter, re
 	}
 }
 
-func (h *restHandler) handleStreamingRequest(eventSequence iter.Seq2[a2a.Event, error], rw http.ResponseWriter, req *http.Request) {
+func (h *restHandler) handleStreamingRequest(open func(context.Context) iter.Seq2[a2a.Event, error], rw http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 
 	sseWriter, err := sse.NewWriter(rw)
@@ -362,6 +380,7 @@ func (h *restHandler) handleStreamingRequest(eventSequence iter.Seq2[a2a.Event, 
 	sseChan, panicChan := make(chan sseItem), make(chan error, 1)
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	requestCtx, streamEstablished := withStreamEstablished(requestCtx)
 
 	go func() {
 		defer func() {
@@ -382,7 +401,7 @@ func (h *restHandler) handleStreamingRequest(eventSequence iter.Seq2[a2a.Event, 
 			}
 		}
 
-		for event, err := range eventSequence {
+		for event, err := range open(requestCtx) {
 			if err != nil {
 				send(sseItem{err: err})
 				return
@@ -429,6 +448,9 @@ func (h *restHandler) handleStreamingRequest(eventSequence iter.Seq2[a2a.Event, 
 			}
 			// Prevent the handler from hanging
 			return
+		case <-streamEstablished:
+			streamEstablished = nil
+			startStream()
 		case <-keepAliveChan:
 			startStream()
 			if err := sseWriter.WriteKeepAlive(ctx); err != nil {
