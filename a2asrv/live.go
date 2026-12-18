@@ -44,6 +44,20 @@ type liveSession struct {
 	wg         sync.WaitGroup
 }
 
+type streamEstablishedKey struct{}
+
+func withStreamEstablished(ctx context.Context) (context.Context, <-chan struct{}) {
+	ch := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(ch) })
+	return context.WithValue(ctx, streamEstablishedKey{}, notify), ch
+}
+
+func notifyStreamEstablished(ctx context.Context) {
+	if notify, ok := ctx.Value(streamEstablishedKey{}).(func()); ok {
+		notify()
+	}
+}
+
 // singleRequest is the input of a live stream over a binding which sends one request per call.
 func singleRequest(req *a2a.StreamRequest) iter.Seq2[*a2a.StreamRequest, error] {
 	return func(yield func(*a2a.StreamRequest, error) bool) { yield(req, nil) }
@@ -65,6 +79,9 @@ func (s *liveSession) run(ctx context.Context, input iter.Seq2[*a2a.StreamReques
 		stopReq()
 		s.yield(nil, err)
 		return
+	}
+	if firstReq.Subscribe != nil {
+		notifyStreamEstablished(ctx)
 	}
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)

@@ -211,6 +211,7 @@ func (h *jsonrpcHandler) handleStreamingRequest(ctx context.Context, rw http.Res
 	sseChan, panicChan := make(chan sseItem), make(chan error, 1)
 	requestCtx, cancelExecCtx := context.WithCancel(ctx)
 	defer cancelExecCtx()
+	requestCtx, streamEstablished := withStreamEstablished(requestCtx)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -263,6 +264,9 @@ func (h *jsonrpcHandler) handleStreamingRequest(ctx context.Context, rw http.Res
 			}
 			// Prevent the handler from hanging
 			return
+		case <-streamEstablished:
+			streamEstablished = nil
+			startStream()
 		case <-keepAliveChan:
 			startStream()
 			if err := sseWriter.WriteKeepAlive(ctx); err != nil {
