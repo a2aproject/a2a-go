@@ -15,15 +15,17 @@
 package taskupdate
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aevent"
 )
 
-// recordCreation sets the generation and timestamps of a created task and records the request message on its
-// timeline.
-func recordCreation(task *a2a.Task, request *a2a.Message) {
+// recordCreation sets the generation and timestamps of a created task, records the request message on its
+// timeline, and applies any initial client-written artifact updates in order.
+func recordCreation(task *a2a.Task, request *a2a.Message, requestArtifacts []*a2a.TaskArtifactUpdateEvent, disallowCollaboration bool) error {
 	task.Generation = 1
 	task.CreatedAt = now()
 	task.UpdatedAt = task.CreatedAt
@@ -35,12 +37,68 @@ func recordCreation(task *a2a.Task, request *a2a.Message) {
 	if request != nil {
 		task.Timeline = []*a2a.TimelineEntry{{Message: request, Generation: 1, Timestamp: task.CreatedAt}}
 	}
-	task.Artifacts = withArtifactGenerations(task.Artifacts, task.UpdatedAt)
+	if len(requestArtifacts) == 0 {
+		task.Artifacts = withArtifactGenerations(task.Artifacts, task.UpdatedAt)
+		return nil
+	}
+
+	agentArtifacts := task.Artifacts
+	finalStatus := task.Status
+	task.Artifacts = nil
+	task.Status = a2a.TaskStatus{State: a2a.TaskStateSubmitted}
+	cur := task
+	applyInitial := func(ev *a2a.TaskArtifactUpdateEvent, role a2a.Role, wrapErr error) error {
+		gen := cur.Generation + 1
+		stamped, updatedAt := recordMutation(ev, gen, cur, role)
+		next, err := a2aevent.ApplyShallowUpdate(cur, stamped)
+		if err != nil {
+			return fmt.Errorf("apply initial artifact: %w: %w", err, wrapErr)
+		}
+		next.Generation, next.UpdatedAt = gen, updatedAt
+		cur = next
+		return nil
+	}
+	for _, u := range requestArtifacts {
+		if err := applyInitial(normalizeClientUpdate(cur.TaskInfo(), u), a2a.RoleUser, a2a.ErrInvalidParams); err != nil {
+			return err
+		}
+	}
+	for _, a := range agentArtifacts {
+		if a == nil {
+			continue
+		}
+		role := a2a.RoleAgent
+		if idx := slices.IndexFunc(cur.Artifacts, func(existing *a2a.Artifact) bool { return existing != nil && existing.ID == a.ID }); idx >= 0 {
+			existingRole := effectiveRole(cur.Artifacts[idx].Role)
+			if disallowCollaboration && existingRole != a2a.RoleAgent {
+				return fmt.Errorf("artifact %q was created with role %s and cannot be updated by %s: %w", a.ID, existingRole, a2a.RoleAgent, a2a.ErrInvalidAgentResponse)
+			}
+			role = existingRole
+		}
+		ev := &a2a.TaskArtifactUpdateEvent{TaskID: cur.ID, ContextID: cur.ContextID, Artifact: a}
+		if err := applyInitial(ev, role, a2a.ErrInvalidAgentResponse); err != nil {
+			return err
+		}
+	}
+	cur.Status = finalStatus
+	*task = *cur
+	return nil
+}
+
+func normalizeClientUpdate(info a2a.TaskInfo, update *a2a.TaskArtifactUpdateEvent) *a2a.TaskArtifactUpdateEvent {
+	normalized := *update
+	normalized.TaskID = info.TaskID
+	normalized.ContextID = info.ContextID
+	normalized.Generation = 0
+	artifactCopy := *update.Artifact
+	artifactCopy.UpdatedAt = nil
+	normalized.Artifact = &artifactCopy
+	return &normalized
 }
 
 // recordMutation returns a copy of the event with the generation of the mutation it causes, and the task's
 // updatedAt after the mutation. The task's updatedAt never decreases.
-func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2a.Event, *a2a.Timestamp) {
+func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task, artifactRole a2a.Role) (a2a.Event, *a2a.Timestamp) {
 	switch v := event.(type) {
 	case *a2a.TaskStatusUpdateEvent:
 		res := *v
@@ -64,7 +122,7 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 		if !v.Append {
 			artifact.StartGeneration = gen
 		}
-		artifact.Role = artifactRole(prev, artifact.ID)
+		artifact.Role = effectiveRole(artifactRole)
 		if artifact.UpdatedAt == nil {
 			artifact.UpdatedAt = now()
 		}
@@ -88,15 +146,11 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 	return event, prev.UpdatedAt
 }
 
-func artifactRole(prev *a2a.Task, id a2a.ArtifactID) a2a.Role {
-	if prev != nil {
-		if idx := slices.IndexFunc(prev.Artifacts, func(a *a2a.Artifact) bool { return a != nil && a.ID == id }); idx >= 0 {
-			if role := prev.Artifacts[idx].Role; role != a2a.RoleUnspecified {
-				return role
-			}
-		}
+func effectiveRole(role a2a.Role) a2a.Role {
+	if role == a2a.RoleUnspecified {
+		return a2a.RoleAgent
 	}
-	return a2a.RoleAgent
+	return role
 }
 
 func withArtifactGenerations(artifacts []*a2a.Artifact, ts *a2a.Timestamp) []*a2a.Artifact {

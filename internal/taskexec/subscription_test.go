@@ -420,7 +420,7 @@ func TestRemoteSubscription_GenerationGuard(t *testing.T) {
 			}
 
 			sub := newRemoteSubscription(queue, store, tid)
-			sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
+			sub.genGuard = newGenerationGuard(store, tid, 2, appliedRequest{messageID: ownMsg.ID})
 
 			var gotEvents []a2a.Event
 			var gotErr error
@@ -470,7 +470,7 @@ func TestRemoteSubscription_GenerationGuardPassedSkipsActiveSnapshot(t *testing.
 		return &eventqueue.Message{Event: events[read-1], TaskVersion: taskstore.TaskVersion(read + 2)}, nil
 	}
 	sub := newRemoteFollowUpSubscription(queue, store, tid, 2)
-	sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
+	sub.genGuard = newGenerationGuard(store, tid, 2, appliedRequest{messageID: ownMsg.ID})
 	SkipActiveSnapshot(sub)
 
 	var got []a2a.Event
@@ -494,7 +494,7 @@ func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
 
 	store := testutil.NewTestTaskStore().WithTasks(t, snap)
 	sub := newRemoteSubscription(testutil.NewTestEventQueue(), store, tid)
-	sub.genGuard = newGenerationGuard(store, tid, 2, ownMsg.ID)
+	sub.genGuard = newGenerationGuard(store, tid, 2, appliedRequest{messageID: ownMsg.ID})
 
 	var gotEvents []a2a.Event
 	for ev, err := range sub.Events(t.Context()) {
@@ -505,5 +505,117 @@ func TestRemoteSubscription_GenerationGuard_LegacyMessageUpdate(t *testing.T) {
 	}
 	if diff := cmp.Diff([]a2a.Event{snap}, gotEvents); diff != "" {
 		t.Fatalf("sub.Events() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestRemoteSubscription_GenerationGuard_ArtifactOnly(t *testing.T) {
+	t.Parallel()
+
+	tid := a2a.NewTaskID()
+	req := &a2a.SendMessageRequest{
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+			{TaskID: tid, Artifact: &a2a.Artifact{ID: "art-own", Parts: a2a.ContentParts{a2a.NewTextPart("x")}}},
+		},
+	}
+
+	tests := []struct {
+		name    string
+		events  []a2a.Event
+		wantErr error
+	}{
+		{
+			name: "matching artifact at target generation passes",
+			events: []a2a.Event{
+				&a2a.TaskArtifactUpdateEvent{TaskID: tid, Generation: 3, Artifact: &a2a.Artifact{ID: "art-own", Parts: a2a.ContentParts{a2a.NewTextPart("x")}, Role: a2a.RoleUser}},
+				&a2a.TaskStatusUpdateEvent{TaskID: tid, Generation: 4, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}},
+			},
+		},
+		{
+			name: "same artifact ID with different content mismatches",
+			events: []a2a.Event{
+				&a2a.TaskArtifactUpdateEvent{TaskID: tid, Generation: 3, Artifact: &a2a.Artifact{ID: "art-own", Parts: a2a.ContentParts{a2a.NewTextPart("other")}, Role: a2a.RoleUser}},
+			},
+			wantErr: a2a.ErrTaskGenerationMismatch,
+		},
+		{
+			name: "other artifact at target generation mismatches",
+			events: []a2a.Event{
+				&a2a.TaskArtifactUpdateEvent{TaskID: tid, Generation: 3, Artifact: &a2a.Artifact{ID: "art-other", Parts: a2a.ContentParts{a2a.NewTextPart("x")}, Role: a2a.RoleUser}},
+			},
+			wantErr: a2a.ErrTaskGenerationMismatch,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			snap := &a2a.Task{ID: tid, Generation: 2, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			store := testutil.NewTestTaskStore().WithTasks(t, snap)
+			queue := testutil.NewTestEventQueue()
+			events := tc.events
+			queue.ReadFunc = func(context.Context) (*eventqueue.Message, error) {
+				if len(events) == 0 {
+					return nil, fmt.Errorf("unexpected queue read")
+				}
+				ev := events[0]
+				events = events[1:]
+				return &eventqueue.Message{Event: ev, TaskVersion: taskstore.TaskVersion(10 - len(events))}, nil
+			}
+			sub := newRemoteFollowUpSubscription(queue, store, tid, 1)
+			sub.genGuard = newGenerationGuard(store, tid, 2, newAppliedRequest(req))
+			SkipActiveSnapshot(sub)
+
+			var got []a2a.Event
+			var gotErr error
+			for ev, err := range sub.Events(t.Context()) {
+				if err != nil {
+					gotErr = err
+					break
+				}
+				got = append(got, ev)
+			}
+			if !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("sub.Events() error = %v, want %v", gotErr, tc.wantErr)
+			}
+			if tc.wantErr == nil {
+				if diff := cmp.Diff(tc.events, got); diff != "" {
+					t.Fatalf("sub.Events() wrong result (-want +got) diff = %s", diff)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteSubscription_GenerationGuard_ArtifactSnapshotMismatch(t *testing.T) {
+	t.Parallel()
+
+	tid := a2a.NewTaskID()
+	req := &a2a.SendMessageRequest{
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+			{TaskID: tid, Artifact: &a2a.Artifact{ID: "doc", Parts: a2a.ContentParts{a2a.NewTextPart("A")}}},
+		},
+	}
+	snap := &a2a.Task{
+		ID:         tid,
+		Generation: 4,
+		Status:     a2a.TaskStatus{State: a2a.TaskStateCompleted},
+		Artifacts: []*a2a.Artifact{
+			{ID: "doc", Parts: a2a.ContentParts{a2a.NewTextPart("B1"), a2a.NewTextPart("B2")}, StartGeneration: 3, EndGeneration: 4, Role: a2a.RoleUser},
+		},
+	}
+	store := testutil.NewTestTaskStore().WithTasks(t, snap)
+	sub := newRemoteSubscription(testutil.NewTestEventQueue(), store, tid)
+	sub.genGuard = newGenerationGuard(store, tid, 2, newAppliedRequest(req))
+
+	var gotErr error
+	for _, err := range sub.Events(t.Context()) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	if !errors.Is(gotErr, a2a.ErrTaskGenerationMismatch) {
+		t.Fatalf("sub.Events() error = %v, want %v", gotErr, a2a.ErrTaskGenerationMismatch)
 	}
 }

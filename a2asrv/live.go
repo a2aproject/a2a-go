@@ -247,6 +247,9 @@ func (s *liveSession) handle(ctx context.Context, item streamItem[*a2a.StreamReq
 }
 
 func (s *liveSession) validateSendRequest(req *a2a.SendMessageRequest) error {
+	if req != nil && len(req.ArtifactUpdates) > 0 {
+		return a2a.ErrUnsupportedOperation
+	}
 	if err := validateSendMessageRequest(req); err != nil {
 		return err
 	}

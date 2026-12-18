@@ -111,7 +111,7 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 		return b.execute(ctx, payload.TaskID, payload.ExecuteRequest, eventpipe.NewLocal(), nil)
 
 	case workqueue.PayloadTypeInput:
-		if payload.ExecuteRequest == nil || payload.ExecuteRequest.Message == nil {
+		if payload.ExecuteRequest == nil || (payload.ExecuteRequest.Message == nil && len(payload.ExecuteRequest.ArtifactUpdates) == 0) {
 			return nil, fmt.Errorf("execution request not set: %w", workqueue.ErrMalformedPayload)
 		}
 		if b.liveInput {

@@ -72,16 +72,7 @@ func (h *InterceptedHandler) CancelTask(ctx context.Context, req *a2a.CancelTask
 // SendMessage implements RequestHandler.
 func (h *InterceptedHandler) SendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
 	ctx, callCtx := attachMethodCallContext(ctx, "SendMessage", req.Tenant)
-	if msg := req.Message; msg != nil {
-		ctx = h.withLoggerContext(
-			ctx,
-			slog.String("message_id", msg.ID),
-			slog.String("task_id", string(msg.TaskID)),
-			slog.String("context_id", msg.ContextID),
-		)
-	} else {
-		ctx = h.withLoggerContext(ctx)
-	}
+	ctx = h.withSendRequestLoggerContext(ctx, req)
 	return doCall(ctx, callCtx, h, req, h.Handler.SendMessage)
 }
 
@@ -93,19 +84,32 @@ func (h *InterceptedHandler) SendStreamingMessage(ctx context.Context, req *a2a.
 			yield(nil, err)
 			return
 		}
-		if req.Message != nil {
-			msg := req.Message
-			ctx = h.withLoggerContext(
-				ctx,
-				slog.String("message_id", msg.ID),
-				slog.String("task_id", string(msg.TaskID)),
-				slog.String("context_id", msg.ContextID),
-			)
-		} else {
-			ctx = h.withLoggerContext(ctx)
-		}
+		ctx = h.withSendRequestLoggerContext(ctx, req)
 		streamCall(ctx, callCtx, h, req, h.Handler.SendStreamingMessage, yield)
 	}
+}
+
+func (h *InterceptedHandler) withSendRequestLoggerContext(ctx context.Context, req *a2a.SendMessageRequest) context.Context {
+	if req == nil {
+		return h.withLoggerContext(ctx)
+	}
+	if msg := req.Message; msg != nil {
+		return h.withLoggerContext(
+			ctx,
+			slog.String("message_id", msg.ID),
+			slog.String("task_id", string(msg.TaskID)),
+			slog.String("context_id", msg.ContextID),
+		)
+	}
+	if len(req.ArtifactUpdates) > 0 && req.ArtifactUpdates[0] != nil {
+		u := req.ArtifactUpdates[0]
+		return h.withLoggerContext(
+			ctx,
+			slog.String("task_id", string(u.TaskID)),
+			slog.String("context_id", u.ContextID),
+		)
+	}
+	return h.withLoggerContext(ctx)
 }
 
 // SubscribeToTask implements RequestHandler.

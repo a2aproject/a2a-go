@@ -34,10 +34,10 @@ type agentCardEnforcer struct {
 // the provided [a2a.AgentCard] and rejects the ones which do not conform to it.
 //
 // Requests to methods which are not supported according to [a2a.AgentCard.Capabilities]
-// (streaming, push notifications, extended agent card) are rejected, as well as requests
+// (streaming, push notifications, extended agent card, user artifacts) are rejected, as well as requests
 // which do not activate all the required extensions.
 //
-// Message parts are validated against the input modes declared by the card skills. Skills
+// Message and client-written artifact parts are validated against the input modes declared by the card skills. Skills
 // without input modes inherit [a2a.AgentCard.DefaultInputModes], which are also used if the
 // card has no skills. If a client did not set [a2a.Part.MediaType], it is inferred from the
 // part content: "text/plain" for [a2a.Text], "application/json" for [a2a.Data] and
@@ -65,6 +65,9 @@ func (a *agentCardEnforcer) Before(ctx context.Context, callCtx *CallContext, re
 	if err := a.checkPushConfig(callCtx, req); err != nil {
 		return ctx, nil, err
 	}
+	if err := a.checkUserArtifacts(callCtx, req); err != nil {
+		return ctx, nil, err
+	}
 	if err := a.checkInputModes(callCtx, req); err != nil {
 		return ctx, nil, err
 	}
@@ -82,6 +85,21 @@ func (a *agentCardEnforcer) checkPushConfig(callCtx *CallContext, req *Request) 
 			return nil
 		}
 		return a2a.ErrPushNotificationNotSupported
+	}
+	return nil
+}
+
+func (a *agentCardEnforcer) checkUserArtifacts(callCtx *CallContext, req *Request) error {
+	if a.capabilities.UserArtifacts {
+		return nil
+	}
+	switch callCtx.Method() {
+	case "SendMessage", "SendStreamingMessage", "SendLiveMessage":
+		r := sendMessageRequest(req)
+		if r == nil || len(r.ArtifactUpdates) == 0 {
+			return nil
+		}
+		return a2a.ErrUnsupportedOperation
 	}
 	return nil
 }
@@ -146,11 +164,20 @@ func (a *agentCardEnforcer) checkInputModes(callCtx *CallContext, req *Request) 
 	switch callCtx.Method() {
 	case "SendMessage", "SendStreamingMessage", "SendLiveMessage":
 		r := sendMessageRequest(req)
-		if r == nil || r.Message == nil {
+		if r == nil {
 			return nil
 		}
-		if err := validateMediaTypes(a.inputModes, r.Message); err != nil {
-			return err
+		if r.Message != nil {
+			if err := validatePartMediaTypes(a.inputModes, r.Message.Parts); err != nil {
+				return err
+			}
+		}
+		for _, u := range r.ArtifactUpdates {
+			if u != nil && u.Artifact != nil {
+				if err := validatePartMediaTypes(a.inputModes, u.Artifact.Parts); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -193,8 +220,11 @@ func parseMediaTypes(mediaTypes []string) ([]string, error) {
 	return parsed, nil
 }
 
-func validateMediaTypes(inputModes []string, msg *a2a.Message) error {
-	for _, part := range msg.Parts {
+func validatePartMediaTypes(inputModes []string, parts a2a.ContentParts) error {
+	for _, part := range parts {
+		if part == nil {
+			return fmt.Errorf("part cannot be nil: %w", a2a.ErrInvalidParams)
+		}
 		mediaType := effectiveMediaType(part)
 		parsedMediaType, _, err := mime.ParseMediaType(mediaType)
 		if err != nil {

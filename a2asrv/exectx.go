@@ -38,12 +38,15 @@ func WithExecutorContextInterceptor(interceptor ExecutorContextInterceptor) Requ
 
 // ExecutorContext provides information about an incoming A2A request to [AgentExecutor].
 type ExecutorContext struct {
-	// A message which triggered the execution. nil for cancelation request.
+	// A message which triggered the execution. nil for cancelation or artifact-only requests.
 	Message *a2a.Message
-	// TaskID is an ID of the task or a newly generated UUIDv4 in case Message did not reference any Task.
+	// ArtifactUpdates are client-written artifact updates from the request which triggered the execution.
+	// They MUST NOT be modified.
+	ArtifactUpdates []*a2a.TaskArtifactUpdateEvent
+	// TaskID is an ID of the task or a newly generated UUIDv4 in case the request did not reference any Task.
 	TaskID a2a.TaskID
-	// StoredTask is present if request message specified a TaskID. It is the full task state with the request
-	// message appended to history. It MUST NOT be modified.
+	// StoredTask is present if the request referenced an existing TaskID. It is the full task state with the request
+	// message and any artifact updates applied. It MUST NOT be modified.
 	StoredTask *a2a.Task
 	// RelatedTasks can be present when Message includes Task references and RequestContextBuilder is configured to load them.
 	RelatedTasks []*a2a.Task

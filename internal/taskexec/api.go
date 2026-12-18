@@ -70,9 +70,9 @@ type Factory interface {
 
 // Processor implementation handles events produced during AgentExecution.
 type Processor interface {
-	// Prelude returns an event to process before the events of the pipe, or nil. It goes before the events of the agent,
+	// Prelude returns events to process before the events of the pipe, or nil. They go before the events of the agent,
 	// a concurrent cancelation and the inputs.
-	Prelude() a2a.Event
+	Prelude() []a2a.Event
 
 	// Process is called for each event produced by the started Execution. Called in a separate goroutine.
 	Process(context.Context, a2a.Event) (*ProcessorResult, error)
