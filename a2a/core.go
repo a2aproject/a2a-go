@@ -631,8 +631,9 @@ func (a *Artifact) SetMeta(k string, v any) {
 
 var _ Event = (*TaskArtifactUpdateEvent)(nil)
 
-// TaskArtifactUpdateEvent is an event sent by the agent to notify the client that an artifact has been
-// generated or updated. This is typically used in streaming models.
+// TaskArtifactUpdateEvent represents an artifact being created or updated on a task.
+// Agents emit it in streams to notify clients, and clients can also send it via
+// [SendMessageRequest.ArtifactUpdates] to write user artifacts.
 type TaskArtifactUpdateEvent struct {
 	// Append indicates if the content of this artifact should be appended to a previously sent
 	// artifact with the same ID.
