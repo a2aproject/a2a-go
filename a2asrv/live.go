@@ -197,18 +197,16 @@ func (s *liveSession) handle(ctx context.Context, item streamItem[*a2a.StreamReq
 		return s.yield(s.reject(req, fmt.Errorf("the stream is bound to tenant %q: %w", s.tenant, a2a.ErrInvalidParams)), nil)
 	}
 	sendReq := req.Request
-	if err := s.validateSendRequest(sendReq); err != nil {
+	if sendReq != nil && len(sendReq.ArtifactUpdates) > 0 && s.h.userArtifacts == nil {
+		return s.yield(s.reject(req, a2a.ErrUnsupportedOperation), nil)
+	}
+	var err error
+	sendReq, err = live.BindTaskID(sendReq, s.taskID)
+	if err != nil {
 		return s.yield(s.reject(req, err), nil)
 	}
-	if msg := sendReq.Message; msg != nil && msg.TaskID != s.taskID {
-		if msg.TaskID != "" {
-			return s.yield(s.reject(req, fmt.Errorf("the stream is bound to task %q: %w", s.taskID, a2a.ErrInvalidParams)), nil)
-		}
-		withTask := *msg
-		withTask.TaskID = s.taskID
-		copied := *sendReq
-		copied.Message = &withTask
-		sendReq = &copied
+	if err := s.validateSendRequest(sendReq); err != nil {
+		return s.yield(s.reject(req, err), nil)
 	}
 
 	s.submitting = true
@@ -230,7 +228,7 @@ func (s *liveSession) handle(ctx context.Context, item streamItem[*a2a.StreamReq
 }
 
 func (s *liveSession) validateSendRequest(req *a2a.SendMessageRequest) error {
-	if req != nil && len(req.ArtifactUpdates) > 0 {
+	if req != nil && len(req.ArtifactUpdates) > 0 && s.h.userArtifacts == nil {
 		return a2a.ErrUnsupportedOperation
 	}
 	if err := validateSendMessageRequest(req); err != nil {
@@ -261,8 +259,16 @@ func validateStreamRequest(req *a2a.StreamRequest) error {
 }
 
 func referenceID(req *a2a.StreamRequest) string {
-	if req != nil && req.Request != nil && req.Request.Message != nil {
+	if req == nil || req.Request == nil {
+		return ""
+	}
+	if req.Request.Message != nil && req.Request.Message.ID != "" {
 		return req.Request.Message.ID
+	}
+	for _, u := range req.Request.ArtifactUpdates {
+		if u != nil && u.Artifact != nil && u.Artifact.ID != "" {
+			return string(u.Artifact.ID)
+		}
 	}
 	return ""
 }

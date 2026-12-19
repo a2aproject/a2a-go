@@ -142,7 +142,11 @@ func (b *workQueueHandler) handle(ctx context.Context, payload *workqueue.Payloa
 }
 
 func (b *workQueueHandler) execute(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, pipe *eventpipe.Local, inbox *Inbox[*Input]) (a2a.SendMessageResult, error) {
-	executor, processor, cleaner, err := b.factory.CreateExecutor(ctx, tid, req, inbox)
+	return b.executeWithSetup(ctx, ctx, tid, req, pipe, inbox)
+}
+
+func (b *workQueueHandler) executeWithSetup(setupCtx, ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, pipe *eventpipe.Local, inbox *Inbox[*Input]) (a2a.SendMessageResult, error) {
+	executor, processor, cleaner, err := b.factory.CreateExecutor(setupCtx, tid, req, inbox)
 	if err != nil {
 		if errors.Is(err, a2a.ErrTaskGenerationMismatch) {
 			log.Info(ctx, "skipping execution due to task generation mismatch", "error", err)
@@ -184,13 +188,20 @@ func (b *workQueueHandler) deliverInput(ctx context.Context, tid a2a.TaskID, req
 
 func (b *workQueueHandler) runLive(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, execution *workerExecution) (a2a.SendMessageResult, error) {
 	hb, hasHB := workqueue.HeartbeaterFrom(ctx)
+	recorded := false
+	var recordedArtifacts []*a2a.TaskArtifactUpdateEvent
 	for {
-		result, err := b.execute(ctx, tid, req, execution.pipe, execution.inbox)
+		setupCtx := ctx
+		if recorded {
+			setupCtx = WithRecordedInput(ctx, tid, req, recordedArtifacts)
+		}
+		result, err := b.executeWithSetup(setupCtx, ctx, tid, req, execution.pipe, execution.inbox)
 		first, next := b.endLive(ctx, tid, execution, result)
 		if next == nil {
 			return result, err
 		}
 		ctx, req, execution = first.Ctx, unreadRequest(first), next
+		recorded, recordedArtifacts = true, first.ArtifactUpdates
 		if hasHB {
 			ctx = workqueue.AttachHeartbeater(ctx, hb)
 		}

@@ -318,27 +318,43 @@ func (m *distributedManager) enqueueExecute(ctx context.Context, req *a2a.SendMe
 			return nil, fmt.Errorf("request contextID different from task contextID: %w", a2a.ErrInvalidParams)
 		}
 
-		if payloadType == workqueue.PayloadTypeInput && req.Message != nil && len(req.ArtifactUpdates) == 0 && MessageRecorded(storedTask, req.Message.ID) {
-			var queue eventqueue.Reader
-			if subscribe {
-				var err error
-				queue, err = m.queueManager.CreateReader(ctx, reqTaskID)
-				if err != nil {
-					return nil, fmt.Errorf("failed to subscribe to execution events: %w", err)
+		// Detect retried live inputs (e.g. after reconnect) by Message.ID; if the message was already
+		// recorded, skip re-enqueueing when all artifacts are applied or enqueue only the remaining ones.
+		pendingArtifacts := req.ArtifactUpdates
+		alreadyRecorded := false
+		if payloadType == workqueue.PayloadTypeInput && req.Message != nil {
+			if msgGen, ok := MessageGeneration(storedTask, req.Message.ID); ok {
+				alreadyRecorded = true
+				applied := len(req.ArtifactUpdates)
+				if msgGen > 0 && len(req.ArtifactUpdates) > 0 {
+					applied = CountRecordedArtifacts(storedTask, msgGen, req.ArtifactUpdates)
 				}
+				if applied == len(req.ArtifactUpdates) {
+					var queue eventqueue.Reader
+					if subscribe {
+						var err error
+						queue, err = m.queueManager.CreateReader(ctx, reqTaskID)
+						if err != nil {
+							return nil, fmt.Errorf("failed to subscribe to execution events: %w", err)
+						}
+					}
+					return &enqueueResult{taskID: reqTaskID, queue: queue, fromVersion: taskStoreTask.Version, fromGen: storedTask.Generation, recorded: true}, nil
+				}
+				pendingArtifacts = req.ArtifactUpdates[applied:]
 			}
-			return &enqueueResult{taskID: reqTaskID, queue: queue, fromVersion: taskStoreTask.Version, fromGen: storedTask.Generation, recorded: true}, nil
 		}
 
-		if err := CheckGeneration(reqTaskID, req, storedTask.Generation); err != nil {
-			return nil, err
+		if !alreadyRecorded {
+			if err := CheckGeneration(reqTaskID, req, storedTask.Generation); err != nil {
+				return nil, err
+			}
 		}
 
 		if storedTask.Status.State.Terminal() {
 			return nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Status.State, a2a.ErrUnsupportedOperation)
 		}
 
-		if err := taskupdate.ValidateClientArtifacts(storedTask, req.ArtifactUpdates, m.disallowArtifactCollaboration); err != nil {
+		if err := taskupdate.ValidateClientArtifacts(storedTask, pendingArtifacts, m.disallowArtifactCollaboration); err != nil {
 			return nil, err
 		}
 		fromVersion = taskStoreTask.Version
