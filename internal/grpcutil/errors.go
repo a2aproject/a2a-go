@@ -40,8 +40,8 @@ var errorMappings = []struct {
 }{
 	// Primary mappings (used for FromGRPCError as the first match is chosen)
 	{codes.NotFound, a2a.ErrTaskNotFound},
-	{codes.FailedPrecondition, a2a.ErrTaskNotCancelable},
 	{codes.FailedPrecondition, a2a.ErrUnsupportedOperation},
+	{codes.FailedPrecondition, a2a.ErrTaskNotCancelable},
 	{codes.InvalidArgument, a2a.ErrInvalidParams},
 	{codes.Internal, a2a.ErrInternalError},
 	{codes.Unauthenticated, a2a.ErrUnauthenticated},

@@ -413,6 +413,11 @@ func TestFromGRPCErrorEdgeCases(t *testing.T) {
 			err:  status.Error(codes.Unavailable, "conn lost"),
 			want: a2a.NewError(a2a.ErrInternalError, "conn lost"),
 		},
+		{
+			name: "FailedPrecondition without reason -> ErrUnsupportedOperation",
+			err:  status.Error(codes.FailedPrecondition, "unsupported"),
+			want: a2a.NewError(a2a.ErrUnsupportedOperation, "unsupported"),
+		},
 	}
 
 	for _, tc := range tests {
