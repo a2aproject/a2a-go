@@ -29,6 +29,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/internal/jsonrpc"
 	"github.com/a2aproject/a2a-go/v2/internal/sse"
+	"github.com/a2aproject/a2a-go/v2/internal/taskexec"
 	"github.com/a2aproject/a2a-go/v2/internal/utils"
 	"github.com/a2aproject/a2a-go/v2/log"
 )
@@ -211,6 +212,7 @@ func (h *jsonrpcHandler) handleStreamingRequest(ctx context.Context, rw http.Res
 	sseChan, panicChan := make(chan sseItem), make(chan error, 1)
 	requestCtx, cancelExecCtx := context.WithCancel(ctx)
 	defer cancelExecCtx()
+	requestCtx, streamEstablished := taskexec.WithStreamEstablished(requestCtx)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -261,6 +263,9 @@ func (h *jsonrpcHandler) handleStreamingRequest(ctx context.Context, rw http.Res
 			}
 			// Prevent the handler from hanging
 			return
+		case <-streamEstablished:
+			streamEstablished = nil
+			startStream()
 		case <-keepAliveChan:
 			startStream()
 			if err := sseWriter.WriteKeepAlive(ctx); err != nil {
