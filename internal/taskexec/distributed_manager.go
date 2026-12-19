@@ -160,18 +160,16 @@ func (m *distributedManager) subscribeLiveWithInput(ctx context.Context, req *a2
 			return nil, fmt.Errorf("task loading failed: %w", err)
 		}
 		if execution := m.workHandler.runningExecution(tid); execution != nil {
-			queue, err := m.queueManager.CreateReader(ctx, tid)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get event queue: %w", err)
-			}
 			delivered, err := offerInput(ctx, execution.pipe, execution.ended, req)
 			if err != nil {
-				safeCloseReader(ctx, queue)
 				return nil, err
 			}
 			if !delivered {
-				safeCloseReader(ctx, queue)
 				continue
+			}
+			queue, err := m.queueManager.CreateReader(ctx, tid)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get event queue: %w", err)
 			}
 			storedTask, err := m.taskStore.Get(ctx, tid)
 			if err != nil {

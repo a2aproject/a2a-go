@@ -307,17 +307,18 @@ func offerInput(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{
 	if err := pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	var err error
 	select {
 	case <-in.done:
 	case <-ended:
 	case <-ctx.Done():
-		return false, ctx.Err()
+		err = ctx.Err()
 	}
 	select {
 	case <-in.done:
 		return true, in.err
 	default:
-		return false, nil
+		return false, err
 	}
 }
 

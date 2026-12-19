@@ -183,17 +183,14 @@ func (b *workQueueHandler) deliverInput(ctx context.Context, tid a2a.TaskID, req
 }
 
 func (b *workQueueHandler) runLive(ctx context.Context, tid a2a.TaskID, req *a2a.SendMessageRequest, execution *workerExecution) (a2a.SendMessageResult, error) {
-	hb, hasHB := workqueue.HeartbeaterFrom(ctx)
+	hb, _ := workqueue.HeartbeaterFrom(ctx)
 	for {
 		result, err := b.execute(ctx, tid, req, execution.pipe, execution.inbox)
 		first, next := b.endLive(ctx, tid, execution, result)
 		if next == nil {
 			return result, err
 		}
-		ctx, req, execution = first.Ctx, unreadRequest(first), next
-		if hasHB {
-			ctx = workqueue.AttachHeartbeater(ctx, hb)
-		}
+		ctx, req, execution = workqueue.AttachHeartbeater(first.Ctx, hb), unreadRequest(first), next
 	}
 }
 

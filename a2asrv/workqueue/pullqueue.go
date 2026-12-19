@@ -154,14 +154,13 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 		}
 	}
 
-	if hb, ok := msg.(Heartbeater); ok {
-		ctx = AttachHeartbeater(ctx, hb)
-	}
-
 	p := msg.Payload()
 	var stopInputs func()
 	if p != nil && q.inputRW != nil && (p.Type == PayloadTypeExecute || p.Type == PayloadTypeInput) {
 		stopInputs = q.readInputs(ctx, p.TaskID, handlerFn)
+	}
+	if hb, ok := msg.(Heartbeater); ok {
+		ctx = AttachHeartbeater(ctx, hb)
 	}
 	if p != nil && p.Type == PayloadTypeInput {
 		cp := *p
@@ -224,6 +223,9 @@ func (q *pullQueue) readInputs(ctx context.Context, tid a2a.TaskID, handlerFn Ha
 				if p != nil && p.Type == PayloadTypeCancel {
 					callCtx = context.WithoutCancel(ctx)
 				}
+				if hb, ok := msg.(Heartbeater); ok {
+					callCtx = AttachHeartbeater(callCtx, hb)
+				}
 				_, handleErr := handlerFn(callCtx, p)
 				q.settleInput(ctx, msg, handleErr)
 				if errors.Is(handleErr, ErrExecutionNotRunning) {
@@ -257,6 +259,8 @@ func (q *pullQueue) readInputs(ctx context.Context, tid a2a.TaskID, handlerFn Ha
 func (q *pullQueue) settleInput(ctx context.Context, msg Message, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settlementTimeout)
 	defer cancel()
+	// TODO: add a PullQueueConfig handler for non-retryable errors (e.g. ErrMalformedPayload,
+	// terminal task state) so they are neither masked as normal Complete() nor returned for retry.
 	if err == nil || errors.Is(err, ErrMalformedPayload) {
 		err = msg.Complete(ctx)
 	} else {
