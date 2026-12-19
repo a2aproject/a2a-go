@@ -86,6 +86,11 @@ func openLiveSession(ctx context.Context, c *Client, transport LiveTransport, re
 		}()
 		select {
 		case <-opened:
+		case <-done:
+		}
+		select {
+		case <-done:
+		default:
 			s.next = func() (a2a.Event, error, bool) {
 				if done != nil {
 					<-done
@@ -101,7 +106,6 @@ func openLiveSession(ctx context.Context, c *Client, transport LiveTransport, re
 				stop()
 			}
 			return s, nil
-		case <-done:
 		}
 	} else {
 		first, err, ok = next()
