@@ -21,6 +21,7 @@ import (
 	"io"
 	"iter"
 	"strings"
+	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -70,7 +71,7 @@ type grpcTransport struct {
 	closeConnFn func() error
 }
 
-var _ a2aclient.Transport = (*grpcTransport)(nil)
+var _ a2aclient.LiveTransport = (*grpcTransport)(nil)
 
 // A2A protocol methods
 
@@ -169,6 +170,60 @@ func (c *grpcTransport) SendStreamingMessage(ctx context.Context, params a2aclie
 		}
 
 		drainEventStream(stream, yield)
+	}
+}
+
+func (c *grpcTransport) SendLiveMessage(ctx context.Context, params a2aclient.ServiceParams, req *a2a.StreamRequest) (a2aclient.LiveConn, error) {
+	pbReq, err := pbconv.ToProtoStreamRequest(req)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	var md grpcutil.CallMetadata
+	stream, err := c.client.SendLiveMessage(withGRPCMetadata(ctx, params), md.CallOptions()...)
+	if err != nil {
+		cancel()
+		return nil, md.FromGRPCError(err)
+	}
+	// io.EOF means the server ended the stream. Its status is returned by Events.
+	if err := stream.Send(pbReq); err != nil && !errors.Is(err, io.EOF) {
+		cancel()
+		return nil, grpcutil.FromGRPCError(err)
+	}
+	return &grpcLiveConn{stream: stream, cancel: cancel}, nil
+}
+
+type grpcLiveConn struct {
+	mu     sync.Mutex
+	stream grpc.BidiStreamingClient[a2apb.StreamRequest, a2apb.StreamResponse]
+	cancel context.CancelFunc
+}
+
+// Send ignores params because gRPC sends service parameters only when the stream opens.
+func (c *grpcLiveConn) Send(ctx context.Context, params a2aclient.ServiceParams, req *a2a.StreamRequest) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pbReq, err := pbconv.ToProtoStreamRequest(req)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return grpcutil.FromGRPCError(c.stream.Send(pbReq))
+}
+
+func (c *grpcLiveConn) CloseSend() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stream.CloseSend()
+}
+
+func (c *grpcLiveConn) Events() iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		defer c.cancel()
+		drainEventStream(c.stream, yield)
 	}
 }
 
