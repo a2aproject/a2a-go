@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 	"github.com/a2aproject/a2a-go/v2/internal/eventpipe"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
 )
@@ -82,6 +84,23 @@ func (e *liveExecution) Cleanup(context.Context, a2a.SendMessageResult, error) {
 
 func TestManager_SubmitLiveInput(t *testing.T) {
 	t.Parallel()
+	for _, cluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster=%v", cluster), func(t *testing.T) {
+			t.Parallel()
+			testSubmitLiveInput(t, cluster)
+		})
+	}
+}
+
+func running(ctx context.Context, manager Manager, tid a2a.TaskID) bool {
+	if m, ok := manager.(*distributedManager); ok {
+		return m.workHandler.runningExecution(tid) != nil
+	}
+	_, err := manager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: tid})
+	return err == nil
+}
+
+func testSubmitLiveInput(t *testing.T, cluster bool) {
 	errNotStarted := errors.New("not started")
 	tests := []struct {
 		name             string
@@ -115,6 +134,11 @@ func TestManager_SubmitLiveInput(t *testing.T) {
 			}}
 			store := testutil.NewTestTaskStore().WithTasks(t, task)
 			manager := NewLocalManager(LocalManagerConfig{Factory: factory, TaskStore: store, LiveInput: true})
+			if cluster {
+				manager = NewDistributedManager(DistributedManagerConfig{
+					Factory: factory, TaskStore: store, QueueManager: eventqueue.NewInMemoryManager(), WorkQueue: workqueue.NewInMemory(nil), LiveInput: true,
+				})
+			}
 			sub, err := manager.Execute(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("a"))})
 			if err != nil {
 				t.Fatalf("manager.Execute() error = %v, want nil", err)
@@ -135,7 +159,7 @@ func TestManager_SubmitLiveInput(t *testing.T) {
 				close(execution.proceed)
 			}
 			err = liveSub.Submit(t.Context(), input)
-			if tc.offerWhileEnding {
+			if tc.offerWhileEnding && !cluster {
 				if !errors.Is(err, errNotStarted) {
 					t.Fatalf("liveSub.Submit() error = %v, want %v", err, errNotStarted)
 				}
@@ -144,8 +168,6 @@ func TestManager_SubmitLiveInput(t *testing.T) {
 			}
 			if !tc.offerWhileEnding {
 				close(execution.release)
-			}
-			for range sub.Events(t.Context()) {
 			}
 
 			if tc.wantNext {
@@ -159,9 +181,19 @@ func TestManager_SubmitLiveInput(t *testing.T) {
 				}
 				return
 			}
+			for range sub.Events(t.Context()) {
+			}
+			for deadline := time.Now().Add(time.Second); running(t.Context(), manager, task.ID); time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("execution still running, want it to end")
+				}
+			}
 			next := &a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("c"))}
-			if err := liveSub.Submit(t.Context(), next); !errors.Is(err, errNotStarted) {
+			err = liveSub.Submit(t.Context(), next)
+			if !cluster && !errors.Is(err, errNotStarted) {
 				t.Fatalf("liveSub.Submit() error = %v, want %v", err, errNotStarted)
+			} else if cluster && err != nil {
+				t.Fatalf("liveSub.Submit() error = %v, want nil", err)
 			}
 			if got := <-created; got.Message.ID != next.Message.ID {
 				t.Fatalf("factory.CreateExecutor() message = %v, want %v", got.Message.ID, next.Message.ID)

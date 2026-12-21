@@ -585,3 +585,56 @@ func TestClusterFrontend_Cancel(t *testing.T) {
 		})
 	}
 }
+
+type liveTestWorkQueue struct {
+	workqueue.Queue
+}
+
+func (liveTestWorkQueue) GetCapabilities() workqueue.Capabilities {
+	return workqueue.Capabilities{LiveInput: true}
+}
+
+func TestClusterFrontend_SubmitLeaseRetry(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		failures   int
+		wantWrites int
+		wantErr    error
+	}{
+		{name: "lease released", failures: 2, wantWrites: 3},
+		{name: "lease held", failures: leaseAttempts, wantWrites: leaseAttempts, wantErr: workqueue.ErrLeaseAlreadyTaken},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+			writes := 0
+			queue := testutil.NewTestWorkQueue()
+			queue.WriteFunc = func(ctx context.Context, p *workqueue.Payload) (a2a.TaskID, error) {
+				if writes++; writes <= tc.failures {
+					return "", workqueue.ErrLeaseAlreadyTaken
+				}
+				return p.TaskID, nil
+			}
+			frontend := NewDistributedManager(DistributedManagerConfig{
+				TaskStore:    testutil.NewTestTaskStore().WithTasks(t, task),
+				QueueManager: testutil.NewTestQueueManager(),
+				WorkQueue:    liveTestWorkQueue{queue},
+				LiveInput:    true,
+			})
+
+			liveSub, err := frontend.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID))
+			if err != nil {
+				t.Fatalf("SubscribeLive() error = %v, want nil", err)
+			}
+			err = liveSub.Submit(t.Context(), &a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("input"))})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Submit() error = %v, want %v", err, tc.wantErr)
+			}
+			if writes != tc.wantWrites {
+				t.Fatalf("WorkQueue.Write() calls = %d, want %d", writes, tc.wantWrites)
+			}
+		})
+	}
+}

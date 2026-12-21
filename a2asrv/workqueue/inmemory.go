@@ -64,6 +64,11 @@ func (q *inMemoryQueue) Write(ctx context.Context, p *Payload) (a2a.TaskID, erro
 		if hb, ok := lease.(Heartbeater); ok {
 			ctx = AttachHeartbeater(ctx, hb)
 		}
+		if p != nil && p.Type == PayloadTypeInput {
+			cp := *p
+			cp.Type = PayloadTypeExecute
+			p = &cp
+		}
 		_, _ = q.handlerFn(ctx, p) // result is logged by the handler
 	}(context.Background())
 
@@ -75,4 +80,12 @@ func (q *inMemoryQueue) RegisterHandler(cfg HandlerConfig, handlerFn HandlerFn) 
 	q.config = cfg
 	q.concurrencyQuota = newSemaphore(cfg.Limiter.MaxExecutions)
 	q.handlerFn = handlerFn
+}
+
+var _ CapabilitiesGetter = (*inMemoryQueue)(nil)
+
+// GetCapabilities implements [CapabilitiesGetter].
+func (q *inMemoryQueue) GetCapabilities() Capabilities {
+	_, ok := q.cfg.LeaseManager.(*inMemoryLeaseManager)
+	return Capabilities{LiveInput: ok}
 }

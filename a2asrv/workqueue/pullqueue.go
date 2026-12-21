@@ -27,7 +27,10 @@ import (
 // ErrQueueClosed can be returned by Read implementation to stop the polling queue backend.
 var ErrQueueClosed = errors.New("queue closed")
 
-const settlementTimeout = 30 * time.Second
+const (
+	settlementTimeout         = 30 * time.Second
+	inputNotRunningRetryDelay = 10 * time.Millisecond
+)
 
 // Message defines the message for execution or cancelation.
 type Message interface {
@@ -49,6 +52,13 @@ type ReadWriter interface {
 	Read(context.Context) (Message, error)
 }
 
+// InputReadWriter is a [ReadWriter] which routes live input and cancel payloads to the process running the task.
+type InputReadWriter interface {
+	ReadWriter
+	// ReadInput blocks until a [PayloadTypeInput] or [PayloadTypeCancel] payload for taskID is available or ctx is done.
+	ReadInput(ctx context.Context, taskID a2a.TaskID) (Message, error)
+}
+
 // PullQueueConfig provides a way to customize pull-queue behavior.
 type PullQueueConfig struct {
 	// ReadRetry configures the behavior of polling loop in case of workqueue Read errors.
@@ -65,14 +75,17 @@ type PullQueueConfig struct {
 type pullQueue struct {
 	ReadWriter
 
-	config *PullQueueConfig
+	config  *PullQueueConfig
+	inputRW InputReadWriter
 
 	// used for tests
 	onShutdown func()
 }
 
+var _ CapabilitiesGetter = (*pullQueue)(nil)
+
 // NewPullQueue creates a [Queue] implementation which runs a work polling loop until
-// [ErrQueueClosed] is returned from Read.
+// [ErrQueueClosed] is returned from Read. It supports live input only if rw implements [InputReadWriter].
 func NewPullQueue(rw ReadWriter, cfg *PullQueueConfig) Queue {
 	if cfg == nil {
 		cfg = &PullQueueConfig{}
@@ -80,7 +93,13 @@ func NewPullQueue(rw ReadWriter, cfg *PullQueueConfig) Queue {
 	if cfg.ReadRetry == nil {
 		cfg.ReadRetry = defaultExponentialBackoff
 	}
-	return &pullQueue{ReadWriter: rw, config: cfg}
+	inputRW, _ := rw.(InputReadWriter)
+	return &pullQueue{ReadWriter: rw, config: cfg, inputRW: inputRW}
+}
+
+// GetCapabilities implements [CapabilitiesGetter].
+func (q *pullQueue) GetCapabilities() Capabilities {
+	return Capabilities{LiveInput: q.inputRW != nil}
 }
 
 func (q *pullQueue) RegisterHandler(cfg HandlerConfig, handlerFn HandlerFn) {
@@ -135,11 +154,23 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 		}
 	}
 
+	p := msg.Payload()
+	var stopInputs func()
+	if p != nil && q.inputRW != nil && (p.Type == PayloadTypeExecute || p.Type == PayloadTypeInput) {
+		stopInputs = q.readInputs(ctx, p.TaskID, handlerFn)
+	}
 	if hb, ok := msg.(Heartbeater); ok {
 		ctx = AttachHeartbeater(ctx, hb)
 	}
-
-	result, handleErr := handlerFn(ctx, msg.Payload())
+	if p != nil && p.Type == PayloadTypeInput {
+		cp := *p
+		cp.Type = PayloadTypeExecute
+		p = &cp
+	}
+	result, handleErr := handlerFn(ctx, p)
+	if stopInputs != nil {
+		stopInputs()
+	}
 
 	if q.config.AfterExecutionCallback != nil {
 		if err := q.config.AfterExecutionCallback(ctx, msg, result, handleErr); err != nil {
@@ -171,5 +202,71 @@ func (q *pullQueue) handleMessage(ctx context.Context, msg Message, handlerFn Ha
 
 	if err := msg.Complete(settlementCtx); err != nil {
 		log.Warn(ctx, "failed to mark work item as completed", "error", err)
+	}
+}
+
+func (q *pullQueue) readInputs(ctx context.Context, tid a2a.TaskID, handlerFn HandlerFn) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readAttempt := 0
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			msg, err := q.inputRW.ReadInput(ctx, tid)
+			if err == nil {
+				readAttempt = 0
+				p := msg.Payload()
+				callCtx := ctx
+				if p != nil && p.Type == PayloadTypeCancel {
+					callCtx = context.WithoutCancel(ctx)
+				}
+				if hb, ok := msg.(Heartbeater); ok {
+					callCtx = AttachHeartbeater(callCtx, hb)
+				}
+				_, handleErr := handlerFn(callCtx, p)
+				q.settleInput(ctx, msg, handleErr)
+				if errors.Is(handleErr, ErrExecutionNotRunning) {
+					select {
+					case <-time.After(inputNotRunningRetryDelay):
+					case <-ctx.Done():
+						return
+					}
+				}
+				continue
+			}
+			if ctx.Err() != nil || errors.Is(err, ErrQueueClosed) {
+				return
+			}
+			retryIn := q.config.ReadRetry.NextDelay(readAttempt)
+			readAttempt++
+			log.Warn(ctx, "work queue input read failed", "error", err, "retry_in_s", retryIn.Seconds())
+			select {
+			case <-time.After(retryIn):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (q *pullQueue) settleInput(ctx context.Context, msg Message, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settlementTimeout)
+	defer cancel()
+	// TODO: add a PullQueueConfig handler for non-retryable errors (e.g. ErrMalformedPayload,
+	// terminal task state) so they are neither masked as normal Complete() nor returned for retry.
+	if err == nil || errors.Is(err, ErrMalformedPayload) {
+		err = msg.Complete(ctx)
+	} else {
+		err = msg.Return(ctx, err)
+	}
+	if err != nil {
+		log.Warn(ctx, "failed to settle work queue input", "error", err)
 	}
 }
