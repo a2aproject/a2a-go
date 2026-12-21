@@ -104,7 +104,6 @@ type StreamResponse struct {
 }
 
 type event struct {
-	// TODO(polchernikova): add the "error" case for StreamError with the JSON-RPC and REST live bindings (blocked on A2A#2415).
 	Message        *Message                 `json:"message,omitempty"`
 	Task           *Task                    `json:"task,omitempty"`
 	StatusUpdate   *TaskStatusUpdateEvent   `json:"statusUpdate,omitempty"`
