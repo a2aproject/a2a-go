@@ -170,6 +170,9 @@ func (sr *StreamResponse) UnmarshalJSON(data []byte) error {
 // MessageRole represents a set of possible values that identify the message sender.
 type MessageRole string
 
+// Role identifies the party that authored a message or artifact.
+type Role = MessageRole
+
 // MessageRole constants.
 const (
 	// MessageRoleUnspecified is an unspecified message role.
@@ -178,6 +181,13 @@ const (
 	MessageRoleAgent MessageRole = "ROLE_AGENT"
 	// MessageRoleUser is a user message role.
 	MessageRoleUser MessageRole = "ROLE_USER"
+
+	// RoleUnspecified is an unspecified role.
+	RoleUnspecified Role = MessageRoleUnspecified
+	// RoleAgent is an agent role.
+	RoleAgent Role = MessageRoleAgent
+	// RoleUser is a user role.
+	RoleUser Role = MessageRoleUser
 )
 
 // String implements fmt.Stringer.
@@ -602,6 +612,9 @@ type Artifact struct {
 	// artifact written in a single update.
 	EndGeneration TaskGeneration `json:"endGeneration,omitempty" yaml:"endGeneration,omitempty" mapstructure:"endGeneration,omitempty"`
 
+	// Role records who originally created this artifact. Consumers treat RoleUnspecified as RoleAgent.
+	Role Role `json:"role,omitempty" yaml:"role,omitempty" mapstructure:"role,omitempty"`
+
 	// UpdatedAt is the time when this artifact was last created or updated.
 	UpdatedAt *Timestamp `json:"updatedAt,omitempty" yaml:"updatedAt,omitempty" mapstructure:"updatedAt,omitempty"`
 }
@@ -618,8 +631,9 @@ func (a *Artifact) SetMeta(k string, v any) {
 
 var _ Event = (*TaskArtifactUpdateEvent)(nil)
 
-// TaskArtifactUpdateEvent is an event sent by the agent to notify the client that an artifact has been
-// generated or updated. This is typically used in streaming models.
+// TaskArtifactUpdateEvent represents an artifact being created or updated on a task.
+// Agents emit it in streams to notify clients, and clients can also send it via
+// [SendMessageRequest.ArtifactUpdates] to write user artifacts.
 type TaskArtifactUpdateEvent struct {
 	// Append indicates if the content of this artifact should be appended to a previously sent
 	// artifact with the same ID.
@@ -1085,10 +1099,13 @@ type SendMessageRequest struct {
 	Config *SendMessageConfig `json:"configuration,omitempty" yaml:"configuration,omitempty" mapstructure:"configuration,omitempty"`
 
 	// Message is the message object being sent to the agent.
-	Message *Message `json:"message" yaml:"message" mapstructure:"message"`
+	Message *Message `json:"message,omitempty" yaml:"message,omitempty" mapstructure:"message,omitempty"`
 
 	// Metadata is an optional metadata for extensions.
 	Metadata map[string]any `json:"metadata,omitempty" yaml:"metadata,omitempty" mapstructure:"metadata,omitempty"`
+
+	// ArtifactUpdates is an optional list of client-written artifact updates.
+	ArtifactUpdates []*TaskArtifactUpdateEvent `json:"artifactUpdates,omitempty" yaml:"artifactUpdates,omitempty" mapstructure:"artifactUpdates,omitempty"`
 }
 
 // Meta implements MetadataCarrier.

@@ -58,11 +58,17 @@ func ToProtoSendMessageRequest(req *a2a.SendMessageRequest) (*a2apb.SendMessageR
 		return nil, fmt.Errorf("failed to convert metadata to proto struct: %w", err)
 	}
 
+	pArtifactUpdates, err := toProtoTaskArtifactUpdateEvents(req.ArtifactUpdates)
+	if err != nil {
+		return nil, err
+	}
+
 	return &a2apb.SendMessageRequest{
-		Tenant:        req.Tenant,
-		Message:       pMsg,
-		Configuration: pConf,
-		Metadata:      pMeta,
+		Tenant:          req.Tenant,
+		Message:         pMsg,
+		Configuration:   pConf,
+		Metadata:        pMeta,
+		ArtifactUpdates: pArtifactUpdates,
 	}, nil
 }
 
@@ -233,24 +239,13 @@ func ToProtoStreamResponse(event a2a.Event) (*a2apb.StreamResponse, error) {
 			Timestamp:  toProtoTimestamp(e.Timestamp),
 		}}
 	case *a2a.TaskArtifactUpdateEvent:
-		pArtifact, err := toProtoArtifact(e.Artifact)
-		if err != nil {
-			return nil, err
-		}
-		metadata, err := toProtoMap(e.Metadata)
+		pUpdate, err := toProtoTaskArtifactUpdateEvent(e)
 		if err != nil {
 			return nil, err
 		}
 		resp.Payload = &a2apb.StreamResponse_ArtifactUpdate{
-			ArtifactUpdate: &a2apb.TaskArtifactUpdateEvent{
-				Append:     e.Append,
-				Artifact:   pArtifact,
-				ContextId:  e.ContextID,
-				LastChunk:  e.LastChunk,
-				TaskId:     string(e.TaskID),
-				Metadata:   metadata,
-				Generation: int64(e.Generation),
-			}}
+			ArtifactUpdate: pUpdate,
+		}
 	case *a2a.TaskMessageUpdateEvent:
 		pMsg, err := toProtoMessage(e.Message)
 		if err != nil {
@@ -514,8 +509,47 @@ func toProtoArtifact(artifact *a2a.Artifact) (*a2apb.Artifact, error) {
 		Extensions:      artifact.Extensions,
 		StartGeneration: int64(artifact.StartGeneration),
 		EndGeneration:   int64(artifact.EndGeneration),
+		Role:            toProtoRole(artifact.Role),
 		UpdatedAt:       toProtoTimestamp(artifact.UpdatedAt),
 	}, nil
+}
+
+func toProtoTaskArtifactUpdateEvent(e *a2a.TaskArtifactUpdateEvent) (*a2apb.TaskArtifactUpdateEvent, error) {
+	if e == nil {
+		return nil, nil
+	}
+	pArtifact, err := toProtoArtifact(e.Artifact)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := toProtoMap(e.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	return &a2apb.TaskArtifactUpdateEvent{
+		Append:     e.Append,
+		Artifact:   pArtifact,
+		ContextId:  e.ContextID,
+		LastChunk:  e.LastChunk,
+		TaskId:     string(e.TaskID),
+		Metadata:   metadata,
+		Generation: int64(e.Generation),
+	}, nil
+}
+
+func toProtoTaskArtifactUpdateEvents(events []*a2a.TaskArtifactUpdateEvent) ([]*a2apb.TaskArtifactUpdateEvent, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	result := make([]*a2apb.TaskArtifactUpdateEvent, len(events))
+	for i, e := range events {
+		pEvent, err := toProtoTaskArtifactUpdateEvent(e)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert artifact update: %w", err)
+		}
+		result[i] = pEvent
+	}
+	return result, nil
 }
 
 func toProtoArtifacts(artifacts []*a2a.Artifact) ([]*a2apb.Artifact, error) {
@@ -740,6 +774,9 @@ func toProtoCapabilities(capabilities a2a.AgentCapabilities) (*a2apb.AgentCapabi
 		PushNotifications: new(capabilities.PushNotifications),
 		Extensions:        extensions,
 		ExtendedAgentCard: new(capabilities.ExtendedAgentCard),
+	}
+	if capabilities.UserArtifacts {
+		result.UserArtifacts = new(true)
 	}
 	return result, nil
 }

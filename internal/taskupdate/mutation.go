@@ -64,6 +64,7 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 		if !v.Append {
 			artifact.StartGeneration = gen
 		}
+		artifact.Role = artifactRole(prev, artifact.ID)
 		if artifact.UpdatedAt == nil {
 			artifact.UpdatedAt = now()
 		}
@@ -87,6 +88,17 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task) (a2
 	return event, prev.UpdatedAt
 }
 
+func artifactRole(prev *a2a.Task, id a2a.ArtifactID) a2a.Role {
+	if prev != nil {
+		if idx := slices.IndexFunc(prev.Artifacts, func(a *a2a.Artifact) bool { return a != nil && a.ID == id }); idx >= 0 {
+			if role := prev.Artifacts[idx].Role; role != a2a.RoleUnspecified {
+				return role
+			}
+		}
+	}
+	return a2a.RoleAgent
+}
+
 func withArtifactGenerations(artifacts []*a2a.Artifact, ts *a2a.Timestamp) []*a2a.Artifact {
 	res := slices.Clone(artifacts)
 	for i, artifact := range res {
@@ -95,6 +107,7 @@ func withArtifactGenerations(artifacts []*a2a.Artifact, ts *a2a.Timestamp) []*a2
 		}
 		filled := *artifact
 		filled.StartGeneration, filled.EndGeneration = 1, 1
+		filled.Role = a2a.RoleAgent
 		if filled.UpdatedAt == nil {
 			filled.UpdatedAt = ts
 		}
