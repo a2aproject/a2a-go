@@ -1176,6 +1176,8 @@ func TestREST_VersionNegotiation(t *testing.T) {
 		wantErr  error
 	}{
 		{name: "supported version header", header: "1.0"},
+		{name: "supported 1.1 version header", header: "1.1"},
+		{name: "unsupported future minor version header", header: "1.2", wantErr: a2a.ErrVersionNotSupported},
 		{name: "no header", wantErr: a2a.ErrVersionNotSupported},
 		{name: "unsupported version header", header: "99.0", wantErr: a2a.ErrVersionNotSupported},
 		{name: "supported version query parameter", urlQuery: "?A2A-Version=1.0"},
@@ -1500,15 +1502,6 @@ func TestREST_NegotiateContentType(t *testing.T) {
 	}
 }
 
-type v11SubscribeHandler struct{ RequestHandler }
-
-func (h v11SubscribeHandler) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
-	if callCtx, ok := CallContextFrom(ctx); ok {
-		callCtx.ProtocolVersion = a2a.Version11
-	}
-	return h.RequestHandler.SubscribeToTask(ctx, req)
-}
-
 func TestSubscribeToTask_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
 	t.Parallel()
 	bindings := []struct {
@@ -1597,7 +1590,7 @@ func TestSubscribeToTask_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
 					t.Fatalf("store.Get() error = %v, want nil", err)
 				}
 
-				srv := httptest.NewServer(b.newHandler(v11SubscribeHandler{handler}))
+				srv := httptest.NewServer(b.newHandler(handler))
 				defer srv.Close()
 
 				reqCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)

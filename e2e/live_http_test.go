@@ -21,7 +21,6 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -33,17 +32,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil/testexecutor"
 )
-
-type httpLiveV11Handler struct {
-	a2asrv.RequestHandler
-}
-
-func (h httpLiveV11Handler) SendLiveMessage(ctx context.Context, input iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
-	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		callCtx.ProtocolVersion = a2a.Version11
-	}
-	return h.RequestHandler.SendLiveMessage(ctx, input)
-}
 
 func newHTTPLiveHandler(cluster bool) a2asrv.RequestHandler {
 	executor := testexecutor.FromFunction(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -66,7 +54,7 @@ func newHTTPLiveHandler(cluster bool) a2asrv.RequestHandler {
 			TaskStore:    testutil.NewTestTaskStore(),
 		}))
 	}
-	return httpLiveV11Handler{a2asrv.NewHandler(executor, opts...)}
+	return a2asrv.NewHandler(executor, opts...)
 }
 
 func TestSendLiveMessage_HTTP(t *testing.T) {
@@ -88,17 +76,16 @@ func TestSendLiveMessage_HTTP(t *testing.T) {
 				server := httptest.NewServer(httpHandler)
 				t.Cleanup(server.Close)
 				card := &a2a.AgentCard{
-					SupportedInterfaces: []*a2a.AgentInterface{{URL: server.URL, ProtocolBinding: binding, ProtocolVersion: a2a.Version11}},
-					Capabilities:        a2a.AgentCapabilities{Streaming: true},
+					SupportedInterfaces: []*a2a.AgentInterface{
+						a2a.NewVersionedAgentInterface(server.URL, binding, a2a.Version11),
+					},
+					Capabilities: a2a.AgentCapabilities{Streaming: true},
 				}
-				factory := a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
-					if binding == a2a.TransportProtocolJSONRPC {
-						return a2aclient.NewJSONRPCTransport(iface.URL, server.Client()), nil
-					}
-					parsed, err := url.Parse(iface.URL)
-					return a2aclient.NewRESTTransport(parsed, server.Client()), err
-				})
-				client, err := a2aclient.NewFromCard(ctx, card, a2aclient.WithCompatTransport(a2a.Version11, binding, factory))
+				opt := a2aclient.WithJSONRPCTransport(server.Client())
+				if binding == a2a.TransportProtocolHTTPJSON {
+					opt = a2aclient.WithRESTTransport(server.Client())
+				}
+				client, err := a2aclient.NewFromCard(ctx, card, opt)
 				if err != nil {
 					t.Fatalf("a2aclient.NewFromCard() error = %v", err)
 				}
