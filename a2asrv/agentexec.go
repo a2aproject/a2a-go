@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
-	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aevent"
@@ -393,7 +392,7 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest, taskRetrySupp
 		if taskRetrySupported && params.Config != nil && params.Config.IfGenerationMatch != nil {
 			expected := *params.Config.IfGenerationMatch
 			if task.Generation > expected && len(params.ArtifactUpdates) > 0 {
-				applied := countConditionalRecordedArtifacts(task, expected, params.ArtifactUpdates)
+				applied := countRecordedArtifacts(task, expected, params.ArtifactUpdates)
 				if applied == len(params.ArtifactUpdates) {
 					return false, nil, nil
 				}
@@ -409,6 +408,9 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest, taskRetrySupp
 		if msgGen > 0 && len(params.ArtifactUpdates) > 0 {
 			applied := countRecordedArtifacts(task, msgGen, params.ArtifactUpdates)
 			if applied < len(params.ArtifactUpdates) {
+				if params.Config != nil && params.Config.IfGenerationMatch != nil && task.Generation != msgGen+a2a.TaskGeneration(applied) {
+					return false, nil, taskexec.CheckGeneration(task.ID, params, task.Generation)
+				}
 				return false, params.ArtifactUpdates[applied:], nil
 			}
 		}
@@ -420,39 +422,10 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest, taskRetrySupp
 	return true, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
 }
 
-func countConditionalRecordedArtifacts(task *a2a.Task, expected a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
+func countRecordedArtifacts(task *a2a.Task, baseGen a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
 	applied := 0
 	for i, u := range updates {
-		if !taskexec.ArtifactRecordedAt(task, expected+1+a2a.TaskGeneration(i), u) {
-			break
-		}
-		applied++
-	}
-	return applied
-}
-
-func countRecordedArtifacts(task *a2a.Task, msgGen a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
-	applied := 0
-	for i, u := range updates {
-		gen := msgGen + 1 + a2a.TaskGeneration(i)
-		if task.Generation < gen {
-			break
-		}
-		if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool { return e != nil && e.Generation == gen }) {
-			break
-		}
-		found := false
-		for _, a := range task.Artifacts {
-			if a == nil {
-				continue
-			}
-			if a.ID == u.Artifact.ID {
-				found = a.EndGeneration >= gen
-			} else if a.StartGeneration == gen || a.EndGeneration == gen {
-				return applied
-			}
-		}
-		if !found {
+		if !taskexec.ArtifactRecordedAt(task, baseGen+1+a2a.TaskGeneration(i), u) {
 			break
 		}
 		applied++

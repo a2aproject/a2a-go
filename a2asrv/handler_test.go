@@ -4534,7 +4534,7 @@ func TestCheckFollowUp_RetryArtifactDeduplication(t *testing.T) {
 			task: &a2a.Task{
 				ID: tid, ContextID: cid, Generation: 3,
 				Timeline:  []*a2a.TimelineEntry{{Message: msg, Generation: 2}},
-				Artifacts: []*a2a.Artifact{{ID: "a1", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleUser}},
+				Artifacts: []*a2a.Artifact{{ID: "a1", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleUser, Parts: u1.Artifact.Parts}},
 			},
 			wantLeft: 1,
 		},
@@ -4544,8 +4544,8 @@ func TestCheckFollowUp_RetryArtifactDeduplication(t *testing.T) {
 				ID: tid, ContextID: cid, Generation: 4,
 				Timeline: []*a2a.TimelineEntry{{Message: msg, Generation: 2}},
 				Artifacts: []*a2a.Artifact{
-					{ID: "a1", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleUser},
-					{ID: "a2", StartGeneration: 4, EndGeneration: 4, Role: a2a.RoleUser},
+					{ID: "a1", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleUser, Parts: u1.Artifact.Parts},
+					{ID: "a2", StartGeneration: 4, EndGeneration: 4, Role: a2a.RoleUser, Parts: u2.Artifact.Parts},
 				},
 			},
 			wantLeft: 0,
