@@ -87,7 +87,8 @@ func (c *ConnCache) get(url string) (*grpc.ClientConn, error) {
 // Unlike [WithGRPCTransport], it does not open a new connection for every client, and destroying a client leaves
 // the connection open for reuse.
 func WithCachedGRPCTransport(cache *ConnCache) a2aclient.FactoryOption {
-	return a2aclient.WithTransport(
+	return a2aclient.WithCompatTransport(
+		a2a.Version11,
 		a2a.TransportProtocolGRPC,
 		a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
 			conn, err := cache.get(iface.URL)

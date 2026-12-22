@@ -1376,15 +1376,6 @@ func TestNewClientInputPipe(t *testing.T) {
 	}
 }
 
-type v11LiveHandler struct{ RequestHandler }
-
-func (h v11LiveHandler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
-	if callCtx, ok := CallContextFrom(ctx); ok {
-		callCtx.ProtocolVersion = a2a.Version11
-	}
-	return h.RequestHandler.SendLiveMessage(ctx, uplink)
-}
-
 func TestSendLiveMessage_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
 	t.Parallel()
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}, Generation: 2}
@@ -1414,7 +1405,7 @@ func TestSendLiveMessage_HTTPFlushesHeadersWhenSnapshotSkipped(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			reqHandler := v11LiveHandler{NewHandler(newLiveAgent(), WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, task)))}
+			reqHandler := NewHandler(newLiveAgent(), WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, task)))
 			srv := httptest.NewServer(tc.handler(reqHandler))
 			t.Cleanup(srv.Close)
 

@@ -37,7 +37,7 @@ const (
 	Version10 ProtocolVersion = "1.0"
 	// Version11 is the A2A protocol version 1.1.
 	Version11 ProtocolVersion = "1.1"
-	// Version is the protocol version which SDK implements.
+	// Version is the default protocol version advertised by [NewAgentInterface].
 	Version = Version10
 )
 

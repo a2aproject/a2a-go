@@ -44,7 +44,8 @@ type JSONRPCOption func(*jsonrpcTransport)
 // When applied, the client will use JSON-RPC 2.0 over HTTP for all A2A protocol communication
 // as defined in the A2A specification §7.
 func WithJSONRPCTransport(client *http.Client) FactoryOption {
-	return WithTransport(
+	return WithCompatTransport(
+		a2a.Version11,
 		a2a.TransportProtocolJSONRPC,
 		TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (Transport, error) {
 			return NewJSONRPCTransport(iface.URL, client), nil

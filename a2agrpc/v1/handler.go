@@ -334,7 +334,7 @@ func withCallContext(ctx context.Context) (context.Context, *a2asrv.CallContext)
 		svcParams = a2asrv.NewServiceParams(meta)
 	}
 	ctx, callCtx := a2asrv.NewCallContext(ctx, svcParams)
-	callCtx.ProtocolVersion = a2a.Version
+	callCtx.ProtocolVersion = a2a.Version11
 	return ctx, callCtx
 }
 

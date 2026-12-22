@@ -52,7 +52,7 @@ func NewJSONRPCHandler(handler RequestHandler, options ...TransportOption) http.
 func (h *jsonrpcHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 	ctx, callCtx := NewCallContext(ctx, newHTTPServiceParams(req))
-	callCtx.ProtocolVersion = a2a.Version
+	callCtx.ProtocolVersion = a2a.Version11
 	rw = withActivatedExtensions(rw, callCtx)
 
 	if req.Method != "POST" {

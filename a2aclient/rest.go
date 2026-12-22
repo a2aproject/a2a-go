@@ -57,7 +57,8 @@ func NewRESTTransport(u *url.URL, client *http.Client) Transport {
 
 // WithRESTTransport returns a Client factory option that enables REST transport support.
 func WithRESTTransport(client *http.Client) FactoryOption {
-	return WithTransport(
+	return WithCompatTransport(
+		a2a.Version11,
 		a2a.TransportProtocolHTTPJSON,
 		TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (Transport, error) {
 			u, err := url.Parse(iface.URL)

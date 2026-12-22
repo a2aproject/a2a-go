@@ -317,3 +317,45 @@ func TestFactory_Tenant(t *testing.T) {
 		t.Fatalf("client.GetTask() tenant = %q, want %q", gotTenant, "my-tenant")
 	}
 }
+
+func TestFactory_WithTransportOverridesDefault(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	var usedCustom, usedV0 bool
+	custom := TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (Transport, error) {
+		usedCustom = true
+		return &testTransport{}, nil
+	})
+	v0 := TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (Transport, error) {
+		usedV0 = true
+		return &testTransport{}, nil
+	})
+
+	factory := NewFactory(
+		WithCompatTransport("0.3", a2a.TransportProtocolJSONRPC, v0),
+		WithTransport(a2a.TransportProtocolJSONRPC, custom),
+	)
+
+	client, err := factory.CreateFromEndpoints(ctx, []*a2a.AgentInterface{
+		a2a.NewVersionedAgentInterface("https://agent.com", a2a.TransportProtocolJSONRPC, a2a.Version11),
+	})
+	if err != nil {
+		t.Fatalf("CreateFromEndpoints(1.1) error = %v, want nil", err)
+	}
+	if !usedCustom {
+		t.Fatalf("CreateFromEndpoints(1.1) usedCustom = false, want true")
+	}
+	if client.protocolVersion != a2a.Version10 {
+		t.Fatalf("CreateFromEndpoints(1.1) protocolVersion = %q, want %q", client.protocolVersion, a2a.Version10)
+	}
+
+	if _, err := factory.CreateFromEndpoints(ctx, []*a2a.AgentInterface{
+		a2a.NewVersionedAgentInterface("https://agent.com", a2a.TransportProtocolJSONRPC, "0.3"),
+	}); err != nil {
+		t.Fatalf("CreateFromEndpoints(0.3) error = %v, want nil", err)
+	}
+	if !usedV0 {
+		t.Fatalf("CreateFromEndpoints(0.3) usedV0 = false, want true")
+	}
+}

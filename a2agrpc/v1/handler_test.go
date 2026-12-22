@@ -1304,18 +1304,6 @@ func TestGrpcHandler_GetExtendedAgentCard(t *testing.T) {
 	}
 }
 
-// v11Handler serves SendLiveMessage as A2A 1.1, which the gRPC handler does not advertise yet.
-type v11Handler struct {
-	a2asrv.RequestHandler
-}
-
-func (h v11Handler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
-	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		callCtx.ProtocolVersion = a2a.Version11
-	}
-	return h.RequestHandler.SendLiveMessage(ctx, uplink)
-}
-
 func openLiveStream(t *testing.T, first *a2apb.StreamRequest) grpc.BidiStreamingClient[a2apb.StreamRequest, a2apb.StreamResponse] {
 	t.Helper()
 	executor := testexecutor.FromFunction(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -1330,7 +1318,7 @@ func openLiveStream(t *testing.T, first *a2apb.StreamRequest) grpc.BidiStreaming
 			yield(a2a.NewStatusUpdateEvent(execCtx, state, nil), nil)
 		}
 	})
-	client := startTestServer(t, v11Handler{a2asrv.NewHandler(executor)})
+	client := startTestServer(t, a2asrv.NewHandler(executor))
 	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(a2a.SvcParamVersion, string(a2a.Version11)))
 	stream, err := client.SendLiveMessage(ctx)
 	if err != nil {

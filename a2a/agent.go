@@ -139,9 +139,16 @@ type AgentInterface struct {
 	ProtocolVersion ProtocolVersion `json:"protocolVersion" yaml:"protocolVersion" mapstructure:"protocolVersion"`
 }
 
-// NewAgentInterface creates a new [AgentInterface] with the provided URL and protocol binding.
+// NewAgentInterface creates a new [AgentInterface] with the provided URL and protocol binding,
+// using [Version] as the protocol version.
 func NewAgentInterface(url string, protocolBinding TransportProtocol) *AgentInterface {
-	return &AgentInterface{URL: url, ProtocolBinding: protocolBinding, ProtocolVersion: Version}
+	return NewVersionedAgentInterface(url, protocolBinding, Version)
+}
+
+// NewVersionedAgentInterface creates a new [AgentInterface] with the provided URL, protocol binding,
+// and protocol version.
+func NewVersionedAgentInterface(url string, protocolBinding TransportProtocol, version ProtocolVersion) *AgentInterface {
+	return &AgentInterface{URL: url, ProtocolBinding: protocolBinding, ProtocolVersion: version}
 }
 
 // AgentProvider represents the service provider of an agent.

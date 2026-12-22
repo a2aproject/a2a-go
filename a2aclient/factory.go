@@ -261,9 +261,19 @@ func WithConfig(c Config) FactoryOption {
 	})
 }
 
-// WithTransport uses the provided factory during connection establishment for the specified transport binding.
+// WithTransport uses the provided factory during connection establishment for the specified transport binding,
+// replacing any existing transports registered for the same binding and major protocol version.
 func WithTransport(protocol a2a.TransportProtocol, factory TransportFactory) FactoryOption {
-	return WithCompatTransport(a2a.Version, protocol, factory)
+	return factoryOptionFn(func(f *Factory) {
+		key := makeTransportKey(a2a.Version, protocol)
+		major := semver.Major(string(key.protocolSemver))
+		for k := range f.transports {
+			if k.protocol == key.protocol && semver.Major(string(k.protocolSemver)) == major {
+				delete(f.transports, k)
+			}
+		}
+		f.transports[key] = factory
+	})
 }
 
 // WithCompatTransport uses the provided factory during connection establishment for the specified transport binding and protocol version.

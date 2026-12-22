@@ -36,7 +36,8 @@ import (
 
 // WithGRPCTransport create a gRPC transport implementation which will use the provided [grpc.DialOption]s during connection establishment.
 func WithGRPCTransport(opts ...grpc.DialOption) a2aclient.FactoryOption {
-	return a2aclient.WithTransport(
+	return a2aclient.WithCompatTransport(
+		a2a.Version11,
 		a2a.TransportProtocolGRPC,
 		a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
 			conn, err := grpc.NewClient(iface.URL, opts...)

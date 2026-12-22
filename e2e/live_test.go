@@ -36,18 +36,6 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// v11Handler serves SendLiveMessage as A2A 1.1, which the gRPC handler does not advertise yet.
-type v11Handler struct {
-	a2asrv.RequestHandler
-}
-
-func (h v11Handler) SendLiveMessage(ctx context.Context, uplink iter.Seq2[*a2a.StreamRequest, error]) iter.Seq2[a2a.Event, error] {
-	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		callCtx.ProtocolVersion = a2a.Version11
-	}
-	return h.RequestHandler.SendLiveMessage(ctx, uplink)
-}
-
 func TestSendLiveMessage_GRPC(t *testing.T) {
 	t.Parallel()
 	executor := testexecutor.FromFunction(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -74,7 +62,7 @@ func TestSendLiveMessage_GRPC(t *testing.T) {
 					TaskStore:    testutil.NewTestTaskStore(),
 				}))
 			}
-			client := startLiveGRPCServer(t, v11Handler{a2asrv.NewHandler(executor, opts...)})
+			client := startLiveGRPCServer(t, a2asrv.NewHandler(executor, opts...))
 
 			session, err := client.SendLiveMessage(ctx, a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))))
 			if err != nil {
@@ -137,7 +125,7 @@ func TestSendLiveMessage_GRPCCloseSend(t *testing.T) {
 			}
 		}
 	})
-	client := startLiveGRPCServer(t, v11Handler{a2asrv.NewHandler(executor, a2asrv.WithLiveInput())})
+	client := startLiveGRPCServer(t, a2asrv.NewHandler(executor, a2asrv.WithLiveInput()))
 
 	session, err := client.SendLiveMessage(ctx, a2a.NewLiveMessage(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))))
 	if err != nil {
@@ -197,24 +185,15 @@ func startLiveGRPCServer(t *testing.T, handler a2asrv.RequestHandler) *a2aclient
 	}()
 	t.Cleanup(s.Stop)
 	card := &a2a.AgentCard{
-		SupportedInterfaces: []*a2a.AgentInterface{{
-			URL:             "passthrough:///bufnet",
-			ProtocolBinding: a2a.TransportProtocolGRPC,
-			ProtocolVersion: a2a.Version11,
-		}},
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewVersionedAgentInterface("passthrough:///bufnet", a2a.TransportProtocolGRPC, a2a.Version11),
+		},
 		Capabilities: a2a.AgentCapabilities{Streaming: true},
 	}
-	grpcTransport := a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
-		conn, err := grpc.NewClient(iface.URL,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { return lis.Dial() }),
-		)
-		if err != nil {
-			return nil, err
-		}
-		return a2agrpc.NewGRPCTransport(conn), nil
-	})
-	client, err := a2aclient.NewFromCard(t.Context(), card, a2aclient.WithCompatTransport(a2a.Version11, a2a.TransportProtocolGRPC, grpcTransport))
+	client, err := a2aclient.NewFromCard(t.Context(), card, a2agrpc.WithGRPCTransport(
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { return lis.Dial() }),
+	))
 	if err != nil {
 		t.Fatalf("a2aclient.NewFromCard() error = %v", err)
 	}
