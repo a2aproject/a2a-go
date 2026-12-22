@@ -121,6 +121,9 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task, art
 		artifact.StartGeneration, artifact.EndGeneration = 0, gen
 		if !v.Append {
 			artifact.StartGeneration = gen
+			if idx := slices.IndexFunc(prev.Artifacts, func(a *a2a.Artifact) bool { return a.ID == artifact.ID }); idx >= 0 && prev.Artifacts[idx].StartGeneration != 0 {
+				artifact.StartGeneration = prev.Artifacts[idx].StartGeneration
+			}
 		}
 		artifact.Role = effectiveRole(artifactRole)
 		if artifact.UpdatedAt == nil {

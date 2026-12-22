@@ -1097,6 +1097,40 @@ func TestManager_AssignsGenerations(t *testing.T) {
 	}
 }
 
+func TestManager_ArtifactReplacementPreservesStartGeneration(t *testing.T) {
+	t.Parallel()
+	task := newSubmittedTask()
+	m, store := newUpdaterWithStoredTask(t, task)
+
+	created := a2a.NewArtifactEvent(task, a2a.NewTextPart("v1"))
+	emittedCreate, _, err := m.Process(t.Context(), created)
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	createArt := emittedCreate.(*a2a.TaskArtifactUpdateEvent).Artifact
+	if createArt.StartGeneration != 1 || createArt.EndGeneration != 1 {
+		t.Fatalf("created artifact generations = (%d, %d), want (1, 1)", createArt.StartGeneration, createArt.EndGeneration)
+	}
+
+	replacement := &a2a.TaskArtifactUpdateEvent{
+		TaskID:    task.ID,
+		ContextID: task.ContextID,
+		Artifact:  &a2a.Artifact{ID: created.Artifact.ID, Parts: makeTextParts("v2")},
+	}
+	emittedReplace, _, err := m.Process(t.Context(), replacement)
+	if err != nil {
+		t.Fatalf("m.Process() error = %v, want nil", err)
+	}
+	replaceArt := emittedReplace.(*a2a.TaskArtifactUpdateEvent).Artifact
+	if replaceArt.StartGeneration != 1 || replaceArt.EndGeneration != 2 {
+		t.Fatalf("emitted replacement generations = (%d, %d), want (1, 2)", replaceArt.StartGeneration, replaceArt.EndGeneration)
+	}
+	storedArt := store.MustGet(t, task.ID).Task.Artifacts[0]
+	if storedArt.StartGeneration != 1 || storedArt.EndGeneration != 2 {
+		t.Fatalf("stored replacement generations = (%d, %d), want (1, 2)", storedArt.StartGeneration, storedArt.EndGeneration)
+	}
+}
+
 func TestManager_Timestamps(t *testing.T) {
 	t.Parallel()
 	task := newSubmittedTask()
