@@ -241,7 +241,19 @@ func ArtifactRecordedAt(task *a2a.Task, gen a2a.TaskGeneration, want *a2a.TaskAr
 	if !want.Append && target.StartGeneration == gen {
 		return artifactMatchesCreatePrefix(target, want.Artifact)
 	}
-	return true
+	return artifactContainsParts(target.Parts, want.Artifact.Parts)
+}
+
+func artifactContainsParts(stored, want a2a.ContentParts) bool {
+	if len(want) == 0 {
+		return false
+	}
+	for i := 0; i <= len(stored)-len(want); i++ {
+		if jsonEqual(stored[i:i+len(want)], want) {
+			return true
+		}
+	}
+	return false
 }
 
 func artifactMatchesCreatePrefix(stored, want *a2a.Artifact) bool {

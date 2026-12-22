@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -560,8 +561,10 @@ func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMe
 				lastEvent = event
 				continue
 			case *a2a.TaskArtifactUpdateEvent:
-				if taskexec.SameClientArtifactUpdate(v, preludeArtifacts[0]) {
-					preludeArtifacts = preludeArtifacts[1:]
+				if i := slices.IndexFunc(preludeArtifacts, func(u *a2a.TaskArtifactUpdateEvent) bool {
+					return taskexec.SameClientArtifactUpdate(v, u)
+				}); i >= 0 {
+					preludeArtifacts = preludeArtifacts[i+1:]
 					lastEvent = event
 					continue
 				}
