@@ -345,7 +345,7 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 	}
 
 	// The message (and any accompanying artifacts) may already be recorded if we're retrying the execution.
-	appendMessage, appendArtifacts, err := checkFollowUp(storedTask, params)
+	appendMessage, appendArtifacts, err := checkFollowUp(storedTask, params, f.taskRetrySupported)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +380,7 @@ func (f *factory) loadExecutionContext(ctx context.Context, tid a2a.TaskID, para
 
 // checkFollowUp validates a request sent to an existing task. It reports whether the message and which
 // artifact updates still need to be applied.
-func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, []*a2a.TaskArtifactUpdateEvent, error) {
+func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest, taskRetrySupported bool) (bool, []*a2a.TaskArtifactUpdateEvent, error) {
 	if reqCtxID := taskexec.RequestContextID(params); reqCtxID != "" && reqCtxID != task.ContextID {
 		return false, nil, fmt.Errorf("request contextID different from task contextID: %w", a2a.ErrInvalidParams)
 	}
@@ -390,7 +390,7 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, []*a2a
 		}
 	}
 	if params.Message == nil {
-		if params.Config != nil && params.Config.IfGenerationMatch != nil {
+		if taskRetrySupported && params.Config != nil && params.Config.IfGenerationMatch != nil {
 			expected := *params.Config.IfGenerationMatch
 			if task.Generation > expected && len(params.ArtifactUpdates) > 0 {
 				applied := countConditionalRecordedArtifacts(task, expected, params.ArtifactUpdates)
@@ -797,7 +797,7 @@ func (p *processor) recordInput(in *taskexec.Input) (a2a.Event, taskstore.TaskVe
 	if !ok {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: loaded %T instead of a task", current.ExecutionResult)
 	}
-	if record, _, err := checkFollowUp(task, in.Request); err != nil || !record {
+	if record, _, err := checkFollowUp(task, in.Request, false); err != nil || !record {
 		return nil, taskstore.TaskVersionMissing, err
 	}
 	if err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request); err != nil {

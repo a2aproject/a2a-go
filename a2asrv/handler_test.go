@@ -4567,7 +4567,7 @@ func TestCheckFollowUp_RetryArtifactDeduplication(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			appendMsg, appendArts, err := checkFollowUp(tc.task, req)
+			appendMsg, appendArts, err := checkFollowUp(tc.task, req, true)
 			if err != nil {
 				t.Fatalf("checkFollowUp() error = %v, want nil", err)
 			}
