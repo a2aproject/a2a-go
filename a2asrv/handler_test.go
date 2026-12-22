@@ -4094,3 +4094,489 @@ func TestRequestHandler_IfGenerationMatch(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestHandler_UserArtifacts_CapabilityAndValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	artUpdate := func(tid a2a.TaskID, cid string, aid a2a.ArtifactID) *a2a.TaskArtifactUpdateEvent {
+		return &a2a.TaskArtifactUpdateEvent{
+			TaskID:    tid,
+			ContextID: cid,
+			Artifact:  &a2a.Artifact{ID: aid, Parts: a2a.ContentParts{a2a.NewTextPart("doc")}},
+		}
+	}
+
+	t.Run("panics if enforcer enables UserArtifacts without WithUserArtifacts", func(t *testing.T) {
+		t.Parallel()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("NewHandler() did not panic")
+			}
+		}()
+		NewHandler(&mockAgentExecutor{}, withAgentCardEnforcer(t, &a2a.AgentCard{Capabilities: a2a.AgentCapabilities{UserArtifacts: true}}))
+	})
+
+	t.Run("rejected without WithUserArtifacts", func(t *testing.T) {
+		t.Parallel()
+		handler := NewHandler(&mockAgentExecutor{})
+		req := &a2a.SendMessageRequest{
+			Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "", "a1")},
+		}
+		if _, err := handler.SendMessage(ctx, req); !errors.Is(err, a2a.ErrUnsupportedOperation) {
+			t.Fatalf("SendMessage() error = %v, want %v", err, a2a.ErrUnsupportedOperation)
+		}
+	})
+
+	t.Run("SendLiveMessage rejects artifact updates in PR 2", func(t *testing.T) {
+		t.Parallel()
+		v11Ctx, _ := NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(nil))
+		req := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
+			Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "", "a1")},
+		}}
+		_, err := collectEvents(handler.SendLiveMessage(v11Ctx, func(yield func(*a2a.StreamRequest, error) bool) { yield(req, nil) }))
+		if !errors.Is(err, a2a.ErrUnsupportedOperation) {
+			t.Fatalf("SendLiveMessage() error = %v, want %v", err, a2a.ErrUnsupportedOperation)
+		}
+	})
+
+	t.Run("enforcer rejects when card disables UserArtifacts or input mode", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name    string
+			card    *a2a.AgentCard
+			part    *a2a.Part
+			wantErr error
+		}{
+			{
+				name:    "capability false",
+				card:    &a2a.AgentCard{Capabilities: a2a.AgentCapabilities{UserArtifacts: false}},
+				part:    a2a.NewTextPart("doc"),
+				wantErr: a2a.ErrUnsupportedOperation,
+			},
+			{
+				name:    "unsupported artifact media type",
+				card:    &a2a.AgentCard{Capabilities: a2a.AgentCapabilities{UserArtifacts: true}, DefaultInputModes: []string{"text/plain"}},
+				part:    &a2a.Part{Content: a2a.Raw([]byte{1, 2}), MediaType: "application/pdf"},
+				wantErr: a2a.ErrUnsupportedContentType,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				handler := NewHandler(
+					&mockAgentExecutor{},
+					WithUserArtifacts(nil),
+					withAgentCardEnforcer(t, tc.card),
+				)
+				req := &a2a.SendMessageRequest{
+					Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{Artifact: &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{tc.part}}},
+					},
+				}
+				if _, err := handler.SendMessage(ctx, req); !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SendMessage() error = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid artifact update requests", func(t *testing.T) {
+		t.Parallel()
+		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(nil))
+		tests := []struct {
+			name string
+			req  *a2a.SendMessageRequest
+		}{
+			{
+				name: "artifact only without taskID",
+				req:  &a2a.SendMessageRequest{ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "", "a1")}},
+			},
+			{
+				name: "mismatched taskIDs across updates",
+				req: &a2a.SendMessageRequest{
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("t1", "c1", "a1"), artUpdate("t2", "c1", "a2")},
+				},
+			},
+			{
+				name: "mismatched contextID between message and artifact",
+				req: &a2a.SendMessageRequest{
+					Message:         &a2a.Message{ID: "m1", Role: a2a.MessageRoleUser, ContextID: "c1", Parts: a2a.ContentParts{a2a.NewTextPart("hi")}},
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "c2", "a1")},
+				},
+			},
+			{
+				name: "empty artifact ID",
+				req: &a2a.SendMessageRequest{
+					Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "", "")},
+				},
+			},
+			{
+				name: "empty artifact parts",
+				req: &a2a.SendMessageRequest{
+					Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{Artifact: &a2a.Artifact{ID: "a1"}},
+					},
+				},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if _, err := handler.SendMessage(ctx, tc.req); !errors.Is(err, a2a.ErrInvalidParams) {
+					t.Fatalf("SendMessage() error = %v, want %v", err, a2a.ErrInvalidParams)
+				}
+			})
+		}
+	})
+}
+
+func TestRequestHandler_UserArtifacts(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"local", "cluster"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
+			newHandler := func(t *testing.T, exec AgentExecutor, store taskstore.Store, cfg UserArtifactsConfig) RequestHandler {
+				t.Helper()
+				opts := []RequestHandlerOption{WithUserArtifacts(&cfg)}
+				if mode == "cluster" {
+					opts = append(opts, WithClusterMode(ClusterConfig{
+						TaskStore:    store,
+						QueueManager: newCleanableQueueManager(t),
+						WorkQueue:    workqueue.NewInMemory(nil),
+					}))
+				} else {
+					opts = append(opts, WithTaskStore(store))
+				}
+				return NewHandler(exec, opts...)
+			}
+
+			newV11Ctx := func(t *testing.T) context.Context {
+				ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+				return ctx
+			}
+
+			t.Run("create task with message and artifact updates", func(t *testing.T) {
+				t.Parallel()
+				ctx := newV11Ctx(t)
+				store := testutil.NewTestTaskStore()
+				var gotExecArtifacts []*a2a.TaskArtifactUpdateEvent
+				exec := AgentExecutorFunc(func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					gotExecArtifacts = execCtx.ArtifactUpdates
+					return func(yield func(a2a.Event, error) bool) {
+						if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+							return
+						}
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+					}
+				})
+				handler := newHandler(t, exec, store, UserArtifactsConfig{})
+
+				res, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{
+					Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("process")),
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("part1")}}, Generation: 77},
+						{Append: true, LastChunk: true, Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("part2")}}},
+					},
+				})
+				if err != nil {
+					t.Fatalf("SendMessage() error = %v, want nil", err)
+				}
+				task := res.(*a2a.Task)
+				if len(gotExecArtifacts) != 2 || gotExecArtifacts[0].TaskID != task.ID || gotExecArtifacts[0].ContextID != task.ContextID {
+					t.Fatalf("execCtx.ArtifactUpdates = %+v, want 2 updates with task/context IDs", gotExecArtifacts)
+				}
+				if task.Generation != 4 {
+					t.Fatalf("task.Generation = %d, want 4", task.Generation)
+				}
+				wantArtifacts := []*a2a.Artifact{{
+					ID:              "u1",
+					Parts:           a2a.ContentParts{a2a.NewTextPart("part1"), a2a.NewTextPart("part2")},
+					StartGeneration: 2,
+					EndGeneration:   3,
+					Role:            a2a.RoleUser,
+				}}
+				if diff := cmp.Diff(wantArtifacts, task.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
+					t.Fatalf("task.Artifacts mismatch (-want +got) diff = %s", diff)
+				}
+			})
+
+			t.Run("direct message response persists nothing", func(t *testing.T) {
+				t.Parallel()
+				ctx := newV11Ctx(t)
+				store := testutil.NewTestTaskStore()
+				var created bool
+				store.CreateFunc = func(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+					created = true
+					return store.InMemory.Create(ctx, task)
+				}
+				exec := AgentExecutorFunc(func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					return func(yield func(a2a.Event, error) bool) {
+						yield(a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("direct")), nil)
+					}
+				})
+				handler := newHandler(t, exec, store, UserArtifactsConfig{})
+
+				res, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{
+					Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("x")}}}},
+				})
+				if err != nil {
+					t.Fatalf("SendMessage() error = %v, want nil", err)
+				}
+				if _, ok := res.(*a2a.Message); !ok {
+					t.Fatalf("SendMessage() = %T, want *a2a.Message", res)
+				}
+				if created {
+					t.Fatal("task store Create() was called for direct Message response")
+				}
+			})
+
+			t.Run("artifact-only follow-up with streaming prelude and ifGenerationMatch", func(t *testing.T) {
+				t.Parallel()
+				ctx := newV11Ctx(t)
+				seed := &a2a.Task{
+					ID:         a2a.NewTaskID(),
+					ContextID:  a2a.NewContextID(),
+					Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
+					Generation: 2,
+				}
+				store := testutil.NewTestTaskStore().WithTasks(t, seed)
+				var gotMsg *a2a.Message
+				var gotArtifacts []*a2a.TaskArtifactUpdateEvent
+				proceed := make(chan struct{})
+				exec := AgentExecutorFunc(func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+					gotMsg, gotArtifacts = execCtx.Message, execCtx.ArtifactUpdates
+					return func(yield func(a2a.Event, error) bool) {
+						select {
+						case <-proceed:
+						case <-ctx.Done():
+							return
+						}
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+					}
+				})
+				handler := newHandler(t, exec, store, UserArtifactsConfig{})
+
+				badReq := &a2a.SendMessageRequest{
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{TaskID: seed.ID, ContextID: seed.ContextID, Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("x")}}},
+					},
+					Config: &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(1))},
+				}
+				if _, err := handler.SendMessage(ctx, badReq); !errors.Is(err, a2a.ErrTaskGenerationMismatch) {
+					t.Fatalf("SendMessage(stale gen) error = %v, want %v", err, a2a.ErrTaskGenerationMismatch)
+				}
+
+				req := &a2a.SendMessageRequest{
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{TaskID: seed.ID, ContextID: seed.ContextID, Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("a")}}, Generation: 99},
+						{TaskID: seed.ID, ContextID: seed.ContextID, Append: true, LastChunk: true, Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("b")}}},
+					},
+					Config: &a2a.SendMessageConfig{IfGenerationMatch: new(a2a.TaskGeneration(2))},
+				}
+				var events []a2a.Event
+				released := false
+				release := func() {
+					if !released {
+						released = true
+						close(proceed)
+					}
+				}
+				defer release()
+				for ev, err := range handler.SendStreamingMessage(ctx, req) {
+					if err != nil {
+						t.Fatalf("SendStreamingMessage() error = %v, want nil", err)
+					}
+					events = append(events, ev)
+					switch v := ev.(type) {
+					case *a2a.TaskArtifactUpdateEvent:
+						if v.Generation == 4 {
+							release()
+						}
+					case *a2a.Task:
+						if v.Generation >= 4 {
+							release()
+						}
+					}
+				}
+				if gotMsg != nil {
+					t.Fatalf("execCtx.Message = %v, want nil", gotMsg)
+				}
+				if len(gotArtifacts) != 2 || gotArtifacts[0].Generation != 3 || gotArtifacts[1].Generation != 4 {
+					t.Fatalf("execCtx.ArtifactUpdates = %+v, want gens 3 and 4", gotArtifacts)
+				}
+				if mode == "local" {
+					if len(events) < 3 {
+						t.Fatalf("len(events) = %d, want >= 3", len(events))
+					}
+					tail := events[len(events)-3:]
+					if ev0, ok := tail[0].(*a2a.TaskArtifactUpdateEvent); !ok || ev0.Generation != 3 || ev0.Artifact.Role != a2a.RoleUser {
+						t.Fatalf("prelude[0] = %#v, want gen 3 ROLE_USER artifact update", tail[0])
+					}
+					if ev1, ok := tail[1].(*a2a.TaskArtifactUpdateEvent); !ok || ev1.Generation != 4 || ev1.Artifact.Role != a2a.RoleUser {
+						t.Fatalf("prelude[1] = %#v, want gen 4 ROLE_USER artifact update", tail[1])
+					}
+				}
+				last := events[len(events)-1]
+				if ev2, ok := last.(*a2a.TaskStatusUpdateEvent); !ok || ev2.Generation != 5 || ev2.Status.State != a2a.TaskStateCompleted {
+					t.Fatalf("final event = %#v, want gen 5 COMPLETED", last)
+				}
+				stored := store.MustGet(t, seed.ID).Task
+				wantArt := []*a2a.Artifact{{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("a"), a2a.NewTextPart("b")}, StartGeneration: 3, EndGeneration: 4, Role: a2a.RoleUser}}
+				if diff := cmp.Diff(wantArt, stored.Artifacts, cmpopts.IgnoreFields(a2a.Artifact{}, "UpdatedAt")); diff != "" {
+					t.Fatalf("stored.Artifacts mismatch (-want +got) diff = %s", diff)
+				}
+			})
+
+			t.Run("return immediately waits for agent event past client prelude", func(t *testing.T) {
+				t.Parallel()
+				ctx := newV11Ctx(t)
+				seed := &a2a.Task{
+					ID:         a2a.NewTaskID(),
+					ContextID:  a2a.NewContextID(),
+					Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
+					Generation: 2,
+				}
+				store := testutil.NewTestTaskStore().WithTasks(t, seed)
+				block, cleanedUp := make(chan struct{}), make(chan struct{})
+				exec := &mockAgentExecutor{
+					ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+						return func(yield func(a2a.Event, error) bool) {
+							if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+								return
+							}
+							select {
+							case <-block:
+							case <-ctx.Done():
+							}
+							yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+						}
+					},
+					CleanupFn: func(context.Context, a2a.SendMessageResult, error) {
+						close(cleanedUp)
+					},
+				}
+				handler := newHandler(t, exec, store, UserArtifactsConfig{})
+
+				res, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{TaskID: seed.ID, ContextID: seed.ContextID, Artifact: &a2a.Artifact{ID: "u1", Parts: a2a.ContentParts{a2a.NewTextPart("x")}}},
+					},
+					Config: &a2a.SendMessageConfig{ReturnImmediately: true},
+				})
+				close(block)
+				<-cleanedUp
+				if err != nil {
+					t.Fatalf("SendMessage() error = %v, want nil", err)
+				}
+				task := res.(*a2a.Task)
+				if mode == "local" && task.Status.State != a2a.TaskStateWorking {
+					t.Fatalf("SendMessage(ReturnImmediately) state = %q, want %q", task.Status.State, a2a.TaskStateWorking)
+				}
+			})
+
+			t.Run("disallow collaboration rejects cross-role update without mutating task", func(t *testing.T) {
+				t.Parallel()
+				ctx := newV11Ctx(t)
+				seed := &a2a.Task{
+					ID:         a2a.NewTaskID(),
+					ContextID:  a2a.NewContextID(),
+					Status:     a2a.TaskStatus{State: a2a.TaskStateInputRequired},
+					Generation: 2,
+					Artifacts:  []*a2a.Artifact{{ID: "agent-art", Parts: a2a.ContentParts{a2a.NewTextPart("orig")}, Role: a2a.RoleAgent}},
+				}
+				store := testutil.NewTestTaskStore().WithTasks(t, seed)
+				handler := newHandler(t, &mockAgentExecutor{}, store, UserArtifactsConfig{DisallowCollaboration: true})
+
+				req := &a2a.SendMessageRequest{
+					ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{
+						{TaskID: seed.ID, ContextID: seed.ContextID, Artifact: &a2a.Artifact{ID: "u-new", Parts: a2a.ContentParts{a2a.NewTextPart("ok")}}},
+						{TaskID: seed.ID, ContextID: seed.ContextID, Artifact: &a2a.Artifact{ID: "agent-art", Parts: a2a.ContentParts{a2a.NewTextPart("nope")}}},
+					},
+				}
+				if _, err := handler.SendMessage(ctx, req); !errors.Is(err, a2a.ErrInvalidParams) {
+					t.Fatalf("SendMessage() error = %v, want %v", err, a2a.ErrInvalidParams)
+				}
+				stored := store.MustGet(t, seed.ID).Task
+				if stored.Generation != 2 || len(stored.Artifacts) != 1 {
+					t.Fatalf("task mutated after rejected batch: gen=%d artifacts=%d", stored.Generation, len(stored.Artifacts))
+				}
+			})
+		})
+	}
+}
+
+func TestCheckFollowUp_RetryArtifactDeduplication(t *testing.T) {
+	t.Parallel()
+
+	tid, cid := a2a.NewTaskID(), a2a.NewContextID()
+	msg := &a2a.Message{ID: "m1", TaskID: tid, ContextID: cid, Role: a2a.MessageRoleUser, Parts: a2a.ContentParts{a2a.NewTextPart("hi")}}
+	u1 := &a2a.TaskArtifactUpdateEvent{TaskID: tid, ContextID: cid, Artifact: &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("1")}}}
+	u2 := &a2a.TaskArtifactUpdateEvent{TaskID: tid, ContextID: cid, Artifact: &a2a.Artifact{ID: "a2", Parts: a2a.ContentParts{a2a.NewTextPart("2")}}}
+	req := &a2a.SendMessageRequest{Message: msg, ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{u1, u2}}
+
+	tests := []struct {
+		name     string
+		task     *a2a.Task
+		wantLeft int
+	}{
+		{
+			name: "partial retry skips applied u1 and keeps u2",
+			task: &a2a.Task{
+				ID: tid, ContextID: cid, Generation: 3,
+				Timeline:  []*a2a.TimelineEntry{{Message: msg, Generation: 2}},
+				Artifacts: []*a2a.Artifact{{ID: "a1", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleUser, Parts: u1.Artifact.Parts}},
+			},
+			wantLeft: 1,
+		},
+		{
+			name: "full retry skips both",
+			task: &a2a.Task{
+				ID: tid, ContextID: cid, Generation: 4,
+				Timeline: []*a2a.TimelineEntry{{Message: msg, Generation: 2}},
+				Artifacts: []*a2a.Artifact{
+					{ID: "a1", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleUser, Parts: u1.Artifact.Parts},
+					{ID: "a2", StartGeneration: 4, EndGeneration: 4, Role: a2a.RoleUser, Parts: u2.Artifact.Parts},
+				},
+			},
+			wantLeft: 0,
+		},
+		{
+			name: "concurrent artifact at gen 3 prevents skipping u1",
+			task: &a2a.Task{
+				ID: tid, ContextID: cid, Generation: 4,
+				Timeline: []*a2a.TimelineEntry{{Message: msg, Generation: 2}},
+				Artifacts: []*a2a.Artifact{
+					{ID: "other", StartGeneration: 3, EndGeneration: 3, Role: a2a.RoleAgent},
+					{ID: "a1", StartGeneration: 4, EndGeneration: 4, Role: a2a.RoleAgent},
+				},
+			},
+			wantLeft: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			appendMsg, appendArts, err := checkFollowUp(tc.task, req, true)
+			if err != nil {
+				t.Fatalf("checkFollowUp() error = %v, want nil", err)
+			}
+			if appendMsg {
+				t.Fatal("checkFollowUp() appendMsg = true, want false")
+			}
+			if len(appendArts) != tc.wantLeft {
+				t.Fatalf("checkFollowUp() len(appendArts) = %d, want %d", len(appendArts), tc.wantLeft)
+			}
+		})
+	}
+}

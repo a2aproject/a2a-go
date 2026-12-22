@@ -106,15 +106,16 @@ func (h *executionHandler) handleError(ctx context.Context, cause error, broadca
 	return res.ExecutionResult, nil
 }
 
-// preludeReader returns the prelude of a [Processor] before the events of the pipe.
+// preludeReader returns the prelude events of a [Processor] before the events of the pipe.
 type preludeReader struct {
 	eventpipe.Reader
-	prelude a2a.Event
+	prelude []a2a.Event
 }
 
 func (r *preludeReader) Read(ctx context.Context) (a2a.Event, error) {
-	if event := r.prelude; event != nil {
-		r.prelude = nil
+	if len(r.prelude) > 0 {
+		event := r.prelude[0]
+		r.prelude = r.prelude[1:]
 		return event, nil
 	}
 	return r.Reader.Read(ctx)

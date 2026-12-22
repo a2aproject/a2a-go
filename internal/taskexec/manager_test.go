@@ -95,7 +95,7 @@ type testProcessor struct {
 
 var _ Processor = (*testProcessor)(nil)
 
-func (e *testProcessor) Prelude() a2a.Event {
+func (e *testProcessor) Prelude() []a2a.Event {
 	return nil
 }
 
