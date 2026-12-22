@@ -200,8 +200,12 @@ func (g *generationGuard) matchesFirstAt(ctx context.Context, task *a2a.Task, ge
 	if g.req.messageID != "" {
 		return taskHasMessageAt(ctx, task, gen, g.req.messageID)
 	}
-	want := g.req.firstArtifact
-	if want == nil || want.Artifact == nil {
+	return ArtifactRecordedAt(task, gen, g.req.firstArtifact)
+}
+
+// ArtifactRecordedAt reports whether want appears to have been recorded on task at gen.
+func ArtifactRecordedAt(task *a2a.Task, gen a2a.TaskGeneration, want *a2a.TaskArtifactUpdateEvent) bool {
+	if task == nil || task.Generation < gen || want == nil || want.Artifact == nil {
 		return false
 	}
 	if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool {

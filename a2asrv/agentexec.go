@@ -385,33 +385,57 @@ func checkFollowUp(task *a2a.Task, params *a2a.SendMessageRequest) (bool, []*a2a
 		return false, nil, fmt.Errorf("request contextID different from task contextID: %w", a2a.ErrInvalidParams)
 	}
 	for _, u := range params.ArtifactUpdates {
-		if u != nil && u.ContextID != "" && u.ContextID != task.ContextID {
+		if u.ContextID != "" && u.ContextID != task.ContextID {
 			return false, nil, fmt.Errorf("artifact update contextID different from task contextID: %w", a2a.ErrInvalidParams)
 		}
 	}
-	if msg := params.Message; msg != nil {
-		if msgGen, recorded := taskexec.MessageGeneration(task, msg.ID); recorded {
-			if msgGen > 0 && len(params.ArtifactUpdates) > 0 {
-				applied := countRecordedArtifacts(task, msgGen, params.ArtifactUpdates)
-				if applied < len(params.ArtifactUpdates) {
+	if params.Message == nil {
+		if params.Config != nil && params.Config.IfGenerationMatch != nil {
+			expected := *params.Config.IfGenerationMatch
+			if task.Generation > expected && len(params.ArtifactUpdates) > 0 {
+				applied := countConditionalRecordedArtifacts(task, expected, params.ArtifactUpdates)
+				if applied == len(params.ArtifactUpdates) {
+					return false, nil, nil
+				}
+				if applied > 0 && task.Generation == expected+a2a.TaskGeneration(applied) {
 					return false, params.ArtifactUpdates[applied:], nil
 				}
 			}
-			return false, nil, nil
 		}
-		if msg.TaskID == "" {
-			return true, params.ArtifactUpdates, nil
-		}
-		return true, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
+		return false, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
 	}
-	return false, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
+	msg := params.Message
+	if msgGen, recorded := taskexec.MessageGeneration(task, msg.ID); recorded {
+		if msgGen > 0 && len(params.ArtifactUpdates) > 0 {
+			applied := countRecordedArtifacts(task, msgGen, params.ArtifactUpdates)
+			if applied < len(params.ArtifactUpdates) {
+				return false, params.ArtifactUpdates[applied:], nil
+			}
+		}
+		return false, nil, nil
+	}
+	if msg.TaskID == "" {
+		return true, params.ArtifactUpdates, nil
+	}
+	return true, params.ArtifactUpdates, taskexec.CheckGeneration(task.ID, params, task.Generation)
+}
+
+func countConditionalRecordedArtifacts(task *a2a.Task, expected a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
+	applied := 0
+	for i, u := range updates {
+		if !taskexec.ArtifactRecordedAt(task, expected+1+a2a.TaskGeneration(i), u) {
+			break
+		}
+		applied++
+	}
+	return applied
 }
 
 func countRecordedArtifacts(task *a2a.Task, msgGen a2a.TaskGeneration, updates []*a2a.TaskArtifactUpdateEvent) int {
 	applied := 0
 	for i, u := range updates {
 		gen := msgGen + 1 + a2a.TaskGeneration(i)
-		if task.Generation < gen || u == nil || u.Artifact == nil {
+		if task.Generation < gen {
 			break
 		}
 		if slices.ContainsFunc(task.Timeline, func(e *a2a.TimelineEntry) bool { return e != nil && e.Generation == gen }) {
@@ -471,26 +495,21 @@ func normalizeClientArtifacts(tid a2a.TaskID, contextID string, existing []*a2a.
 	}
 	res := make([]*a2a.TaskArtifactUpdateEvent, len(updates))
 	for i, u := range updates {
-		if u == nil {
-			continue
-		}
 		cp := *u
 		cp.TaskID = tid
 		cp.ContextID = contextID
 		cp.Generation = 0
-		if u.Artifact != nil {
-			art := *u.Artifact
-			art.StartGeneration = 0
-			art.EndGeneration = 0
-			art.UpdatedAt = nil
-			if role, ok := roles[art.ID]; ok {
-				art.Role = role
-			} else {
-				art.Role = a2a.RoleUser
-				roles[art.ID] = a2a.RoleUser
-			}
-			cp.Artifact = &art
+		art := *u.Artifact
+		art.StartGeneration = 0
+		art.EndGeneration = 0
+		art.UpdatedAt = nil
+		if role, ok := roles[art.ID]; ok {
+			art.Role = role
+		} else {
+			art.Role = a2a.RoleUser
+			roles[art.ID] = a2a.RoleUser
 		}
+		cp.Artifact = &art
 		res[i] = &cp
 	}
 	return res

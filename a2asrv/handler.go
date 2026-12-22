@@ -205,9 +205,14 @@ type UserArtifactsConfig struct {
 // [ExecutorContext.ArtifactUpdates] and [ExecutorContext.StoredTask] (including requests where
 // [ExecutorContext.Message] is nil). Without this option, requests containing
 // [a2a.SendMessageRequest.ArtifactUpdates] are rejected with [a2a.ErrUnsupportedOperation].
-func WithUserArtifacts(config UserArtifactsConfig) RequestHandlerOption {
+func WithUserArtifacts(config *UserArtifactsConfig) RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
-		h.userArtifacts = &config
+		if config == nil {
+			h.userArtifacts = &UserArtifactsConfig{}
+			return
+		}
+		cp := *config
+		h.userArtifacts = &cp
 	}
 }
 

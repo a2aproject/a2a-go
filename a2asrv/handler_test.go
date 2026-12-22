@@ -4132,7 +4132,7 @@ func TestRequestHandler_UserArtifacts_CapabilityAndValidation(t *testing.T) {
 	t.Run("SendLiveMessage rejects artifact updates in PR 2", func(t *testing.T) {
 		t.Parallel()
 		v11Ctx, _ := NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
-		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(UserArtifactsConfig{}))
+		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(nil))
 		req := &a2a.StreamRequest{Request: &a2a.SendMessageRequest{
 			Message:         a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
 			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{artUpdate("", "", "a1")},
@@ -4169,7 +4169,7 @@ func TestRequestHandler_UserArtifacts_CapabilityAndValidation(t *testing.T) {
 				t.Parallel()
 				handler := NewHandler(
 					&mockAgentExecutor{},
-					WithUserArtifacts(UserArtifactsConfig{}),
+					WithUserArtifacts(nil),
 					withAgentCardEnforcer(t, tc.card),
 				)
 				req := &a2a.SendMessageRequest{
@@ -4187,7 +4187,7 @@ func TestRequestHandler_UserArtifacts_CapabilityAndValidation(t *testing.T) {
 
 	t.Run("invalid artifact update requests", func(t *testing.T) {
 		t.Parallel()
-		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(UserArtifactsConfig{}))
+		handler := NewHandler(&mockAgentExecutor{}, WithUserArtifacts(nil))
 		tests := []struct {
 			name string
 			req  *a2a.SendMessageRequest
@@ -4246,7 +4246,7 @@ func TestRequestHandler_UserArtifacts(t *testing.T) {
 
 			newHandler := func(t *testing.T, exec AgentExecutor, store taskstore.Store, cfg UserArtifactsConfig) RequestHandler {
 				t.Helper()
-				opts := []RequestHandlerOption{WithUserArtifacts(cfg)}
+				opts := []RequestHandlerOption{WithUserArtifacts(&cfg)}
 				if mode == "cluster" {
 					opts = append(opts, WithClusterMode(ClusterConfig{
 						TaskStore:    store,
