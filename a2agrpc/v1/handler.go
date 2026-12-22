@@ -306,9 +306,21 @@ func fromProtoLiveRequest(pbReq *a2apb.StreamRequest) (*a2a.StreamRequest, error
 	req, err := pbconv.FromProtoStreamRequest(pbReq)
 	if err != nil {
 		err = fmt.Errorf("failed to convert request: %v: %w", err, a2a.ErrInvalidParams)
-		return nil, &live.Rejection{Event: a2a.NewStreamError("", pbReq.GetRequest().GetMessage().GetMessageId(), err)}
+		return nil, &live.Rejection{Event: a2a.NewStreamError("", protoReferenceID(pbReq), err)}
 	}
 	return req, nil
+}
+
+func protoReferenceID(pbReq *a2apb.StreamRequest) string {
+	if id := pbReq.GetRequest().GetMessage().GetMessageId(); id != "" {
+		return id
+	}
+	for _, u := range pbReq.GetRequest().GetArtifactUpdates() {
+		if id := u.GetArtifact().GetArtifactId(); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func sendEvents(stream grpc.ServerStreamingServer[a2apb.StreamResponse], callCtx *a2asrv.CallContext, events iter.Seq2[a2a.Event, error]) error {

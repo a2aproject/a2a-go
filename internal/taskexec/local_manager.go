@@ -82,6 +82,9 @@ type localExecution struct {
 	store        taskstore.Store
 	// inbox holds the inputs recorded while the execution runs. It is nil if live input is off.
 	inbox *Inbox[*Input]
+	// recordedInput is true when the execution starts from an unread live input already persisted to the store.
+	recordedInput     bool
+	recordedArtifacts []*a2a.TaskArtifactUpdateEvent
 	// quotaCtx is the context with which the concurrency slot was acquired.
 	quotaCtx context.Context
 
@@ -303,7 +306,15 @@ func (m *localManager) offerToExecution(ctx context.Context, execution *localExe
 // offerInput writes req to the event pipe of a running execution and waits until it is processed
 // or the execution ends. It returns false if the execution ended before processing the input.
 func offerInput(ctx context.Context, pipe *eventpipe.Local, ended <-chan struct{}, req *a2a.SendMessageRequest) (bool, error) {
-	in := &Input{Event: req.Message, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
+	var ev a2a.Event
+	if req != nil {
+		if req.Message != nil {
+			ev = req.Message
+		} else if len(req.ArtifactUpdates) > 0 && req.ArtifactUpdates[0] != nil {
+			ev = req.ArtifactUpdates[0]
+		}
+	}
+	in := &Input{Event: ev, Ctx: context.WithoutCancel(ctx), Request: req, done: make(chan struct{})}
 	if err := pipe.Writer.Write(ctx, in); err != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -583,6 +594,7 @@ func (m *localManager) startUnreadLocked(ctx context.Context, execution *localEx
 	first := unread[0]
 	next := newLocalExecution(m.queueManager, m.store, execution.tid, unreadRequest(first), false)
 	next.inbox, next.quotaCtx = NewInbox(unread[1:]...), execution.quotaCtx
+	next.recordedInput, next.recordedArtifacts = true, first.ArtifactUpdates
 	m.executions[next.tid] = next
 	go func() {
 		queue, err := m.queueManager.CreateWriter(first.Ctx, next.tid)
@@ -610,9 +622,10 @@ func takeUnread(ctx context.Context, inbox *Inbox[*Input], result a2a.SendMessag
 
 func unreadRequest(first *Input) *a2a.SendMessageRequest {
 	req := *first.Request
-	if req.Config != nil && req.Config.PushConfig != nil {
+	if req.Config != nil && (req.Config.PushConfig != nil || req.Config.IfGenerationMatch != nil) {
 		config := *req.Config
 		config.PushConfig = nil
+		config.IfGenerationMatch = nil
 		req.Config = &config
 	}
 	return &req
@@ -623,7 +636,11 @@ func unreadRequest(first *Input) *a2a.SendMessageRequest {
 // is returned.
 // The returned value is set as Execution result.
 func (m *localManager) handleExecution(ctx context.Context, execution *localExecution, eventBroadcast eventqueue.Writer) {
-	executor, processor, cleaner, err := m.factory.CreateExecutor(ctx, execution.tid, execution.req, execution.inbox)
+	setupCtx := ctx
+	if execution.recordedInput {
+		setupCtx = WithRecordedInput(ctx, execution.tid, execution.req, execution.recordedArtifacts)
+	}
+	executor, processor, cleaner, err := m.factory.CreateExecutor(setupCtx, execution.tid, execution.req, execution.inbox)
 	if err != nil {
 		log.Error(ctx, "executor setup failed", err)
 		m.failExecution(ctx, execution, fmt.Errorf("executor setup failed: %w", err))

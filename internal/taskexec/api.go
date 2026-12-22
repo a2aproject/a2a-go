@@ -20,6 +20,7 @@ import (
 	"iter"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/internal/eventpipe"
 )
@@ -98,6 +99,8 @@ type ProcessorResult struct {
 	// EventOverride can be returned by the processor to change which event gets emitted to subscribers.
 	// This is useful when we failed to process a malformed event and moved the task to failed state.
 	EventOverride a2a.Event
+	// BroadcastEvents, when non-empty, are broadcast to subscribers in order instead of EventOverride/event.
+	BroadcastEvents []*eventqueue.Message
 }
 
 // Executor implementation starts an agent execution.

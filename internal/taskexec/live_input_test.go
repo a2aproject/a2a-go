@@ -24,6 +24,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/workqueue"
 	"github.com/a2aproject/a2a-go/v2/internal/eventpipe"
 	"github.com/a2aproject/a2a-go/v2/internal/testutil"
@@ -247,5 +248,55 @@ func TestManager_SubmitLiveInputKeepsFollowUpsWaiting(t *testing.T) {
 	}
 	close(execution.release)
 	for range sub.Events(t.Context()) {
+	}
+}
+
+func TestInput_TaskInfo_ArtifactOnly(t *testing.T) {
+	t.Parallel()
+	in := &Input{
+		Request: &a2a.SendMessageRequest{
+			ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+				TaskID:    "t1",
+				ContextID: "c1",
+				Artifact:  &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("x")}},
+			}},
+		},
+	}
+	want := a2a.TaskInfo{TaskID: "t1", ContextID: "c1"}
+	if got := in.TaskInfo(); got != want {
+		t.Fatalf("in.TaskInfo() = %+v, want %+v", got, want)
+	}
+}
+
+func TestTaskAppliedRequest_ExistingArtifactRequiresUpdatedEndGeneration(t *testing.T) {
+	t.Parallel()
+	req := newAppliedRequest(&a2a.SendMessageRequest{
+		ArtifactUpdates: []*a2a.TaskArtifactUpdateEvent{{
+			TaskID:   "t1",
+			Append:   true,
+			Artifact: &a2a.Artifact{ID: "a1", Parts: a2a.ContentParts{a2a.NewTextPart("v2")}},
+		}},
+	})
+	beforeUpdate := &taskstore.StoredTask{
+		Version: 3,
+		Task: &a2a.Task{
+			ID:         "t1",
+			Generation: 3,
+			Artifacts:  []*a2a.Artifact{{ID: "a1", StartGeneration: 2, EndGeneration: 2}},
+		},
+	}
+	if taskAppliedRequest(beforeUpdate, req, 2, 2) {
+		t.Fatalf("taskAppliedRequest() = true before artifact EndGeneration advanced, want false")
+	}
+	afterUpdate := &taskstore.StoredTask{
+		Version: 4,
+		Task: &a2a.Task{
+			ID:         "t1",
+			Generation: 4,
+			Artifacts:  []*a2a.Artifact{{ID: "a1", StartGeneration: 2, EndGeneration: 4}},
+		},
+	}
+	if !taskAppliedRequest(afterUpdate, req, 2, 2) {
+		t.Fatalf("taskAppliedRequest() = false after artifact EndGeneration advanced, want true")
 	}
 }

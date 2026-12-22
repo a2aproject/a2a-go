@@ -61,24 +61,28 @@ func (h *executionHandler) processEvents(ctx context.Context) (a2a.SendMessageRe
 		}
 
 		if h.handledEventQueue != nil {
-			toEmit := event
-			if processResult.EventOverride != nil {
-				if processResult.ExecutionFailureCause != nil {
-					log.Debug(ctx, "event overridden by processor", "cause", processResult.ExecutionFailureCause)
+			msgs := processResult.BroadcastEvents
+			if len(msgs) == 0 {
+				toEmit := event
+				if processResult.EventOverride != nil {
+					if processResult.ExecutionFailureCause != nil {
+						log.Debug(ctx, "event overridden by processor", "cause", processResult.ExecutionFailureCause)
+					}
+					toEmit = processResult.EventOverride
 				}
-				toEmit = processResult.EventOverride
-			}
-			// An input is broadcast only through the EventOverride which recorded it.
-			if _, input := toEmit.(*Input); input {
-				continue
-			}
-
-			msg := &eventqueue.Message{Event: toEmit, TaskVersion: processResult.TaskVersion}
-			if err := h.handledEventQueue.Write(ctx, msg); err != nil {
-				if ctx.Err() != nil {
-					return h.handleError(ctx, fmt.Errorf("context canceled on event broadcast: %w", context.Cause(ctx)), true)
+				// An input is broadcast only through BroadcastEvents or EventOverride which recorded it.
+				if _, input := toEmit.(*Input); input {
+					continue
 				}
-				return h.handleError(ctx, fmt.Errorf("event broadcast failed: %w", err), false)
+				msgs = []*eventqueue.Message{{Event: toEmit, TaskVersion: processResult.TaskVersion}}
+			}
+			for _, msg := range msgs {
+				if err := h.handledEventQueue.Write(ctx, msg); err != nil {
+					if ctx.Err() != nil {
+						return h.handleError(ctx, fmt.Errorf("context canceled on event broadcast: %w", context.Cause(ctx)), true)
+					}
+					return h.handleError(ctx, fmt.Errorf("event broadcast failed: %w", err), false)
+				}
 			}
 		}
 
