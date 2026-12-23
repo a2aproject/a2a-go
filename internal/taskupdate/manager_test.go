@@ -1099,35 +1099,64 @@ func TestManager_AssignsGenerations(t *testing.T) {
 
 func TestManager_ArtifactReplacementPreservesStartGeneration(t *testing.T) {
 	t.Parallel()
-	task := newSubmittedTask()
-	m, store := newUpdaterWithStoredTask(t, task)
 
-	created := a2a.NewArtifactEvent(task, a2a.NewTextPart("v1"))
-	emittedCreate, _, err := m.Process(t.Context(), created)
-	if err != nil {
-		t.Fatalf("m.Process() error = %v, want nil", err)
-	}
-	createArt := emittedCreate.(*a2a.TaskArtifactUpdateEvent).Artifact
-	if createArt.StartGeneration != 1 || createArt.EndGeneration != 1 {
-		t.Fatalf("created artifact generations = (%d, %d), want (1, 1)", createArt.StartGeneration, createArt.EndGeneration)
+	testCases := []struct {
+		name         string
+		materializer taskstore.UpdateMaterializer
+		client       bool
+	}{
+		{name: "agent, full materializer", materializer: taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate)},
+		{name: "agent, no-op materializer", materializer: taskstore.NewNoOpUpdateMaterializer()},
+		{name: "client batch, no-op materializer", materializer: taskstore.NewNoOpUpdateMaterializer(), client: true},
 	}
 
-	replacement := &a2a.TaskArtifactUpdateEvent{
-		TaskID:    task.ID,
-		ContextID: task.ContextID,
-		Artifact:  &a2a.Artifact{ID: created.Artifact.ID, Parts: makeTextParts("v2")},
-	}
-	emittedReplace, _, err := m.Process(t.Context(), replacement)
-	if err != nil {
-		t.Fatalf("m.Process() error = %v, want nil", err)
-	}
-	replaceArt := emittedReplace.(*a2a.TaskArtifactUpdateEvent).Artifact
-	if replaceArt.StartGeneration != 1 || replaceArt.EndGeneration != 2 {
-		t.Fatalf("emitted replacement generations = (%d, %d), want (1, 2)", replaceArt.StartGeneration, replaceArt.EndGeneration)
-	}
-	storedArt := store.MustGet(t, task.ID).Task.Artifacts[0]
-	if storedArt.StartGeneration != 1 || storedArt.EndGeneration != 2 {
-		t.Fatalf("stored replacement generations = (%d, %d), want (1, 2)", storedArt.StartGeneration, storedArt.EndGeneration)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			task := newSubmittedTask()
+			store := testutil.NewTestTaskStore().WithTasks(t, task)
+			var stored a2a.Event
+			store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+				stored = req.Event
+				return store.InMemory.Update(ctx, req)
+			}
+			store.UpdateBatchFunc = func(ctx context.Context, reqs []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+				stored = reqs[len(reqs)-1].Event
+				return store.InMemory.UpdateBatch(ctx, reqs)
+			}
+			m, err := NewManager(store, task.TaskInfo(), store.MustGet(t, task.ID), nil, tc.materializer)
+			if err != nil {
+				t.Fatalf("NewManager() error = %v", err)
+			}
+			created := a2a.NewArtifactEvent(task, a2a.NewTextPart("v1"))
+			mustProcess(t, m, created)
+
+			update := &a2a.TaskArtifactUpdateEvent{
+				TaskID:    task.ID,
+				ContextID: task.ContextID,
+				Artifact:  &a2a.Artifact{ID: created.Artifact.ID, Parts: makeTextParts("v2")},
+			}
+			var emitted a2a.Event
+			if tc.client {
+				var recorded []RecordedUpdate
+				recorded, err = m.AppendClientInput(t.Context(), a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")), []*a2a.TaskArtifactUpdateEvent{update})
+				if err == nil {
+					emitted = recorded[len(recorded)-1].Event
+				}
+			} else {
+				emitted, _, err = m.Process(t.Context(), update)
+			}
+			if err != nil {
+				t.Fatalf("replace error = %v, want nil", err)
+			}
+
+			for name, ev := range map[string]a2a.Event{"emitted": emitted, "UpdateRequest.Event": stored} {
+				got := ev.(*a2a.TaskArtifactUpdateEvent)
+				if got.Artifact.StartGeneration != 1 || got.Artifact.EndGeneration != got.Generation {
+					t.Fatalf("%s artifact generations = (%d, %d), want (1, %d)", name, got.Artifact.StartGeneration, got.Artifact.EndGeneration, got.Generation)
+				}
+			}
+		})
 	}
 }
 

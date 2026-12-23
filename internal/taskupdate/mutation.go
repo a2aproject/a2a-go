@@ -15,6 +15,7 @@
 package taskupdate
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
@@ -47,9 +48,11 @@ func recordCreation(task *a2a.Task, request *a2a.Message, requestArtifacts []*a2
 	task.Artifacts = nil
 	task.Status = a2a.TaskStatus{State: a2a.TaskStateSubmitted}
 	cur := task
+	artifacts := make(map[a2a.ArtifactID]trackedArtifact)
 	applyInitial := func(ev *a2a.TaskArtifactUpdateEvent, role a2a.Role, wrapErr error) error {
 		gen := cur.Generation + 1
-		stamped, updatedAt := recordMutation(ev, gen, cur, role)
+		stamped, updatedAt := recordMutation(ev, gen, cur, role, artifacts)
+		trackArtifact(artifacts, stamped)
 		next, err := a2aevent.ApplyShallowUpdate(cur, stamped)
 		if err != nil {
 			return fmt.Errorf("apply initial artifact: %w: %w", err, wrapErr)
@@ -96,9 +99,29 @@ func normalizeClientUpdate(info a2a.TaskInfo, update *a2a.TaskArtifactUpdateEven
 	return &normalized
 }
 
+// trackedArtifact holds the artifact fields the manager needs to stamp later updates of the artifact.
+type trackedArtifact struct {
+	role            a2a.Role
+	startGeneration a2a.TaskGeneration
+}
+
+// trackArtifact records the role and start generation of the artifact updated by a stamped event.
+func trackArtifact(artifacts map[a2a.ArtifactID]trackedArtifact, event a2a.Event) {
+	v, ok := event.(*a2a.TaskArtifactUpdateEvent)
+	if !ok || v.Artifact == nil {
+		return
+	}
+	tracked := artifacts[v.Artifact.ID]
+	tracked.role = effectiveRole(v.Artifact.Role)
+	if !v.Append {
+		tracked.startGeneration = v.Artifact.StartGeneration
+	}
+	artifacts[v.Artifact.ID] = tracked
+}
+
 // recordMutation returns a copy of the event with the generation of the mutation it causes, and the task's
 // updatedAt after the mutation. The task's updatedAt never decreases.
-func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task, artifactRole a2a.Role) (a2a.Event, *a2a.Timestamp) {
+func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task, artifactRole a2a.Role, artifacts map[a2a.ArtifactID]trackedArtifact) (a2a.Event, *a2a.Timestamp) {
 	switch v := event.(type) {
 	case *a2a.TaskStatusUpdateEvent:
 		res := *v
@@ -120,10 +143,7 @@ func recordMutation(event a2a.Event, gen a2a.TaskGeneration, prev *a2a.Task, art
 		artifact := *v.Artifact
 		artifact.StartGeneration, artifact.EndGeneration = 0, gen
 		if !v.Append {
-			artifact.StartGeneration = gen
-			if idx := slices.IndexFunc(prev.Artifacts, func(a *a2a.Artifact) bool { return a.ID == artifact.ID }); idx >= 0 && prev.Artifacts[idx].StartGeneration != 0 {
-				artifact.StartGeneration = prev.Artifacts[idx].StartGeneration
-			}
+			artifact.StartGeneration = cmp.Or(artifacts[artifact.ID].startGeneration, gen)
 		}
 		artifact.Role = effectiveRole(artifactRole)
 		if artifact.UpdatedAt == nil {

@@ -64,8 +64,8 @@ type Manager struct {
 	tracked *a2a.Task
 	// state is tracked separately, because custom materializers are not required to track it.
 	state a2a.TaskState
-	// artifactRoles tracks creator roles separately, because custom materializers are not required to track artifacts.
-	artifactRoles map[a2a.ArtifactID]a2a.Role
+	// artifacts is tracked separately, because custom materializers are not required to track artifacts.
+	artifacts map[a2a.ArtifactID]trackedArtifact
 	// version is the last known stored version.
 	version taskstore.TaskVersion
 	// processed is set once the first agent event was processed.
@@ -76,12 +76,12 @@ type Manager struct {
 // it is recorded on the timeline if the execution creates a task.
 func NewManager(store taskstore.Store, info a2a.TaskInfo, task *taskstore.StoredTask, request *a2a.Message, m taskstore.UpdateMaterializer, opts ...ManagerOption) (*Manager, error) {
 	mgr := &Manager{
-		taskInfo:      info,
-		store:         store,
-		materializer:  m,
-		initTask:      task,
-		request:       request,
-		artifactRoles: make(map[a2a.ArtifactID]a2a.Role),
+		taskInfo:     info,
+		store:        store,
+		materializer: m,
+		initTask:     task,
+		request:      request,
+		artifacts:    make(map[a2a.ArtifactID]trackedArtifact),
 	}
 	for _, opt := range opts {
 		opt(mgr)
@@ -95,7 +95,7 @@ func NewManager(store taskstore.Store, info a2a.TaskInfo, task *taskstore.Stored
 			return nil, err
 		}
 		mgr.track(taskCopy, task.Version, taskCopy.Status.State)
-		mgr.seedArtifactRoles(taskCopy.Artifacts)
+		mgr.seedArtifacts(taskCopy.Artifacts)
 	}
 	return mgr, nil
 }
@@ -218,22 +218,22 @@ func (mgr *Manager) AppendClientInput(ctx context.Context, msg *a2a.Message, art
 		return nil, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
 	}
 
-	roles := maps.Clone(mgr.artifactRoles)
+	nextArtifacts := maps.Clone(mgr.artifacts)
 	resolvedRoles := make([]a2a.Role, len(artifacts))
 	for i, u := range artifacts {
 		if err := validateClientArtifact(u); err != nil {
 			return nil, err
 		}
-		role, err := mgr.resolveArtifactRoleIn(roles, u.Artifact.ID, a2a.RoleUser, u.Append)
+		role, err := mgr.resolveArtifactRoleIn(nextArtifacts, u.Artifact.ID, a2a.RoleUser, u.Append)
 		if err != nil {
 			return nil, err
 		}
-		roles[u.Artifact.ID] = effectiveRole(role)
+		nextArtifacts[u.Artifact.ID] = trackedArtifact{role: effectiveRole(role), startGeneration: nextArtifacts[u.Artifact.ID].startGeneration}
 		resolvedRoles[i] = role
 	}
 
 	if bu, ok := mgr.store.(taskstore.BatchUpdater); ok {
-		return mgr.appendClientBatch(ctx, bu, msg, artifacts, resolvedRoles, roles)
+		return mgr.appendClientBatch(ctx, bu, msg, artifacts, resolvedRoles, nextArtifacts)
 	}
 	return mgr.appendClientSequential(ctx, msg, artifacts, total)
 }
@@ -266,7 +266,7 @@ func (mgr *Manager) appendClientBatch(
 	msg *a2a.Message,
 	artifacts []*a2a.TaskArtifactUpdateEvent,
 	resolvedRoles []a2a.Role,
-	nextRoles map[a2a.ArtifactID]a2a.Role,
+	nextArtifacts map[a2a.ArtifactID]trackedArtifact,
 ) ([]RecordedUpdate, error) {
 	n := len(artifacts)
 	if msg != nil {
@@ -281,10 +281,11 @@ func (mgr *Manager) appendClientBatch(
 		if len(reqs) == 0 {
 			prevVer = mgr.version
 		}
-		p, err := mgr.prepareUpdate(ctx, curTask, prevVer, event, role)
+		p, err := mgr.prepareUpdate(ctx, curTask, prevVer, event, role, nextArtifacts)
 		if err != nil {
 			return err
 		}
+		trackArtifact(nextArtifacts, p.emitted)
 		emitted = append(emitted, p.emitted)
 		reqs = append(reqs, p.req)
 		curTask = p.req.Task
@@ -311,7 +312,7 @@ func (mgr *Manager) appendClientBatch(
 	}
 
 	mgr.track(curTask, versions[len(versions)-1], mgr.state)
-	mgr.artifactRoles = nextRoles
+	mgr.artifacts = nextArtifacts
 
 	res := make([]RecordedUpdate, len(emitted))
 	for i, ev := range emitted {
@@ -421,7 +422,7 @@ func (mgr *Manager) create(ctx context.Context, task *a2a.Task) (a2a.Event, task
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to create task: %w", err)
 	}
 	mgr.track(created, version, created.Status.State)
-	mgr.seedArtifactRoles(created.Artifacts)
+	mgr.seedArtifacts(created.Artifacts)
 	return &recorded, version, nil
 }
 
@@ -437,11 +438,12 @@ func (mgr *Manager) applyArtifactUpdate(ctx context.Context, event *a2a.TaskArti
 }
 
 func (mgr *Manager) resolveArtifactRole(id a2a.ArtifactID, senderRole a2a.Role, appendMode bool) (a2a.Role, error) {
-	return mgr.resolveArtifactRoleIn(mgr.artifactRoles, id, senderRole, appendMode)
+	return mgr.resolveArtifactRoleIn(mgr.artifacts, id, senderRole, appendMode)
 }
 
-func (mgr *Manager) resolveArtifactRoleIn(roles map[a2a.ArtifactID]a2a.Role, id a2a.ArtifactID, senderRole a2a.Role, appendMode bool) (a2a.Role, error) {
-	existingRole, exists := roles[id]
+func (mgr *Manager) resolveArtifactRoleIn(artifacts map[a2a.ArtifactID]trackedArtifact, id a2a.ArtifactID, senderRole a2a.Role, appendMode bool) (a2a.Role, error) {
+	existing, exists := artifacts[id]
+	existingRole := existing.role
 	if !exists {
 		if appendMode {
 			return a2a.RoleUnspecified, fmt.Errorf("no artifact %q found for update: %w", id, artifactUpdateErr(senderRole))
@@ -461,10 +463,10 @@ func artifactUpdateErr(senderRole a2a.Role) error {
 	return a2a.ErrInvalidAgentResponse
 }
 
-func (mgr *Manager) seedArtifactRoles(artifacts []*a2a.Artifact) {
+func (mgr *Manager) seedArtifacts(artifacts []*a2a.Artifact) {
 	for _, a := range artifacts {
 		if a != nil {
-			mgr.artifactRoles[a.ID] = effectiveRole(a.Role)
+			mgr.artifacts[a.ID] = trackedArtifact{role: effectiveRole(a.Role), startGeneration: a.StartGeneration}
 		}
 	}
 }
@@ -474,9 +476,9 @@ type preparedUpdate struct {
 	req     *taskstore.UpdateRequest
 }
 
-func (mgr *Manager) prepareUpdate(ctx context.Context, prevTask *a2a.Task, prevVersion taskstore.TaskVersion, event a2a.Event, artifactRole a2a.Role) (*preparedUpdate, error) {
+func (mgr *Manager) prepareUpdate(ctx context.Context, prevTask *a2a.Task, prevVersion taskstore.TaskVersion, event a2a.Event, artifactRole a2a.Role, artifacts map[a2a.ArtifactID]trackedArtifact) (*preparedUpdate, error) {
 	gen := prevTask.Generation + 1
-	event, updatedAt := recordMutation(event, gen, prevTask, artifactRole)
+	event, updatedAt := recordMutation(event, gen, prevTask, artifactRole, artifacts)
 	update := event
 	var downgradedMsg *a2a.TaskMessageUpdateEvent
 	if v, ok := event.(*a2a.TaskMessageUpdateEvent); ok && LegacyMessageUpdate(ctx) {
@@ -522,7 +524,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
 	}
 
-	prepared, err := mgr.prepareUpdate(ctx, mgr.tracked, mgr.version, event, artifactRole)
+	prepared, err := mgr.prepareUpdate(ctx, mgr.tracked, mgr.version, event, artifactRole, mgr.artifacts)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, err
 	}
@@ -536,13 +538,11 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a
 	switch v := prepared.emitted.(type) {
 	case *a2a.Task:
 		state = v.Status.State
-		mgr.seedArtifactRoles(v.Artifacts)
+		mgr.seedArtifacts(v.Artifacts)
 	case *a2a.TaskStatusUpdateEvent:
 		state = v.Status.State
 	case *a2a.TaskArtifactUpdateEvent:
-		if v.Artifact != nil {
-			mgr.artifactRoles[v.Artifact.ID] = effectiveRole(v.Artifact.Role)
-		}
+		trackArtifact(mgr.artifacts, v)
 	}
 	mgr.track(prepared.req.Task, version, state)
 
