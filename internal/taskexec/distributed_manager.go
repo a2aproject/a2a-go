@@ -120,7 +120,7 @@ func (m *distributedManager) Execute(ctx context.Context, req *a2a.SendMessageRe
 	return sub, nil
 }
 
-func (m *distributedManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest) (LiveSubscription, error) {
+func (m *distributedManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest, deliverInput bool) (LiveSubscription, error) {
 	if req == nil || (req.Request == nil) == (req.Subscribe == nil) {
 		return nil, fmt.Errorf("stream request must have exactly one of request and subscribe: %w", a2a.ErrInvalidParams)
 	}
@@ -145,7 +145,7 @@ func (m *distributedManager) SubscribeLive(ctx context.Context, req *a2a.StreamR
 	}
 
 	sendReq := req.Request
-	if m.workHandler.liveInput && RequestTaskID(sendReq) != "" {
+	if deliverInput && m.workHandler.liveInput && RequestTaskID(sendReq) != "" {
 		return m.subscribeLiveWithInput(ctx, sendReq)
 	}
 

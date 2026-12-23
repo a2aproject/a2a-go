@@ -390,7 +390,7 @@ func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2
 	ctx, cancel := context.WithTimeout(ctx, h.longPollTimeout)
 	defer cancel()
 
-	sub, err := h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: taskID}})
+	sub, err := h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: taskID}}, false)
 	if err != nil {
 		log.Debug(ctx, "long-poll subscribe failed", "error", err)
 		return
@@ -545,7 +545,7 @@ func (h *defaultRequestHandler) subscribeLive(ctx context.Context, req *a2a.Subs
 	if state := storedTask.Task.Status.State; state.Terminal() {
 		return nil, fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
 	}
-	return h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Subscribe: req})
+	return h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Subscribe: req}, false)
 }
 
 // SendLiveMessage implements RequestHandler.
@@ -695,7 +695,7 @@ func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.
 		return nil, err
 	}
 	if live {
-		return h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Request: req})
+		return h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Request: req}, false)
 	}
 	return h.execManager.Execute(ctx, req)
 }

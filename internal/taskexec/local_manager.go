@@ -169,7 +169,7 @@ func (m *localManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTask
 	return subscription, nil
 }
 
-func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest) (LiveSubscription, error) {
+func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest, deliverInput bool) (LiveSubscription, error) {
 	if req == nil || (req.Request == nil) == (req.Subscribe == nil) {
 		return nil, fmt.Errorf("stream request must have exactly one of request and subscribe: %w", a2a.ErrInvalidParams)
 	}
@@ -196,7 +196,7 @@ func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest
 			lastSeenGen:     req.Subscribe.LastSeenGeneration,
 		}, nil
 	}
-	if m.liveInput && RequestTaskID(req.Request) != "" {
+	if deliverInput && m.liveInput && RequestTaskID(req.Request) != "" {
 		return m.subscribeLiveWithInput(ctx, req.Request)
 	}
 

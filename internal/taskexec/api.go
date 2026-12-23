@@ -40,7 +40,8 @@ type Manager interface {
 	// Cancel requests a task cancelation.
 	Cancel(ctx context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error)
 	// SubscribeLive opens a task-lived subscription across executions until a terminal state or ctx is done.
-	SubscribeLive(ctx context.Context, req *a2a.StreamRequest) (LiveSubscription, error)
+	// With deliverInput, a request to a task with a running execution is delivered to it if live input is enabled.
+	SubscribeLive(ctx context.Context, req *a2a.StreamRequest, deliverInput bool) (LiveSubscription, error)
 }
 
 // LiveSubscription represents a task-lived subscription bound to a single task across executions.

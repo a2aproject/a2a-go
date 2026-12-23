@@ -146,7 +146,7 @@ func testSubmitLiveInput(t *testing.T, cluster bool) {
 			}
 			<-created
 
-			liveSub, err := manager.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID))
+			liveSub, err := manager.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID), true)
 			if err != nil {
 				t.Fatalf("manager.SubscribeLive() error = %v, want nil", err)
 			}
@@ -233,7 +233,7 @@ func TestManager_SubmitLiveInputKeepsFollowUpsWaiting(t *testing.T) {
 		t.Fatalf("manager.Execute() error = %v, want nil", err)
 	}
 	<-execution.interimDone
-	liveSub, err := manager.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID))
+	liveSub, err := manager.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID), true)
 	if err != nil {
 		t.Fatalf("manager.SubscribeLive() error = %v, want nil", err)
 	}
