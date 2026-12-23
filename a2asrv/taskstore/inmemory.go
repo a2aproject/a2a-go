@@ -53,7 +53,10 @@ type InMemory struct {
 	config InMemoryStoreConfig
 }
 
-var _ Store = (*InMemory)(nil)
+var (
+	_ Store        = (*InMemory)(nil)
+	_ BatchUpdater = (*InMemory)(nil)
+)
 
 // NewInMemory creates an empty [InMemory] store.
 func NewInMemory(config *InMemoryStoreConfig) *InMemory {
@@ -112,44 +115,65 @@ func (s *InMemory) Create(ctx context.Context, task *a2a.Task) (TaskVersion, err
 
 // Update implements [Store] interface.
 func (s *InMemory) Update(ctx context.Context, req *UpdateRequest) (TaskVersion, error) {
-	if err := validateTask(req.Task); err != nil {
+	versions, err := s.UpdateBatch(ctx, []*UpdateRequest{req})
+	if err != nil {
 		return TaskVersionMissing, err
+	}
+	return versions[0], nil
+}
+
+// UpdateBatch implements [BatchUpdater].
+func (s *InMemory) UpdateBatch(ctx context.Context, updates []*UpdateRequest) ([]TaskVersion, error) {
+	if len(updates) == 0 {
+		return nil, nil
+	}
+	var taskID a2a.TaskID
+	for i, req := range updates {
+		if req == nil || req.Task == nil {
+			return nil, fmt.Errorf("update task is required: %w", a2a.ErrInvalidParams)
+		}
+		if i == 0 {
+			taskID = req.Task.ID
+		} else if req.Task.ID != taskID {
+			return nil, fmt.Errorf("batch updates must target the same task ID: %w", a2a.ErrInvalidParams)
+		}
+		if err := validateTask(req.Task); err != nil {
+			return nil, err
+		}
 	}
 
 	userName, err := s.config.Authenticator(ctx)
 	if err != nil {
-		return TaskVersionMissing, fmt.Errorf("taskstore auth failed: %w", err)
+		return nil, fmt.Errorf("taskstore auth failed: %w", err)
 	}
 
-	taskCopy, err := utils.DeepCopy(req.Task)
+	taskCopy, err := utils.DeepCopy(updates[len(updates)-1].Task)
 	if err != nil {
-		return TaskVersionMissing, err
+		return nil, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	stored := s.tasks[req.Task.ID]
-	if stored == nil {
-		return TaskVersionMissing, a2a.ErrTaskNotFound
+	stored := s.tasks[taskID]
+	if stored == nil || stored.user != userName {
+		return nil, a2a.ErrTaskNotFound
+	}
+	if prev := updates[0].PrevVersion; prev != TaskVersionMissing && stored.version != prev {
+		return nil, ErrConcurrentModification
 	}
 
-	if stored.user != userName {
-		return TaskVersionMissing, a2a.ErrTaskNotFound
+	versions := make([]TaskVersion, len(updates))
+	for i := range updates {
+		versions[i] = stored.version + TaskVersion(i+1)
 	}
-
-	if req.PrevVersion != TaskVersionMissing && stored.version != req.PrevVersion {
-		return TaskVersionMissing, ErrConcurrentModification
-	}
-
-	version := stored.version + 1
-	s.tasks[req.Task.ID] = &storedTask{
+	s.tasks[taskID] = &storedTask{
 		task:        taskCopy,
-		version:     version,
+		version:     versions[len(versions)-1],
 		user:        stored.user,
 		lastUpdated: s.config.TimeProvider(),
 	}
-	return version, nil
+	return versions, nil
 }
 
 // Get implements [Store] interface.

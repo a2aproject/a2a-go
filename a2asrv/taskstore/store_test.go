@@ -703,3 +703,69 @@ func TestInMemoryTaskStore_CrossTenantIsolation(t *testing.T) {
 		t.Fatalf("alice task ID mismatch")
 	}
 }
+
+func TestInMemoryTaskStore_UpdateBatch(t *testing.T) {
+	t.Parallel()
+	tid := a2a.NewTaskID()
+	tests := []struct {
+		name     string
+		updates  func(v1 TaskVersion) []*UpdateRequest
+		wantErr  bool
+		wantIs   error
+		wantVers []TaskVersion
+		wantGen  a2a.TaskGeneration
+	}{
+		{
+			name: "atomic success",
+			updates: func(v1 TaskVersion) []*UpdateRequest {
+				return []*UpdateRequest{{Task: &a2a.Task{ID: tid, Generation: 2}, PrevVersion: v1}, {Task: &a2a.Task{ID: tid, Generation: 3}}}
+			},
+			wantVers: []TaskVersion{2, 3},
+			wantGen:  3,
+		},
+		{
+			name: "occ mismatch",
+			updates: func(v1 TaskVersion) []*UpdateRequest {
+				return []*UpdateRequest{{Task: &a2a.Task{ID: tid, Generation: 2}, PrevVersion: v1 + 99}, {Task: &a2a.Task{ID: tid, Generation: 3}}}
+			},
+			wantErr: true, wantIs: ErrConcurrentModification, wantGen: 1,
+		},
+		{
+			name: "invalid second update",
+			updates: func(v1 TaskVersion) []*UpdateRequest {
+				return []*UpdateRequest{{Task: &a2a.Task{ID: tid, Generation: 2}, PrevVersion: v1}, {Task: &a2a.Task{ID: tid, Generation: 3, Metadata: map[string]any{"bad": uint(1)}}}}
+			},
+			wantErr: true, wantGen: 1,
+		},
+		{
+			name: "mismatched task IDs",
+			updates: func(v1 TaskVersion) []*UpdateRequest {
+				return []*UpdateRequest{{Task: &a2a.Task{ID: tid, Generation: 2}, PrevVersion: v1}, {Task: &a2a.Task{ID: a2a.NewTaskID(), Generation: 3}}}
+			},
+			wantErr: true, wantIs: a2a.ErrInvalidParams, wantGen: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := NewInMemory(nil)
+			v1 := mustCreateVersioned(t, store, &a2a.Task{ID: tid, Generation: 1})
+
+			vers, err := store.UpdateBatch(t.Context(), tc.updates(v1))
+			if (err != nil) != tc.wantErr || (tc.wantIs != nil && !errors.Is(err, tc.wantIs)) {
+				t.Fatalf("InMemory.UpdateBatch() error = %v, wantErr=%v wantIs=%v", err, tc.wantErr, tc.wantIs)
+			}
+			if diff := cmp.Diff(tc.wantVers, vers); diff != "" {
+				t.Fatalf("InMemory.UpdateBatch() wrong result (-want +got) diff = %s", diff)
+			}
+			got, err := store.Get(t.Context(), tid)
+			if err != nil {
+				t.Fatalf("InMemory.Get() error = %v, want nil", err)
+			}
+			if got.Task.Generation != tc.wantGen {
+				t.Fatalf("InMemory.Get() generation = %d, want %d", got.Task.Generation, tc.wantGen)
+			}
+		})
+	}
+}

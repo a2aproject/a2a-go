@@ -206,6 +206,8 @@ type UserArtifactsConfig struct {
 // [ExecutorContext.ArtifactUpdates] and [ExecutorContext.StoredTask] (including requests where
 // [ExecutorContext.Message] is nil). Without this option, requests containing
 // [a2a.SendMessageRequest.ArtifactUpdates] are rejected with [a2a.ErrUnsupportedOperation].
+// Custom [taskstore.Store] implementations should also implement [taskstore.BatchUpdater] so
+// requests carrying multiple mutations are persisted atomically.
 func WithUserArtifacts(config *UserArtifactsConfig) RequestHandlerOption {
 	return func(ih *InterceptedHandler, h *defaultRequestHandler) {
 		if config == nil {
@@ -298,6 +300,11 @@ func NewHandler(executor AgentExecutor, options ...RequestHandlerOption) Request
 	var userArtifacts UserArtifactsConfig
 	if h.userArtifacts != nil {
 		userArtifacts = *h.userArtifacts
+		if h.taskStore != nil {
+			if _, ok := h.taskStore.(taskstore.BatchUpdater); !ok {
+				ih.Logger.Warn("task store does not implement taskstore.BatchUpdater; multi-mutation user artifact requests will not be atomic")
+			}
+		}
 	}
 	agent, cleaners := wrapExecutor(h.agentExecutor, ih.plugins)
 	execFactory := &factory{

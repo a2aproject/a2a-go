@@ -23,12 +23,48 @@ import (
 
 func (p *serverPlugin) WrapTaskStore(next taskstore.Store) taskstore.Store {
 	if p.hooks.BeforeTaskWrite != nil || p.hooks.AfterTaskWrite != nil {
-		next = &hookStore{Store: next, hooks: p.hooks}
+		h := &hookStore{Store: next, hooks: p.hooks}
+		if bu, ok := next.(taskstore.BatchUpdater); ok {
+			next = &batchHookStore{hookStore: h, batch: bu}
+		} else {
+			next = h
+		}
 	}
 	if p.hooks.WrapTaskStore != nil {
 		next = p.hooks.WrapTaskStore(next)
 	}
 	return next
+}
+
+type batchHookStore struct {
+	*hookStore
+	batch taskstore.BatchUpdater
+}
+
+func (s *batchHookStore) UpdateBatch(ctx context.Context, updates []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+	if len(updates) == 0 {
+		return s.batch.UpdateBatch(ctx, updates)
+	}
+	writes := make([]TaskWrite, len(updates))
+	ctxs := make([]context.Context, len(updates))
+	hookCtx := ctx
+	for i, req := range updates {
+		writes[i] = TaskWrite{Task: req.Task, Event: req.Event, PrevTask: req.PrevTask}
+		var err error
+		hookCtx, err = s.before(hookCtx, writes[i])
+		if err != nil {
+			for j := i - 1; j >= 0; j-- {
+				s.after(ctxs[j], writes[j], err)
+			}
+			return nil, err
+		}
+		ctxs[i] = hookCtx
+	}
+	versions, err := s.batch.UpdateBatch(hookCtx, updates)
+	for i := len(updates) - 1; i >= 0; i-- {
+		s.after(ctxs[i], writes[i], err)
+	}
+	return versions, err
 }
 
 type hookStore struct {

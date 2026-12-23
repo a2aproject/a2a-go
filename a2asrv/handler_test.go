@@ -15,10 +15,12 @@
 package a2asrv
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -3356,6 +3358,31 @@ func (s *eventSourcedTaskStore) Update(ctx context.Context, req *taskstore.Updat
 	return s.InMemory.Update(ctx, &taskstore.UpdateRequest{Task: task, Event: req.Event, PrevVersion: req.PrevVersion})
 }
 
+func (s *eventSourcedTaskStore) UpdateBatch(ctx context.Context, updates []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+	if len(updates) == 0 {
+		return nil, nil
+	}
+	stored, err := s.InMemory.Get(ctx, updates[0].Task.ID)
+	if err != nil {
+		return nil, err
+	}
+	cur := stored.Task
+	applied := make([]*taskstore.UpdateRequest, len(updates))
+	for i, req := range updates {
+		artifacts, err := utils.DeepCopy(&req.Task.Artifacts)
+		if err != nil {
+			return nil, err
+		}
+		s.updateArtifacts = append(s.updateArtifacts, *artifacts)
+		cur, err = a2aevent.ApplyUpdate(cur, req.Event)
+		if err != nil {
+			return nil, err
+		}
+		applied[i] = &taskstore.UpdateRequest{Task: cur, Event: req.Event, PrevVersion: req.PrevVersion}
+	}
+	return s.InMemory.UpdateBatch(ctx, applied)
+}
+
 type interceptExecCtxFn func(context.Context, *ExecutorContext) (context.Context, error)
 
 func (fn interceptExecCtxFn) Intercept(ctx context.Context, execCtx *ExecutorContext) (context.Context, error) {
@@ -4576,6 +4603,29 @@ func TestCheckFollowUp_RetryArtifactDeduplication(t *testing.T) {
 			}
 			if len(appendArts) != tc.wantLeft {
 				t.Fatalf("checkFollowUp() len(appendArts) = %d, want %d", len(appendArts), tc.wantLeft)
+			}
+		})
+	}
+}
+
+func TestNewHandler_UserArtifactsBatchUpdaterWarning(t *testing.T) {
+	t.Parallel()
+	plain := struct{ taskstore.Store }{testutil.NewTestTaskStore()}
+	for _, tc := range []struct {
+		name     string
+		opts     []RequestHandlerOption
+		wantWarn bool
+	}{
+		{"plain store with user artifacts", []RequestHandlerOption{WithTaskStore(plain), WithUserArtifacts(nil)}, true},
+		{"batch store with user artifacts", []RequestHandlerOption{WithTaskStore(testutil.NewTestTaskStore()), WithUserArtifacts(nil)}, false},
+		{"plain store without user artifacts", []RequestHandlerOption{WithTaskStore(plain)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			NewHandler(&mockAgentExecutor{}, append(tc.opts, WithLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))))...)
+			if got := strings.Contains(buf.String(), "BatchUpdater"); got != tc.wantWarn {
+				t.Fatalf("NewHandler() warning = %v (%q), want %v", got, buf.String(), tc.wantWarn)
 			}
 		})
 	}

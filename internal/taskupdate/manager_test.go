@@ -1615,3 +1615,80 @@ func TestValidateClientArtifacts(t *testing.T) {
 		})
 	}
 }
+
+func TestManager_AppendClientInput(t *testing.T) {
+	t.Parallel()
+	fullMat := func() taskstore.UpdateMaterializer {
+		return taskstore.NewFullUpdateMaterializer(a2aevent.ApplyShallowUpdate)
+	}
+
+	tests := []struct {
+		name         string
+		materializer func() taskstore.UpdateMaterializer
+		plainStore   bool
+		batchErr     error
+		wantBatch    bool
+	}{
+		{name: "full materializer batch", materializer: fullMat, wantBatch: true},
+		{name: "noop materializer batch", materializer: taskstore.NewNoOpUpdateMaterializer, wantBatch: true},
+		{name: "batch error keeps manager unchanged", materializer: fullMat, batchErr: taskstore.ErrConcurrentModification, wantBatch: true},
+		{name: "non-BatchUpdater falls back to Update", materializer: fullMat, plainStore: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			task := newSubmittedTask()
+			task.Generation = 1
+			inner := testutil.NewTestTaskStore().WithTasks(t, task)
+			var batchReqs []*taskstore.UpdateRequest
+			var updateCalls int
+			inner.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+				updateCalls++
+				return inner.InMemory.Update(ctx, req)
+			}
+			inner.UpdateBatchFunc = func(ctx context.Context, updates []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+				batchReqs = updates
+				if tc.batchErr != nil {
+					return nil, tc.batchErr
+				}
+				return inner.InMemory.UpdateBatch(ctx, updates)
+			}
+
+			var store taskstore.Store = inner
+			if tc.plainStore {
+				store = struct{ taskstore.Store }{inner}
+			}
+			m, err := NewManager(store, task.TaskInfo(), inner.MustGet(t, task.ID), nil, tc.materializer())
+			if err != nil {
+				t.Fatalf("NewManager() error = %v, want nil", err)
+			}
+			msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("hi"))
+			art := &a2a.TaskArtifactUpdateEvent{Artifact: &a2a.Artifact{ID: "a1", Parts: makeTextParts("chunk")}}
+			recorded, err := m.AppendClientInput(t.Context(), msg, []*a2a.TaskArtifactUpdateEvent{art})
+			if !errors.Is(err, tc.batchErr) {
+				t.Fatalf("Manager.AppendClientInput() error = %v, want %v", err, tc.batchErr)
+			}
+			if tc.batchErr != nil {
+				snap, ok := m.InMemorySnapshot()
+				if !ok || snap.Task.Generation != 1 || len(snap.Task.Artifacts) != 0 {
+					t.Fatalf("InMemorySnapshot() = (%+v, %v), want gen=1 and 0 artifacts", snap, ok)
+				}
+				if _, _, err := m.AppendArtifactUpdate(t.Context(), &a2a.TaskArtifactUpdateEvent{Append: true, Artifact: &a2a.Artifact{ID: "a1", Parts: makeTextParts("more")}}); !errors.Is(err, a2a.ErrInvalidParams) {
+					t.Fatalf("Manager.AppendArtifactUpdate(append=true) error = %v, want %v", err, a2a.ErrInvalidParams)
+				}
+				return
+			}
+			if len(recorded) != 2 || recorded[0].Version >= recorded[1].Version {
+				t.Fatalf("recorded = %+v, want 2 updates with increasing versions", recorded)
+			}
+			if tc.wantBatch {
+				if len(batchReqs) != 2 || batchReqs[0].PrevVersion == taskstore.TaskVersionMissing || batchReqs[1].PrevVersion != taskstore.TaskVersionMissing || batchReqs[1].PrevTask != batchReqs[0].Task {
+					t.Fatalf("unexpected batchReqs = %+v", batchReqs)
+				}
+			} else if updateCalls != 2 {
+				t.Fatalf("updateCalls = %d, want 2", updateCalls)
+			}
+		})
+	}
+}

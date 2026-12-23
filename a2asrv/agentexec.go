@@ -189,7 +189,8 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 		execCtx.ctx.Inputs = executionInputs{inbox}
 	}
 
-	if err := savePushConfig(ctx, f.pushConfigStore, f.pushDelivery, tid, params); err != nil {
+	rollbackPush, err := savePushConfig(ctx, f.pushConfigStore, f.pushDelivery, tid, params, execCtx.appendMessage || len(execCtx.appendArtifacts) > 0)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -199,12 +200,14 @@ func (f *factory) CreateExecutor(ctx context.Context, tid a2a.TaskID, params *a2
 	}
 	updateManager, err := taskupdate.NewManager(f.taskStore, execCtx.ctx.TaskInfo(), execCtx.task, execCtx.ctx.Message, f.materializer, mgrOpts...)
 	if err != nil {
+		rollbackPush(ctx)
 		return nil, nil, nil, fmt.Errorf("taskupdate manager: %w", err)
 	}
 	var prelude []preludeEvent
 	if execCtx.appendMessage || len(execCtx.appendArtifacts) > 0 {
 		prelude, err = f.applyFollowUp(ctx, tid, params, execCtx, updateManager)
 		if err != nil {
+			rollbackPush(ctx)
 			return nil, nil, nil, err
 		}
 	}
@@ -240,32 +243,32 @@ func (f *factory) applyFollowUp(ctx context.Context, tid a2a.TaskID, params *a2a
 		return err
 	}
 
+	var msg *a2a.Message
 	if execCtx.appendMessage {
-		appended, appendedVersion, err := updateManager.AppendMessage(ctx, execCtx.ctx.Message)
-		if err != nil {
-			return nil, fmt.Errorf("history update: %w", checkConditionalOCC(err))
+		msg = execCtx.ctx.Message
+	}
+	recorded, err := updateManager.AppendClientInput(ctx, msg, execCtx.appendArtifacts)
+	if err != nil {
+		if len(recorded) == 0 {
+			err = checkConditionalOCC(err)
 		}
-		appliedEvents = append(appliedEvents, appended)
-		if !taskupdate.LegacyMessageUpdate(ctx) {
-			prelude = append(prelude, preludeEvent{event: appended, version: appendedVersion})
-		}
+		return nil, fmt.Errorf("follow-up update: %w", err)
 	}
 
-	for i, u := range execCtx.appendArtifacts {
-		emitted, version, err := updateManager.AppendArtifactUpdate(ctx, u)
-		if err != nil {
-			if i == 0 && !execCtx.appendMessage {
-				err = checkConditionalOCC(err)
+	for _, r := range recorded {
+		appliedEvents = append(appliedEvents, r.Event)
+		switch ev := r.Event.(type) {
+		case *a2a.TaskMessageUpdateEvent:
+			if !taskupdate.LegacyMessageUpdate(ctx) {
+				prelude = append(prelude, preludeEvent{event: ev, version: r.Version})
 			}
-			return nil, fmt.Errorf("artifact update: %w", err)
+		case *a2a.TaskArtifactUpdateEvent:
+			recordedArtifacts = append(recordedArtifacts, ev)
+			prelude = append(prelude, preludeEvent{event: ev, version: r.Version})
 		}
-		appliedEvents = append(appliedEvents, emitted)
-		recordedArtifacts = append(recordedArtifacts, emitted)
-		prelude = append(prelude, preludeEvent{event: emitted, version: version})
 	}
 
 	// The agent gets a copy, so that it can't modify the state tracked by the manager.
-	var err error
 	if snapshot, ok := updateManager.InMemorySnapshot(); ok {
 		execCtx.ctx.StoredTask, err = utils.DeepCopy(snapshot.Task)
 	} else {
@@ -306,17 +309,49 @@ func copyArtifactUpdates(events []*a2a.TaskArtifactUpdateEvent) ([]*a2a.TaskArti
 	return copied, nil
 }
 
-func savePushConfig(ctx context.Context, store push.ConfigStore, delivery push.DeliveryHandler, tid a2a.TaskID, params *a2a.SendMessageRequest) error {
+func savePushConfig(ctx context.Context, store push.ConfigStore, delivery push.DeliveryHandler, tid a2a.TaskID, params *a2a.SendMessageRequest, withRollback bool) (func(context.Context), error) {
+	noop := func(context.Context) {}
 	if params.Config == nil || params.Config.PushConfig == nil {
-		return nil
+		return noop, nil
 	}
 	if store == nil || delivery == nil {
-		return fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
+		return noop, fmt.Errorf("bug: message with push config received bug push is not configured: %w", a2a.ErrPushNotificationNotSupported)
 	}
-	if _, err := store.Save(ctx, tid, withCallerProtocolVersion(ctx, params.Config.PushConfig)); err != nil {
-		return fmt.Errorf("failed to save push config for task %s: %w", tid, err)
+	cfg := withCallerProtocolVersion(ctx, params.Config.PushConfig)
+	var prev *a2a.PushConfig
+	wasNew := cfg.ID == ""
+	if withRollback && !wasNew {
+		existing, err := store.Get(ctx, tid, cfg.ID)
+		switch {
+		case err == nil && existing != nil:
+			prev = existing
+		case err == nil || errors.Is(err, push.ErrPushConfigNotFound) || errors.Is(err, a2a.ErrTaskNotFound):
+			wasNew = true
+		default:
+			log.Warn(ctx, "failed to load existing push config before save", "task_id", tid, "config_id", cfg.ID, "error", err)
+		}
 	}
-	return nil
+	saved, err := store.Save(ctx, tid, cfg)
+	if err != nil {
+		return noop, fmt.Errorf("failed to save push config for task %s: %w", tid, err)
+	}
+	if !withRollback {
+		return noop, nil
+	}
+	return func(rbCtx context.Context) {
+		rbCtx = context.WithoutCancel(rbCtx)
+		if prev != nil {
+			if _, rbErr := store.Save(rbCtx, tid, prev); rbErr != nil {
+				log.Warn(rbCtx, "failed to restore push config after task update failure", "task_id", tid, "config_id", prev.ID, "error", rbErr)
+			}
+			return
+		}
+		if wasNew && saved != nil && saved.ID != "" {
+			if rbErr := store.Delete(rbCtx, tid, saved.ID); rbErr != nil {
+				log.Warn(rbCtx, "failed to delete push config after task update failure", "task_id", tid, "config_id", saved.ID, "error", rbErr)
+			}
+		}
+	}, nil
 }
 
 type executionContext struct {
@@ -803,7 +838,8 @@ func (p *processor) recordInput(in *taskexec.Input) (*recordedInput, error) {
 	if err := taskupdate.ValidateClientArtifacts(task, appendArtifacts, p.userArtifacts.DisallowCollaboration); err != nil {
 		return nil, err
 	}
-	if err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request); err != nil {
+	rollbackPush, err := savePushConfig(in.Ctx, p.pushConfigStore, p.pushDelivery, task.ID, in.Request, true)
+	if err != nil {
 		return nil, err
 	}
 
@@ -821,29 +857,33 @@ func (p *processor) recordInput(in *taskexec.Input) (*recordedInput, error) {
 		return err
 	}
 
+	var msg *a2a.Message
+	if appendMessage {
+		msg = in.Request.Message
+	}
+	recorded, err := p.updateManager.AppendClientInput(in.Ctx, msg, appendArtifacts)
+
 	var broadcast []*eventqueue.Message
 	var recordedArtifacts []*a2a.TaskArtifactUpdateEvent
 	var lastGen a2a.TaskGeneration
-
-	if appendMessage {
-		recorded, version, err := p.updateManager.AppendMessage(in.Ctx, in.Request.Message)
-		if err != nil {
-			return nil, handleOCC(err)
-		}
-		lastGen = eventGeneration(recorded)
-		if !taskupdate.LegacyMessageUpdate(in.Ctx) {
-			broadcast = append(broadcast, &eventqueue.Message{Event: recorded, TaskVersion: version})
+	for _, r := range recorded {
+		lastGen = eventGeneration(r.Event)
+		switch ev := r.Event.(type) {
+		case *a2a.TaskMessageUpdateEvent:
+			if !taskupdate.LegacyMessageUpdate(in.Ctx) {
+				broadcast = append(broadcast, &eventqueue.Message{Event: ev, TaskVersion: r.Version})
+			}
+		case *a2a.TaskArtifactUpdateEvent:
+			recordedArtifacts = append(recordedArtifacts, ev)
+			broadcast = append(broadcast, &eventqueue.Message{Event: ev, TaskVersion: r.Version})
 		}
 	}
-
-	for _, u := range appendArtifacts {
-		emitted, version, err := p.updateManager.AppendArtifactUpdate(in.Ctx, u)
-		if err != nil {
-			return &recordedInput{events: broadcast}, handleOCC(err)
+	if err != nil {
+		rollbackPush(in.Ctx)
+		if len(broadcast) == 0 {
+			return nil, handleOCC(err)
 		}
-		lastGen = eventGeneration(emitted)
-		recordedArtifacts = append(recordedArtifacts, emitted)
-		broadcast = append(broadcast, &eventqueue.Message{Event: emitted, TaskVersion: version})
+		return &recordedInput{events: broadcast}, handleOCC(err)
 	}
 
 	var inputArtifacts []*a2a.TaskArtifactUpdateEvent

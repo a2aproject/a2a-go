@@ -230,6 +230,81 @@ func TestServer_TaskStoreHooksForwardGetView(t *testing.T) {
 	}
 }
 
+func TestServer_TaskStoreHooksForwardUpdateBatch(t *testing.T) {
+	t.Parallel()
+
+	rejectErr, storeErr := errors.New("rejected"), errors.New("store failed")
+	tests := []struct {
+		name       string
+		rejectOn   int
+		storeErr   error
+		wantErr    error
+		wantCalled bool
+	}{
+		{name: "success", wantCalled: true},
+		{name: "BeforeTaskWrite rejects second write", rejectOn: 2, wantErr: rejectErr},
+		{name: "store error", storeErr: storeErr, wantErr: storeErr, wantCalled: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var batchCalled bool
+			store := testutil.NewTestTaskStore()
+			store.UpdateBatchFunc = func(context.Context, []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+				batchCalled = true
+				if tc.storeErr != nil {
+					return nil, tc.storeErr
+				}
+				return []taskstore.TaskVersion{2, 3}, nil
+			}
+			var beforeCalls int
+			var afterOrder []a2a.TaskID
+			plugin := Server("batch", ServerHooks{
+				BeforeTaskWrite: func(ctx context.Context, _ TaskWrite) (context.Context, error) {
+					beforeCalls++
+					if beforeCalls == tc.rejectOn {
+						return ctx, rejectErr
+					}
+					return ctx, nil
+				},
+				AfterTaskWrite: func(_ context.Context, w TaskWrite, err error) {
+					if !errors.Is(err, tc.wantErr) {
+						t.Errorf("AfterTaskWrite() err = %v, want %v", err, tc.wantErr)
+					}
+					afterOrder = append(afterOrder, w.Task.ID)
+				},
+			})
+
+			bu := plugin.WrapTaskStore(store).(taskstore.BatchUpdater)
+			versions, err := bu.UpdateBatch(t.Context(), []*taskstore.UpdateRequest{{Task: newTask("t1")}, {Task: newTask("t2")}})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("UpdateBatch() error = %v, want %v", err, tc.wantErr)
+			}
+			if batchCalled != tc.wantCalled {
+				t.Fatalf("batchCalled = %v, want %v", batchCalled, tc.wantCalled)
+			}
+			if diff := cmp.Diff([]a2a.TaskID{"t2", "t1"}, afterOrder); diff != "" {
+				t.Fatalf("AfterTaskWrite() wrong order (-want +got) diff = %s", diff)
+			}
+			if tc.wantErr == nil {
+				if diff := cmp.Diff([]taskstore.TaskVersion{2, 3}, versions); diff != "" {
+					t.Fatalf("UpdateBatch() wrong result (-want +got) diff = %s", diff)
+				}
+			}
+		})
+	}
+
+	t.Run("non-BatchUpdater store does not expose BatchUpdater", func(t *testing.T) {
+		t.Parallel()
+		plain := struct{ taskstore.Store }{Store: testutil.NewTestTaskStore()}
+		plugin := Server("plain", ServerHooks{AfterTaskWrite: func(context.Context, TaskWrite, error) {}})
+		if _, ok := plugin.WrapTaskStore(plain).(taskstore.BatchUpdater); ok {
+			t.Fatal("wrapped non-BatchUpdater store implements taskstore.BatchUpdater, want false")
+		}
+	})
+}
+
 type loggingStore struct {
 	taskstore.Store
 	name  string
