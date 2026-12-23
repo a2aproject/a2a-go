@@ -465,7 +465,9 @@ func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageR
 		return reader, nil, execution, nil
 	}
 
-	executor, processor, localCleaner, err := m.factory.CreateExecutor(ctx, tid, req, execution.inbox)
+	// CreateExecutor stores the request, so the caller leaving must not stop the execution from starting.
+	setupCtx := context.WithoutCancel(ctx)
+	executor, processor, localCleaner, err := m.factory.CreateExecutor(setupCtx, tid, req, execution.inbox)
 	if err != nil {
 		failedErr = fmt.Errorf("executor setup failed: %w", err)
 		return nil, nil, nil, failedErr
@@ -474,7 +476,7 @@ func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageR
 
 	var initialSnapshot *taskstore.StoredTask
 	if liveSub && !isNewTask {
-		if initialSnapshot, err = m.store.Get(ctx, tid); err != nil {
+		if initialSnapshot, err = m.store.Get(setupCtx, tid); err != nil {
 			failedErr = fmt.Errorf("task snapshot loading failed: %w", err)
 			return nil, nil, nil, failedErr
 		}

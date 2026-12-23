@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -560,6 +561,9 @@ func TestRequestHandler_SendMessageStreaming_HistoryLength(t *testing.T) {
 			wantTask := newTaskWithStatus(taskSeed, a2a.TaskStateWorking, "Working...")
 			wantTask.History = tt.wantHistory(taskSeed)
 			want := []a2a.Event{wantTask, finalEvent}
+			if tt.version == "1.1" {
+				want = append([]a2a.Event{&a2a.Task{ID: taskSeed.ID, ContextID: taskSeed.ContextID}}, want...)
+			}
 			ignoreServerFields := cmp.Options{
 				cmpopts.IgnoreFields(a2a.Task{}, "Generation", "UpdatedAt"),
 				cmpopts.IgnoreFields(a2a.TaskStatusUpdateEvent{}, "Generation", "Timestamp"),
@@ -1743,6 +1747,140 @@ func TestRequestHandler_GetTask_LongPoll(t *testing.T) {
 				t.Fatalf("handler.GetTask() = %v, want advanced %t, generation %d and no history", got, wantAdvanced, wantGeneration)
 			}
 		})
+	}
+}
+
+func newInputRequiredHandler(opts ...RequestHandlerOption) RequestHandler {
+	executor := &mockAgentExecutor{ExecuteFunc: func(ctx context.Context, execCtx *ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			if execCtx.StoredTask != nil {
+				yield(newTaskStatusUpdate(execCtx, a2a.TaskStateCompleted, "Done"), nil)
+			} else if yield(newTaskWithStatus(execCtx, a2a.TaskStateWorking, "Working..."), nil) {
+				yield(newTaskStatusUpdate(execCtx, a2a.TaskStateInputRequired, "Need input"), nil)
+			}
+		}
+	}}
+	return NewHandler(executor, opts...)
+}
+
+func TestRequestHandler_GetTask_LongPollInputRequired(t *testing.T) {
+	t.Parallel()
+	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+	handler := newInputRequiredHandler(WithLongPollTimeout(time.Minute))
+	res, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Work"))})
+	if err != nil {
+		t.Fatalf("handler.SendMessage() error = %v", err)
+	}
+	task := res.(*a2a.Task)
+	followUp := make(chan error, 1)
+	time.AfterFunc(50*time.Millisecond, func() {
+		_, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(task, "Input")})
+		followUp <- err
+	})
+
+	got, err := handler.GetTask(ctx, &a2a.GetTaskRequest{ID: task.ID, CurrentGeneration: &task.Generation})
+	if err != nil || got.Generation <= task.Generation {
+		t.Fatalf("handler.GetTask() = (%v, %v), want generation > %d", got, err, task.Generation)
+	}
+	if err := <-followUp; err != nil {
+		t.Fatalf("handler.SendMessage() error = %v", err)
+	}
+}
+
+func TestRequestHandler_StreamStaysOpenOnInputRequired(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		subscribe bool
+		version   string
+		want      []a2a.TaskState
+	}{
+		{name: "send", version: "1.1", want: []a2a.TaskState{a2a.TaskStateWorking, a2a.TaskStateInputRequired, a2a.TaskStateCompleted}},
+		{name: "subscribe", subscribe: true, version: "1.1", want: []a2a.TaskState{a2a.TaskStateInputRequired, a2a.TaskStateCompleted}},
+		{name: "send closes for 1.0 callers", version: "1.0", want: []a2a.TaskState{a2a.TaskStateWorking, a2a.TaskStateInputRequired}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			ctx, _ = NewCallContext(ctx, NewServiceParams(map[string][]string{a2a.SvcParamVersion: {tt.version}}))
+			handler := newInputRequiredHandler()
+			msg := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Work"))}
+			stream := handler.SendStreamingMessage(ctx, msg)
+			if tt.subscribe {
+				res, err := handler.SendMessage(ctx, msg)
+				if err != nil {
+					t.Fatalf("handler.SendMessage() error = %v", err)
+				}
+				stream = handler.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{ID: res.TaskInfo().TaskID})
+			}
+
+			var got []a2a.TaskState
+			var followUp chan error
+			for ev, err := range stream {
+				if err != nil {
+					t.Fatalf("stream error = %v, states %v", err, got)
+				}
+				switch v := ev.(type) {
+				case *a2a.Task:
+					got = append(got, v.Status.State)
+				case *a2a.TaskStatusUpdateEvent:
+					got = append(got, v.Status.State)
+				}
+				if followUp == nil && slices.Contains(got, a2a.TaskStateInputRequired) {
+					followUp = make(chan error, 1)
+					task := &a2a.Task{ID: ev.TaskInfo().TaskID, ContextID: ev.TaskInfo().ContextID}
+					go func() {
+						_, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(task, "Input")})
+						followUp <- err
+					}()
+				}
+			}
+			if followUp != nil {
+				if err := <-followUp; err != nil {
+					t.Fatalf("handler.SendMessage() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Fatalf("stream states wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestRequestHandler_SendStreamingMessage_RunsStoredFollowUpAfterClientLeaves(t *testing.T) {
+	t.Parallel()
+	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
+	store := testutil.NewTestTaskStore()
+	var leaveOnUpdate atomic.Pointer[context.CancelFunc]
+	store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+		if leave := leaveOnUpdate.Load(); leave != nil {
+			defer (*leave)()
+		}
+		return store.InMemory.Update(ctx, req)
+	}
+	store.GetFunc = func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return store.InMemory.Get(ctx, taskID)
+	}
+	handler := newInputRequiredHandler(WithTaskStore(store), WithLongPollTimeout(5*time.Second))
+	res, err := handler.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Work"))})
+	if err != nil {
+		t.Fatalf("handler.SendMessage() error = %v", err)
+	}
+	task := res.(*a2a.Task)
+
+	reqCtx, leave := context.WithCancel(ctx)
+	leaveOnUpdate.Store(&leave)
+	for range handler.SendStreamingMessage(reqCtx, &a2a.SendMessageRequest{Message: newUserMessage(task, "Input")}) {
+	}
+
+	got, err := handler.GetTask(ctx, &a2a.GetTaskRequest{ID: task.ID, CurrentGeneration: new(task.Generation + 1)})
+	if err != nil || got.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("handler.GetTask() = (%v, %v), want %v task", got, err, a2a.TaskStateCompleted)
 	}
 }
 
@@ -3228,25 +3366,6 @@ func TestRequestHandler_SendStreamingMessage_EventGenerations(t *testing.T) {
 			store := testutil.NewTestTaskStore().WithTasks(t, taskSeed)
 			opts := []RequestHandlerOption{WithTaskStore(store)}
 			if clusterMode {
-				// The message is stored after the frontend loads the task snapshot, otherwise its event is skipped
-				// as already included in the snapshot.
-				var gets atomic.Int32
-				snapshotLoaded := make(chan struct{})
-				store.GetFunc = func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
-					res, err := store.InMemory.Get(ctx, taskID)
-					if gets.Add(1) == 3 {
-						close(snapshotLoaded)
-					}
-					return res, err
-				}
-				store.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
-					select {
-					case <-snapshotLoaded:
-						return store.InMemory.Update(ctx, req)
-					case <-time.After(5 * time.Second):
-						return taskstore.TaskVersionMissing, errors.New("task snapshot was not loaded")
-					}
-				}
 				opts = []RequestHandlerOption{WithClusterMode(ClusterConfig{
 					QueueManager: newCleanableQueueManager(t),
 					WorkQueue:    testutil.NewInMemoryWorkQueue(),
@@ -3263,10 +3382,7 @@ func TestRequestHandler_SendStreamingMessage_EventGenerations(t *testing.T) {
 					t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
 				}
 				switch v := event.(type) {
-				case *a2a.TaskMessageUpdateEvent:
-					if v.Message.ID != msg.ID || v.Timestamp == nil {
-						t.Fatalf("handler.SendStreamingMessage() = %v, want the request message with a timestamp", v)
-					}
+				case *a2a.Task:
 					got = append(got, v.Generation)
 				case *a2a.TaskStatusUpdateEvent:
 					got = append(got, v.Generation)
@@ -3309,29 +3425,10 @@ func TestRequestHandler_SendStreamingMessage_RetriedMessageNotAppended(t *testin
 
 			wantEvent := *completed
 			wantEvent.Generation, wantEvent.Timestamp = 1, &a2a.Timestamp{Time: *completed.Status.Timestamp}
-			if diff := cmp.Diff([]a2a.Event{&wantEvent}, events); diff != "" {
+			if diff := cmp.Diff([]a2a.Event{taskSeed, &wantEvent}, events); diff != "" {
 				t.Fatalf("handler.SendStreamingMessage() wrong events (-want +got) diff = %s", diff)
 			}
 		})
-	}
-}
-
-func TestRequestHandler_SendStreamingMessage_LegacyMessageUpdate(t *testing.T) {
-	t.Setenv("A2AGODEBUG", "nomessageupdateevent=1")
-	taskSeed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
-	completed := newFinalTaskStatusUpdate(taskSeed, a2a.TaskStateCompleted, "Done!")
-	handler := NewHandler(newEventReplayAgent([]a2a.Event{completed}, nil), WithTaskStore(testutil.NewTestTaskStore().WithTasks(t, taskSeed)))
-	ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {"1.1"}}))
-
-	events, err := collectEvents(handler.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: newUserMessage(taskSeed, "Work")}))
-	if err != nil {
-		t.Fatalf("handler.SendStreamingMessage() error = %v, want nil", err)
-	}
-
-	wantEvent := *completed
-	wantEvent.Generation, wantEvent.Timestamp = 2, &a2a.Timestamp{Time: *completed.Status.Timestamp}
-	if diff := cmp.Diff([]a2a.Event{&wantEvent}, events); diff != "" {
-		t.Fatalf("handler.SendStreamingMessage() wrong events (-want +got) diff = %s", diff)
 	}
 }
 
@@ -3570,15 +3667,17 @@ func withTestTask(t *testing.T, taskID a2a.TaskID) RequestHandlerOption {
 }
 
 func TestRequestHandler_SubscribeToTask_TerminalTask(t *testing.T) {
-	ctx := t.Context()
 	completed := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(), Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}
 	ts := testutil.NewTestTaskStore().WithTasks(t, completed)
 	handler := NewHandler(&mockAgentExecutor{}, WithTaskStore(ts), withAgentCardEnforcer(t, &a2a.AgentCard{Capabilities: a2a.AgentCapabilities{Streaming: true}}))
 
-	result, err := collectEvents(handler.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{ID: completed.ID}))
+	for _, version := range []string{"0.3", "1.1"} {
+		ctx, _ := NewCallContext(t.Context(), NewServiceParams(map[string][]string{a2a.SvcParamVersion: {version}}))
+		result, err := collectEvents(handler.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{ID: completed.ID}))
 
-	if result != nil || !errors.Is(err, a2a.ErrUnsupportedOperation) {
-		t.Fatalf("SubscribeToTask() = (%v, %v), want error %v", result, err, a2a.ErrUnsupportedOperation)
+		if result != nil || !errors.Is(err, a2a.ErrUnsupportedOperation) {
+			t.Fatalf("SubscribeToTask() version %s = (%v, %v), want error %v", version, result, err, a2a.ErrUnsupportedOperation)
+		}
 	}
 }
 
@@ -4367,7 +4466,7 @@ func TestRequestHandler_UserArtifacts(t *testing.T) {
 				}
 			})
 
-			t.Run("artifact-only follow-up with streaming prelude and ifGenerationMatch", func(t *testing.T) {
+			t.Run("artifact-only streaming follow-up with ifGenerationMatch", func(t *testing.T) {
 				t.Parallel()
 				ctx := newV11Ctx(t)
 				seed := &a2a.Task{
@@ -4424,15 +4523,8 @@ func TestRequestHandler_UserArtifacts(t *testing.T) {
 						t.Fatalf("SendStreamingMessage() error = %v, want nil", err)
 					}
 					events = append(events, ev)
-					switch v := ev.(type) {
-					case *a2a.TaskArtifactUpdateEvent:
-						if v.Generation == 4 {
-							release()
-						}
-					case *a2a.Task:
-						if v.Generation >= 4 {
-							release()
-						}
+					if v, ok := ev.(*a2a.Task); ok && v.Generation >= 4 {
+						release()
 					}
 				}
 				if gotMsg != nil {
@@ -4441,17 +4533,8 @@ func TestRequestHandler_UserArtifacts(t *testing.T) {
 				if len(gotArtifacts) != 2 || gotArtifacts[0].Generation != 3 || gotArtifacts[1].Generation != 4 {
 					t.Fatalf("execCtx.ArtifactUpdates = %+v, want gens 3 and 4", gotArtifacts)
 				}
-				if mode == "local" {
-					if len(events) < 3 {
-						t.Fatalf("len(events) = %d, want >= 3", len(events))
-					}
-					tail := events[len(events)-3:]
-					if ev0, ok := tail[0].(*a2a.TaskArtifactUpdateEvent); !ok || ev0.Generation != 3 || ev0.Artifact.Role != a2a.RoleUser {
-						t.Fatalf("prelude[0] = %#v, want gen 3 ROLE_USER artifact update", tail[0])
-					}
-					if ev1, ok := tail[1].(*a2a.TaskArtifactUpdateEvent); !ok || ev1.Generation != 4 || ev1.Artifact.Role != a2a.RoleUser {
-						t.Fatalf("prelude[1] = %#v, want gen 4 ROLE_USER artifact update", tail[1])
-					}
+				if first, ok := events[0].(*a2a.Task); !ok || first.Generation != 4 || len(first.Artifacts) != 1 || first.Artifacts[0].ID != "u1" || first.Artifacts[0].Role != a2a.RoleUser {
+					t.Fatalf("first event = %#v, want a gen 4 task snapshot with the ROLE_USER artifact u1", events[0])
 				}
 				last := events[len(events)-1]
 				if ev2, ok := last.(*a2a.TaskStatusUpdateEvent); !ok || ev2.Generation != 5 || ev2.Status.State != a2a.TaskStateCompleted {

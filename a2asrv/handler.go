@@ -390,9 +390,9 @@ func (h *defaultRequestHandler) waitForGeneration(ctx context.Context, taskID a2
 	ctx, cancel := context.WithTimeout(ctx, h.longPollTimeout)
 	defer cancel()
 
-	sub, err := h.execManager.Resubscribe(ctx, &a2a.SubscribeToTaskRequest{ID: taskID})
+	sub, err := h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Subscribe: &a2a.SubscribeToTaskRequest{ID: taskID}})
 	if err != nil {
-		log.Debug(ctx, "long-poll resubscribe failed", "error", err)
+		log.Debug(ctx, "long-poll subscribe failed", "error", err)
 		return
 	}
 	for ev, err := range sub.Events(ctx) {
@@ -472,7 +472,7 @@ func (h *defaultRequestHandler) SendMessage(ctx context.Context, req *a2a.SendMe
 // SendStreamingMessage implements RequestHandler.
 func (h *defaultRequestHandler) SendStreamingMessage(ctx context.Context, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		subscription, err := h.handleSendMessage(ctx, req)
+		subscription, err := h.handleSendMessage(ctx, req, callerSupports11(ctx))
 		if err != nil {
 			yield(nil, err)
 			return
@@ -497,26 +497,34 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 			return
 		}
 
-		subReq := req
-		if req.LastSeenGeneration != nil && !callerSupports11(ctx) {
-			cp := *req
-			cp.LastSeenGeneration = nil
-			subReq = &cp
-		}
-
-		subscription, err := h.execManager.Resubscribe(ctx, subReq)
-		if err != nil {
-			storedTask, getErr := h.taskStore.Get(ctx, req.ID)
-			if getErr != nil || storedTask == nil {
-				yield(nil, fmt.Errorf("%w: %w", a2a.ErrTaskNotFound, err))
+		var subscription taskexec.Subscription
+		if callerSupports11(ctx) {
+			var err error
+			if subscription, err = h.subscribeLive(ctx, req); err != nil {
+				yield(nil, err)
 				return
 			}
-			if storedTask.Task.Status.State.Terminal() {
-				yield(nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Task.Status.State, a2a.ErrUnsupportedOperation))
+		} else {
+			subReq := req
+			if req.LastSeenGeneration != nil {
+				cp := *req
+				cp.LastSeenGeneration = nil
+				subReq = &cp
+			}
+			var err error
+			if subscription, err = h.execManager.Resubscribe(ctx, subReq); err != nil {
+				storedTask, getErr := h.taskStore.Get(ctx, req.ID)
+				if getErr != nil || storedTask == nil {
+					yield(nil, fmt.Errorf("%w: %w", a2a.ErrTaskNotFound, err))
+					return
+				}
+				if storedTask.Task.Status.State.Terminal() {
+					yield(nil, fmt.Errorf("task in a terminal state %q: %w", storedTask.Task.Status.State, a2a.ErrUnsupportedOperation))
+					return
+				}
+				yield(storedTask.Task, nil)
 				return
 			}
-			yield(storedTask.Task, nil)
-			return
 		}
 
 		for ev, err := range subscription.Events(ctx) {
@@ -525,6 +533,19 @@ func (h *defaultRequestHandler) SubscribeToTask(ctx context.Context, req *a2a.Su
 			}
 		}
 	}
+}
+
+// subscribeLive opens a subscription which reads events across executions. It fails for a terminal task,
+// so that SubscribeToTask returns an error instead of a terminal snapshot.
+func (h *defaultRequestHandler) subscribeLive(ctx context.Context, req *a2a.SubscribeToTaskRequest) (taskexec.Subscription, error) {
+	storedTask, err := taskstore.GetView(ctx, h.taskStore, req.ID, a2a.TaskViewSummary)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get task: %w", err)
+	}
+	if state := storedTask.Task.Status.State; state.Terminal() {
+		return nil, fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
+	}
+	return h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Subscribe: req})
 }
 
 // SendLiveMessage implements RequestHandler.
@@ -540,7 +561,7 @@ func (h *defaultRequestHandler) SendLiveMessage(ctx context.Context, input iter.
 }
 
 func (h *defaultRequestHandler) sendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
-	subscription, err := h.handleSendMessage(ctx, req)
+	subscription, err := h.handleSendMessage(ctx, req, false)
 	if err != nil {
 		return nil, err
 	}
@@ -666,12 +687,15 @@ func validateSendMessageRequest(req *a2a.SendMessageRequest) error {
 	return nil
 }
 
-func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.SendMessageRequest) (taskexec.Subscription, error) {
+func (h *defaultRequestHandler) handleSendMessage(ctx context.Context, req *a2a.SendMessageRequest, live bool) (taskexec.Subscription, error) {
 	if req != nil && len(req.ArtifactUpdates) > 0 && h.userArtifacts == nil {
 		return nil, a2a.ErrUnsupportedOperation
 	}
 	if err := validateSendMessageRequest(req); err != nil {
 		return nil, err
+	}
+	if live {
+		return h.execManager.SubscribeLive(ctx, &a2a.StreamRequest{Request: req})
 	}
 	return h.execManager.Execute(ctx, req)
 }

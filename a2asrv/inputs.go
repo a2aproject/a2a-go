@@ -26,10 +26,10 @@ import (
 // input was queued.
 var ErrInputArrived = taskexec.ErrInputArrived
 
-// WithLiveInput declares that the [AgentExecutor] reads [ExecutorContext.Inputs]. A request sent on a live stream
-// while an execution of the task is running is then recorded on the task and delivered to the execution, instead of
-// being rejected as unavailable. Requests sent with other methods are not affected. In cluster mode it requires a
-// [workqueue.Queue] that supports live input routing.
+// WithLiveInput declares that the [AgentExecutor] reads [ExecutorContext.Inputs]. A request sent on a live stream,
+// or with SendStreamingMessage by an A2A 1.1 or later client, while an execution of the task is running is then
+// recorded on the task and delivered to the execution, instead of being rejected. Requests sent with
+// other methods are not affected. In cluster mode it requires a [workqueue.Queue] that supports live input routing.
 //
 // Input which the agent did not read starts the next execution, unless the task ended, the execution failed or the
 // task is being canceled: the first one becomes its [ExecutorContext.Message] and [ExecutorContext.ArtifactUpdates]
