@@ -624,7 +624,7 @@ func TestClusterFrontend_SubmitLeaseRetry(t *testing.T) {
 				LiveInput:    true,
 			})
 
-			liveSub, err := frontend.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID))
+			liveSub, err := frontend.SubscribeLive(t.Context(), a2a.NewLiveSubscribe(task.ID), true)
 			if err != nil {
 				t.Fatalf("SubscribeLive() error = %v, want nil", err)
 			}

@@ -161,7 +161,7 @@ func (s *liveSession) open(ctx context.Context, req *a2a.StreamRequest) error {
 		}
 		s.config = req.Request.Config
 	}
-	sub, err := s.h.execManager.SubscribeLive(ctx, req)
+	sub, err := s.h.execManager.SubscribeLive(ctx, req, true)
 	if err != nil {
 		return mapLiveSubmitError(err)
 	}

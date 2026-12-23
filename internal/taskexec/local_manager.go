@@ -169,7 +169,7 @@ func (m *localManager) Resubscribe(ctx context.Context, req *a2a.SubscribeToTask
 	return subscription, nil
 }
 
-func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest) (LiveSubscription, error) {
+func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest, deliverInput bool) (LiveSubscription, error) {
 	if req == nil || (req.Request == nil) == (req.Subscribe == nil) {
 		return nil, fmt.Errorf("stream request must have exactly one of request and subscribe: %w", a2a.ErrInvalidParams)
 	}
@@ -196,7 +196,7 @@ func (m *localManager) SubscribeLive(ctx context.Context, req *a2a.StreamRequest
 			lastSeenGen:     req.Subscribe.LastSeenGeneration,
 		}, nil
 	}
-	if m.liveInput && RequestTaskID(req.Request) != "" {
+	if deliverInput && m.liveInput && RequestTaskID(req.Request) != "" {
 		return m.subscribeLiveWithInput(ctx, req.Request)
 	}
 
@@ -465,7 +465,9 @@ func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageR
 		return reader, nil, execution, nil
 	}
 
-	executor, processor, localCleaner, err := m.factory.CreateExecutor(ctx, tid, req, execution.inbox)
+	// CreateExecutor stores the request, so the caller leaving must not stop the execution from starting.
+	setupCtx := context.WithoutCancel(ctx)
+	executor, processor, localCleaner, err := m.factory.CreateExecutor(setupCtx, tid, req, execution.inbox)
 	if err != nil {
 		failedErr = fmt.Errorf("executor setup failed: %w", err)
 		return nil, nil, nil, failedErr
@@ -474,7 +476,7 @@ func (m *localManager) startExecution(ctx context.Context, req *a2a.SendMessageR
 
 	var initialSnapshot *taskstore.StoredTask
 	if liveSub && !isNewTask {
-		if initialSnapshot, err = m.store.Get(ctx, tid); err != nil {
+		if initialSnapshot, err = m.store.Get(setupCtx, tid); err != nil {
 			failedErr = fmt.Errorf("task snapshot loading failed: %w", err)
 			return nil, nil, nil, failedErr
 		}
