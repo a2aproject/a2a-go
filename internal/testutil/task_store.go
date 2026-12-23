@@ -28,7 +28,9 @@ type TestTaskStore struct {
 
 	CreateFunc func(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error)
 	UpdateFunc func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error)
-	GetFunc    func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error)
+	// UpdateBatchFunc overrides UpdateBatch.
+	UpdateBatchFunc func(ctx context.Context, updates []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error)
+	GetFunc         func(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error)
 	// GetViewFunc overrides GetView. If it is nil and GetFunc is set, GetView uses GetFunc.
 	GetViewFunc func(ctx context.Context, taskID a2a.TaskID, view a2a.TaskView) (*taskstore.StoredTask, error)
 }
@@ -47,6 +49,14 @@ func (m *TestTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest
 		return m.UpdateFunc(ctx, req)
 	}
 	return m.InMemory.Update(ctx, req)
+}
+
+// UpdateBatch implements [taskstore.BatchUpdater] interface.
+func (m *TestTaskStore) UpdateBatch(ctx context.Context, updates []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+	if m.UpdateBatchFunc != nil {
+		return m.UpdateBatchFunc(ctx, updates)
+	}
+	return m.InMemory.UpdateBatch(ctx, updates)
 }
 
 // Get implements [taskstore.TaskStore] interface.
@@ -85,6 +95,9 @@ func (m *TestTaskStore) SetSaveError(err error) *TestTaskStore {
 	}
 	m.UpdateFunc = func(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
 		return taskstore.TaskVersionMissing, err
+	}
+	m.UpdateBatchFunc = func(ctx context.Context, updates []*taskstore.UpdateRequest) ([]taskstore.TaskVersion, error) {
+		return nil, err
 	}
 
 	return m

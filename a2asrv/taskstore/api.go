@@ -121,3 +121,14 @@ func GetView(ctx context.Context, store Store, taskID a2a.TaskID, view a2a.TaskV
 	}
 	return store.Get(ctx, taskID)
 }
+
+// BatchUpdater is an optional interface for a [Store] that can apply multiple updates to a task atomically.
+// The SDK uses it when a single client request carries more than one task mutation so a failure leaves the task unchanged.
+// Store wrappers that forward to a wrapped store should implement it if the wrapped store can be a BatchUpdater.
+type BatchUpdater interface {
+	// UpdateBatch applies updates in order as a single atomic unit for one task, checking updates[0].PrevVersion
+	// for optimistic concurrency control and returning [ErrConcurrentModification] on mismatch.
+	// It returns one [TaskVersion] per update in order (strictly increasing when versions are tracked,
+	// or [TaskVersionMissing] when untracked). Returning an error MUST leave the stored task unchanged.
+	UpdateBatch(ctx context.Context, updates []*UpdateRequest) ([]TaskVersion, error)
+}

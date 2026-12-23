@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -164,6 +165,12 @@ func (mgr *Manager) SetTaskFailed(ctx context.Context) error {
 	return err
 }
 
+// RecordedUpdate holds a server-stamped event and the task version assigned when it was stored.
+type RecordedUpdate struct {
+	Event   a2a.Event
+	Version taskstore.TaskVersion
+}
+
 // AppendMessage records a client message on the task. It returns the [a2a.TaskMessageUpdateEvent] to deliver
 // to subscribers.
 func (mgr *Manager) AppendMessage(ctx context.Context, msg *a2a.Message) (a2a.Event, taskstore.TaskVersion, error) {
@@ -173,17 +180,144 @@ func (mgr *Manager) AppendMessage(ctx context.Context, msg *a2a.Message) (a2a.Ev
 // AppendArtifactUpdate records a client-written artifact update on the task. It ignores any client-supplied
 // generation or updatedAt and returns the server-stamped [a2a.TaskArtifactUpdateEvent] to deliver to subscribers.
 func (mgr *Manager) AppendArtifactUpdate(ctx context.Context, update *a2a.TaskArtifactUpdateEvent) (*a2a.TaskArtifactUpdateEvent, taskstore.TaskVersion, error) {
-	if update == nil || update.Artifact == nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("artifact update is required: %w", a2a.ErrInvalidParams)
-	}
-	if len(update.Artifact.Parts) == 0 {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("artifact cannot be empty: %w", a2a.ErrInvalidParams)
+	if err := validateClientArtifact(update); err != nil {
+		return nil, taskstore.TaskVersionMissing, err
 	}
 	emitted, version, err := mgr.applyArtifactUpdate(ctx, normalizeClientUpdate(mgr.taskInfo, update), a2a.RoleUser)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, err
 	}
 	return emitted.(*a2a.TaskArtifactUpdateEvent), version, nil
+}
+
+func validateClientArtifact(update *a2a.TaskArtifactUpdateEvent) error {
+	if update == nil || update.Artifact == nil {
+		return fmt.Errorf("artifact update is required: %w", a2a.ErrInvalidParams)
+	}
+	if len(update.Artifact.Parts) == 0 {
+		return fmt.Errorf("artifact cannot be empty: %w", a2a.ErrInvalidParams)
+	}
+	return nil
+}
+
+// AppendClientInput records an optional client message followed by client-written artifact updates.
+// When there is more than one mutation and the store implements [taskstore.BatchUpdater], all mutations are
+// persisted atomically in a single batch call.
+func (mgr *Manager) AppendClientInput(ctx context.Context, msg *a2a.Message, artifacts []*a2a.TaskArtifactUpdateEvent) ([]RecordedUpdate, error) {
+	total := len(artifacts)
+	if msg != nil {
+		total++
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	if total == 1 {
+		return mgr.appendClientSequential(ctx, msg, artifacts, 1)
+	}
+	if mgr.tracked == nil {
+		return nil, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
+	}
+
+	roles := maps.Clone(mgr.artifactRoles)
+	resolvedRoles := make([]a2a.Role, len(artifacts))
+	for i, u := range artifacts {
+		if err := validateClientArtifact(u); err != nil {
+			return nil, err
+		}
+		role, err := mgr.resolveArtifactRoleIn(roles, u.Artifact.ID, a2a.RoleUser, u.Append)
+		if err != nil {
+			return nil, err
+		}
+		roles[u.Artifact.ID] = effectiveRole(role)
+		resolvedRoles[i] = role
+	}
+
+	if bu, ok := mgr.store.(taskstore.BatchUpdater); ok {
+		return mgr.appendClientBatch(ctx, bu, msg, artifacts, resolvedRoles, roles)
+	}
+	return mgr.appendClientSequential(ctx, msg, artifacts, total)
+}
+
+func (mgr *Manager) appendClientSequential(ctx context.Context, msg *a2a.Message, artifacts []*a2a.TaskArtifactUpdateEvent, total int) ([]RecordedUpdate, error) {
+	res := make([]RecordedUpdate, 0, total)
+	if msg != nil {
+		ev, ver, err := mgr.AppendMessage(ctx, msg)
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, RecordedUpdate{Event: ev, Version: ver})
+	}
+	for _, u := range artifacts {
+		ev, ver, err := mgr.AppendArtifactUpdate(ctx, u)
+		if err != nil {
+			if len(res) == 0 {
+				return nil, err
+			}
+			return res, err
+		}
+		res = append(res, RecordedUpdate{Event: ev, Version: ver})
+	}
+	return res, nil
+}
+
+func (mgr *Manager) appendClientBatch(
+	ctx context.Context,
+	bu taskstore.BatchUpdater,
+	msg *a2a.Message,
+	artifacts []*a2a.TaskArtifactUpdateEvent,
+	resolvedRoles []a2a.Role,
+	nextRoles map[a2a.ArtifactID]a2a.Role,
+) ([]RecordedUpdate, error) {
+	n := len(artifacts)
+	if msg != nil {
+		n++
+	}
+	emitted := make([]a2a.Event, 0, n)
+	reqs := make([]*taskstore.UpdateRequest, 0, n)
+	curTask := mgr.tracked
+
+	add := func(event a2a.Event, role a2a.Role) error {
+		prevVer := taskstore.TaskVersionMissing
+		if len(reqs) == 0 {
+			prevVer = mgr.version
+		}
+		p, err := mgr.prepareUpdate(ctx, curTask, prevVer, event, role)
+		if err != nil {
+			return err
+		}
+		emitted = append(emitted, p.emitted)
+		reqs = append(reqs, p.req)
+		curTask = p.req.Task
+		return nil
+	}
+
+	if msg != nil {
+		if err := add(a2a.NewMessageUpdateEvent(mgr.taskInfo, msg), a2a.RoleUnspecified); err != nil {
+			return nil, err
+		}
+	}
+	for i, u := range artifacts {
+		if err := add(normalizeClientUpdate(mgr.taskInfo, u), resolvedRoles[i]); err != nil {
+			return nil, err
+		}
+	}
+
+	versions, err := bu.UpdateBatch(ctx, reqs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to save task state: %w", err)
+	}
+	if len(versions) != len(reqs) {
+		return nil, fmt.Errorf("bug: batch update returned %d versions, want %d", len(versions), len(reqs))
+	}
+
+	mgr.track(curTask, versions[len(versions)-1], mgr.state)
+	mgr.artifactRoles = nextRoles
+
+	res := make([]RecordedUpdate, len(emitted))
+	for i, ev := range emitted {
+		res[i] = RecordedUpdate{Event: ev, Version: versions[i]}
+	}
+	return res, nil
 }
 
 // Process validates the event associated with the managed [a2a.Task] and integrates the new state into it.
@@ -303,7 +437,11 @@ func (mgr *Manager) applyArtifactUpdate(ctx context.Context, event *a2a.TaskArti
 }
 
 func (mgr *Manager) resolveArtifactRole(id a2a.ArtifactID, senderRole a2a.Role, appendMode bool) (a2a.Role, error) {
-	existingRole, exists := mgr.artifactRoles[id]
+	return mgr.resolveArtifactRoleIn(mgr.artifactRoles, id, senderRole, appendMode)
+}
+
+func (mgr *Manager) resolveArtifactRoleIn(roles map[a2a.ArtifactID]a2a.Role, id a2a.ArtifactID, senderRole a2a.Role, appendMode bool) (a2a.Role, error) {
+	existingRole, exists := roles[id]
 	if !exists {
 		if appendMode {
 			return a2a.RoleUnspecified, fmt.Errorf("no artifact %q found for update: %w", id, artifactUpdateErr(senderRole))
@@ -331,12 +469,12 @@ func (mgr *Manager) seedArtifactRoles(artifacts []*a2a.Artifact) {
 	}
 }
 
-func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a.Role) (a2a.Event, taskstore.TaskVersion, error) {
-	if mgr.tracked == nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
-	}
+type preparedUpdate struct {
+	emitted a2a.Event
+	req     *taskstore.UpdateRequest
+}
 
-	prevTask := mgr.tracked
+func (mgr *Manager) prepareUpdate(ctx context.Context, prevTask *a2a.Task, prevVersion taskstore.TaskVersion, event a2a.Event, artifactRole a2a.Role) (*preparedUpdate, error) {
 	gen := prevTask.Generation + 1
 	event, updatedAt := recordMutation(event, gen, prevTask, artifactRole)
 	update := event
@@ -347,10 +485,10 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a
 	}
 	task, err := mgr.materializer.ApplyUpdate(ctx, prevTask, update)
 	if err != nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("apply event: %w", err)
+		return nil, fmt.Errorf("apply event: %w", err)
 	}
 	if task == nil {
-		return nil, taskstore.TaskVersionMissing, fmt.Errorf("bug: task materializer returned nil task for %T", event)
+		return nil, fmt.Errorf("bug: task materializer returned nil task for %T", event)
 	}
 	// Materializers are not required to track these fields, so they're set on the result.
 	withGen := *task
@@ -358,7 +496,7 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a
 	if downgradedMsg != nil {
 		msgCopy, err := utils.DeepCopy(downgradedMsg.Message)
 		if err != nil {
-			return nil, taskstore.TaskVersionMissing, fmt.Errorf("copy message for timeline: %w", err)
+			return nil, fmt.Errorf("copy message for timeline: %w", err)
 		}
 		withGen.Timeline = append(slices.Clone(withGen.Timeline), &a2a.TimelineEntry{
 			Message:    msgCopy,
@@ -368,18 +506,34 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a
 	}
 	task = &withGen
 
-	version, err := mgr.store.Update(ctx, &taskstore.UpdateRequest{
-		Task:        task,
-		Event:       update,
-		PrevTask:    prevTask,
-		PrevVersion: mgr.version,
-	})
+	return &preparedUpdate{
+		emitted: event,
+		req: &taskstore.UpdateRequest{
+			Task:        task,
+			Event:       update,
+			PrevTask:    prevTask,
+			PrevVersion: prevVersion,
+		},
+	}, nil
+}
+
+func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a.Role) (a2a.Event, taskstore.TaskVersion, error) {
+	if mgr.tracked == nil {
+		return nil, taskstore.TaskVersionMissing, fmt.Errorf("first event must be a Task or a message: %w", a2a.ErrInvalidAgentResponse)
+	}
+
+	prepared, err := mgr.prepareUpdate(ctx, mgr.tracked, mgr.version, event, artifactRole)
+	if err != nil {
+		return nil, taskstore.TaskVersionMissing, err
+	}
+
+	version, err := mgr.store.Update(ctx, prepared.req)
 	if err != nil {
 		return nil, taskstore.TaskVersionMissing, fmt.Errorf("failed to save task state: %w", err)
 	}
 
 	state := mgr.state
-	switch v := event.(type) {
+	switch v := prepared.emitted.(type) {
 	case *a2a.Task:
 		state = v.Status.State
 		mgr.seedArtifactRoles(v.Artifacts)
@@ -390,9 +544,9 @@ func (mgr *Manager) apply(ctx context.Context, event a2a.Event, artifactRole a2a
 			mgr.artifactRoles[v.Artifact.ID] = effectiveRole(v.Artifact.Role)
 		}
 	}
-	mgr.track(task, version, state)
+	mgr.track(prepared.req.Task, version, state)
 
-	return event, version, nil
+	return prepared.emitted, version, nil
 }
 
 // LegacyMessageUpdate reports whether A2AGODEBUG=nomessageupdateevent=1 restores the behavior of earlier SDK versions,
