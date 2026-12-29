@@ -95,9 +95,15 @@ func (m *Manager) SignIn(ctx context.Context, req *Requirement, opts SignInOptio
 		if err != nil {
 			return nil, err
 		}
-		target, err := m.resolveTokenExchange(ctx, req, choice)
+		target, skipped, err := m.resolveTokenExchange(ctx, req, choice)
 		if err != nil {
 			return nil, err
+		}
+		if skipped {
+			key, choice, err = m.keyAfterSkippedExchange(req, opts.Scopes, key, choice)
+			if err != nil {
+				return nil, err
+			}
 		}
 		key = ensureOpenIDScope(key, target)
 		if target != nil && target.Nonce != "" {
@@ -197,7 +203,10 @@ func (m *Manager) signInWithDevice(ctx context.Context, req *Requirement, opts S
 	if err != nil {
 		return nil, err
 	}
-	da.UseIDToken = choice.UseIDToken || (target != nil && target.UseIDToken)
+	da.UseIDToken = choice.UseIDToken
+	if target != nil {
+		da.UseIDToken = target.UseIDToken
+	}
 	da.ExchangeTarget = target
 	opts.ShowCode(DeviceCode{
 		UserCode:                da.UserCode,
@@ -244,12 +253,28 @@ func (m *Manager) BeginSignIn(ctx context.Context, req *Requirement, redirectURI
 	if err != nil {
 		return nil, err
 	}
-	target, err := m.resolveTokenExchange(ctx, req, choice)
+	target, skipped, err := m.resolveTokenExchange(ctx, req, choice)
 	if err != nil {
 		return nil, err
 	}
+	if skipped {
+		key, choice, err = m.keyAfterSkippedExchange(req, scopes, key, choice)
+		if err != nil {
+			return nil, err
+		}
+	}
 	key = ensureOpenIDScope(key, target)
 	return m.beginSignInWithTarget(ctx, req, redirectURI, key, choice, target)
+}
+
+func (m *Manager) keyAfterSkippedExchange(req *Requirement, override []string, key grantKey, choice clientChoice) (grantKey, clientChoice, error) {
+	if len(override) > 0 || len(req.ExchangeScopes) == 0 {
+		return key, choice, nil
+	}
+	directReq := req.clone()
+	directReq.Scopes = normalizeScopes(slices.Concat(directReq.Scopes, directReq.ExchangeScopes))
+	directReq.ExchangeScopes = nil
+	return m.key(directReq, nil)
 }
 
 func ensureOpenIDScope(key grantKey, target *tokenExchangeTarget) grantKey {
@@ -262,9 +287,13 @@ func ensureOpenIDScope(key grantKey, target *tokenExchangeTarget) grantKey {
 
 func (m *Manager) beginSignInWithTarget(ctx context.Context, req *Requirement, redirectURI string, key grantKey, choice clientChoice, target *tokenExchangeTarget) (*PendingSignIn, error) {
 	log.Debug(ctx, "starting the authorization code flow", "resource", req.Resource, "issuer", req.Endpoints.Issuer, "client_id", key.ClientID)
+	useIDToken := choice.UseIDToken
+	if target != nil {
+		useIDToken = target.UseIDToken
+	}
 	reqOpts := authRequestOptions{
 		OmitResource: choice.OmitResource || target != nil,
-		UseIDToken:   choice.UseIDToken || (target != nil && target.UseIDToken),
+		UseIDToken:   useIDToken,
 		AuthParams:   choice.AuthParams,
 	}
 	if target != nil {
@@ -281,16 +310,16 @@ func (m *Manager) beginSignInWithTarget(ctx context.Context, req *Requirement, r
 	return &PendingSignIn{URL: ar.URL, State: ar.State, ar: ar}, nil
 }
 
-func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, choice clientChoice) (*tokenExchangeTarget, error) {
+func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, choice clientChoice) (*tokenExchangeTarget, bool, error) {
 	if choice.TokenExchange == nil || req.Resource == "" {
-		return nil, nil
+		return nil, false, nil
 	}
-	target, err := m.fetcher().tokenExchangeTarget(ctx, req.Resource, req.ResourceMetadataURL, req.Endpoints.Issuer)
+	target, err := m.fetcher().tokenExchangeTarget(ctx, req.Resource, req.ResourceMetadataURL, req.Endpoints.Issuer, choice.TokenExchange.AllowInteractiveServers)
 	if err != nil {
-		return nil, failure("discovering token exchange for %s: %w", redactURL(req.Resource), err)
+		return nil, false, failure("discovering token exchange for %s: %w", redactURL(req.Resource), err)
 	}
 	if target == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	useIDToken := choice.UseIDToken || choice.TokenExchange.UseIDToken
 	authParams := choice.AuthParams
@@ -306,46 +335,53 @@ func (m *Manager) resolveTokenExchange(ctx context.Context, req *Requirement, ch
 		if exAuthParams == nil {
 			exAuthParams = map[string]string{}
 		}
-		exReq := &TokenExchangeRequest{
-			Resource:      target.Resource,
-			Issuer:        target.Issuer,
-			TokenEndpoint: target.TokenEndpoint,
-			Scopes:        slices.Clone(target.Scopes),
-			AuthParams:    exAuthParams,
-			OmitResource:  target.OmitResource,
-			Params:        map[string]string{},
+		exTarget := TokenExchangeTarget{
+			Resource:              target.Resource,
+			Issuer:                target.Issuer,
+			TokenEndpoint:         target.TokenEndpoint,
+			AuthorizationEndpoint: target.AuthorizationEndpoint,
 		}
-		if err := choice.TokenExchange.Intercept(ctx, exReq); err != nil {
-			return nil, err
+		exReq := TokenExchangeRequest{
+			UseIDToken:   target.UseIDToken,
+			Scopes:       slices.Clone(target.Scopes),
+			AuthParams:   exAuthParams,
+			OmitResource: target.OmitResource,
+			Params:       map[string]string{},
 		}
-		if exReq.Skip {
-			return nil, nil
+		res, err := choice.TokenExchange.Intercept(ctx, exTarget, exReq)
+		if err != nil {
+			return nil, false, err
 		}
-		if exReq.Nonce != "" && !useIDToken {
-			return nil, failure("invalid token exchange for %s: nonce requires use_id_token", choice.Authority)
+		if res == nil {
+			return nil, true, nil
 		}
-		if err := validateAuthParams(choice.Authority, "token_exchange.auth_params", exReq.AuthParams); err != nil {
-			return nil, failure("%w", err)
+		if res.Nonce != "" && !res.UseIDToken {
+			return nil, false, failure("invalid token exchange for %s: nonce requires use_id_token", choice.Authority)
 		}
-		if err := validateExchangeParams(choice.Authority, exReq.Params); err != nil {
-			return nil, failure("%w", err)
+		if err := validateAuthParams(choice.Authority, "token_exchange.auth_params", res.AuthParams); err != nil {
+			return nil, false, failure("%w", err)
 		}
-		target.Scopes = normalizeScopes(exReq.Scopes)
-		target.Nonce = exReq.Nonce
-		target.OmitResource = exReq.OmitResource
-		target.RequestedTokenType = exReq.RequestedTokenType
-		target.Audience = exReq.Audience
-		target.Params = maps.Clone(exReq.Params)
-		if exReq.AuthParams != nil {
-			target.AuthParams = maps.Clone(exReq.AuthParams)
+		if err := validateExchangeParams(choice.Authority, res.Params); err != nil {
+			return nil, false, failure("%w", err)
+		}
+		target.UseIDToken = res.UseIDToken
+		target.SubjectTokenType = res.SubjectTokenType
+		target.Scopes = normalizeScopes(res.Scopes)
+		target.Nonce = res.Nonce
+		target.OmitResource = res.OmitResource
+		target.RequestedTokenType = res.RequestedTokenType
+		target.Audience = res.Audience
+		target.Params = maps.Clone(res.Params)
+		if res.AuthParams != nil {
+			target.AuthParams = maps.Clone(res.AuthParams)
 		} else {
 			target.AuthParams = map[string]string{}
 		}
 	}
 	if _, err := exchangeAuthFor(m.Clients, target.Issuer); err != nil {
-		return nil, clientError(err)
+		return nil, false, clientError(err)
 	}
-	return target, nil
+	return target, false, nil
 }
 
 // CompleteSignIn checks the query of the request that came back to the redirect

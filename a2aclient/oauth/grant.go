@@ -95,11 +95,11 @@ func (k grantKey) equal(o grantKey) bool {
 		slices.Equal(k.ExchangeScopes, o.ExchangeScopes)
 }
 
-// ExchangeEndpoints are the endpoints and parameters of an RFC 8693
-// token-exchange server whose tokens a [Grant] holds, used to refresh and
-// revoke them while [Grant.Endpoints] keeps the identity provider's endpoints
+// GrantExchange holds the RFC 8693 token-exchange server endpoints, resource
+// parameters, and scopes for an exchanged [Grant], used to refresh and revoke
+// its tokens while [Grant.Endpoints] keeps the identity provider's endpoints
 // for re-sign-in.
-type ExchangeEndpoints struct {
+type GrantExchange struct {
 	// Issuer is the issuer identifier of the token-exchange server.
 	Issuer string `json:"issuer,omitempty"`
 	// Token is the token endpoint used to refresh an exchanged grant.
@@ -123,7 +123,7 @@ type ExchangeEndpoints struct {
 	GrantedScopes []string `json:"granted_scopes,omitempty"`
 }
 
-func (e *ExchangeEndpoints) scopes() []string {
+func (e *GrantExchange) scopes() []string {
 	if len(e.GrantedScopes) > 0 {
 		return e.GrantedScopes
 	}
@@ -179,9 +179,10 @@ type Grant struct {
 	UseIDToken bool `json:"use_id_token,omitempty"`
 	// Exchange, when non-nil, records the RFC 8693 token-exchange server whose
 	// token is stored in AccessToken; refreshes and revocations use Exchange's
-	// endpoints instead of Endpoints without sending the identity provider's
-	// client credentials.
-	Exchange *ExchangeEndpoints `json:"exchange,omitempty"`
+	// endpoints instead of Endpoints, authenticating with any [Registration] in
+	// [Manager.Clients] matching Exchange.Issuer rather than the identity
+	// provider's client credentials.
+	Exchange *GrantExchange `json:"exchange,omitempty"`
 }
 
 // ID identifies the grant in a [Store]: a hash of its issuer, client ID,

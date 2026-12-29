@@ -284,7 +284,7 @@ func (p *plugin) afterUnauthenticated(ctx context.Context, req a2aclient.Request
 				}
 				if scopes := splitScopes(bc.Params["scope"]); len(scopes) > 0 {
 					if selErr == nil && choice.TokenExchange != nil && disc.prm != nil &&
-						hasDistinctTokenExchangeServer(ctx, p.m.fetcher().forAgent(req.BaseURL), disc.prm.AuthorizationServers, disc.serverMDs, cardReq.Endpoints.Issuer) {
+						hasDistinctTokenExchangeServer(ctx, p.m.fetcher().forAgent(req.BaseURL), disc.prm.AuthorizationServers, disc.serverMDs, cardReq.Endpoints.Issuer, choice.TokenExchange.AllowInteractiveServers) {
 						cardReq.ExchangeScopes = normalizeScopes(slices.Concat(cardReq.ExchangeScopes, scopes))
 					} else {
 						cardReq.Scopes = normalizeScopes(slices.Concat(cardReq.Scopes, scopes))

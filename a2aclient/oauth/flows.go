@@ -296,7 +296,8 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 
 // exchangeToken trades a subject token (ID token or access token) for an
 // agent-scoped access token via RFC 8693 token exchange.
-func (c tokenClient) exchangeToken(ctx context.Context, target *tokenExchangeTarget, idpEndpoints Endpoints, key grantKey, omitIdPResource bool, subjectToken, subjectTokenType string) (*Grant, error) {
+func (c tokenClient) exchangeToken(ctx context.Context, target *tokenExchangeTarget, idpEndpoints Endpoints, key grantKey, omitIdPResource bool, subjectToken, defaultSubjectTokenType string) (*Grant, error) {
+	subjectTokenType := cmp.Or(target.SubjectTokenType, defaultSubjectTokenType)
 	form := url.Values{
 		"grant_type":         {grantTypeTokenExchange},
 		"subject_token":      {subjectToken},
@@ -336,7 +337,7 @@ func (c tokenClient) exchangeToken(ctx context.Context, target *tokenExchangeTar
 	// fail subpath checks against the IdP scopes in key.Scopes.
 	exGranted := g.GrantedScopes
 	g.GrantedScopes = nil
-	g.Exchange = &ExchangeEndpoints{
+	g.Exchange = &GrantExchange{
 		Issuer:              target.Issuer,
 		Revocation:          target.RevocationEndpoint,
 		Resource:            target.Resource,

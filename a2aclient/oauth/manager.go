@@ -400,7 +400,7 @@ func (m *Manager) discoverChallenge(ctx context.Context, target *url.URL, chs []
 			Resource:            NormalizeResource(ct.resource.Resource),
 			ResourceMetadataURL: bc.Params["resource_metadata"],
 		}
-		if choice.TokenExchange != nil && hasDistinctTokenExchangeServer(ctx, f, ct.resource.AuthorizationServers, disc.serverMDs, e.Issuer) {
+		if choice.TokenExchange != nil && hasDistinctTokenExchangeServer(ctx, f, ct.resource.AuthorizationServers, disc.serverMDs, e.Issuer, choice.TokenExchange.AllowInteractiveServers) {
 			req.ExchangeScopes = normalizeScopes(ct.scopes)
 		} else {
 			req.Scopes = ct.scopes
@@ -496,11 +496,19 @@ func (m *Manager) Token(ctx context.Context, target string) (string, error) {
 // and otherwise none. Signing in for more scopes deletes the narrower grants for
 // the resource.
 func (m *Manager) grantForRequirement(ctx context.Context, req *Requirement) (*Grant, error) {
-	key, _, err := m.key(req, nil)
+	key, choice, err := m.key(req, nil)
 	if err != nil {
 		return nil, err
 	}
-	found, err := m.lookup(ctx, key, normalizeScopes(req.ExchangeScopes))
+	exchangeScopes := normalizeScopes(req.ExchangeScopes)
+	directKey := key
+	if len(exchangeScopes) > 0 {
+		directKey, _, err = m.keyAfterSkippedExchange(req, nil, key, choice)
+		if err != nil {
+			return nil, err
+		}
+	}
+	found, err := m.lookup(ctx, key, directKey, exchangeScopes)
 	if err != nil || found == nil {
 		return nil, err
 	}
@@ -509,16 +517,20 @@ func (m *Manager) grantForRequirement(ctx context.Context, req *Requirement) (*G
 
 // lookup returns the key of the stored grant to use for key, or nil when there
 // is none; see [Manager.grantForRequirement].
-func (m *Manager) lookup(ctx context.Context, key grantKey, exchangeScopes []string) (*grantKey, error) {
+func (m *Manager) lookup(ctx context.Context, key, directKey grantKey, exchangeScopes []string) (*grantKey, error) {
 	// The grant stored under the key was asked for with its scopes, so it is
 	// used even when the server listed fewer in its response, as Entra does
 	// with offline_access. Granted scopes only decide whether a grant for
 	// another key will do.
-	g, err := m.get(ctx, key)
+	exactKey := key
+	if len(exchangeScopes) > 0 {
+		exactKey = directKey
+	}
+	g, err := m.get(ctx, exactKey)
 	switch {
 	case err == nil:
-		if grantCoversExchangeScopes(g, exchangeScopes, true) {
-			return &key, nil
+		if grantMatchesScopes(g, key, directKey, exchangeScopes, true) {
+			return &exactKey, nil
 		}
 	case !errors.Is(err, ErrGrantNotFound):
 		return nil, failure("reading the grant store: %w", err)
@@ -535,10 +547,7 @@ func (m *Manager) lookup(ctx context.Context, key grantKey, exchangeScopes []str
 		if k.Issuer != key.Issuer || k.ClientID != key.ClientID {
 			return false
 		}
-		if !grantCoversExchangeScopes(g, exchangeScopes, k.Resource == key.Resource) {
-			return false
-		}
-		return containsAll(g.scopes(), key.Scopes) || (k.Resource == key.Resource && containsAll(k.Scopes, key.Scopes))
+		return grantMatchesScopes(g, key, directKey, exchangeScopes, k.Resource == key.Resource)
 	})
 	if found == nil {
 		return nil, nil
@@ -547,14 +556,16 @@ func (m *Manager) lookup(ctx context.Context, key grantKey, exchangeScopes []str
 	return &k, nil
 }
 
-func grantCoversExchangeScopes(g *Grant, exchangeScopes []string, exactResource bool) bool {
+func grantMatchesScopes(g *Grant, key, directKey grantKey, exchangeScopes []string, exactResource bool) bool {
 	if len(exchangeScopes) == 0 {
-		return true
+		return containsAll(g.scopes(), key.Scopes) || (exactResource && containsAll(g.Scopes, key.Scopes))
 	}
 	if g.Exchange == nil {
-		return false
+		return containsAll(g.scopes(), directKey.Scopes) || (exactResource && containsAll(g.Scopes, directKey.Scopes))
 	}
-	return containsAll(g.Exchange.scopes(), exchangeScopes) || (exactResource && containsAll(g.Exchange.Scopes, exchangeScopes))
+	idpOK := containsAll(g.scopes(), key.Scopes) || (exactResource && containsAll(g.Scopes, key.Scopes))
+	exOK := containsAll(g.Exchange.scopes(), exchangeScopes) || (exactResource && containsAll(g.Exchange.Scopes, exchangeScopes))
+	return idpOK && exOK
 }
 
 // grantForResource returns the stored grant for the longest resource covering

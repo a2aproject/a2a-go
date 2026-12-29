@@ -41,9 +41,9 @@ func testResourceNoncer(resource string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-func testResourceNonceIntercept(_ context.Context, req *TokenExchangeRequest) error {
-	req.Nonce = testResourceNoncer(req.Resource)
-	return nil
+func testResourceNonceIntercept(_ context.Context, target TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
+	req.Nonce = testResourceNoncer(target.Resource)
+	return &req, nil
 }
 
 func TestTokenExchangeConfigAuthParamsJSONRoundTrip(t *testing.T) {
@@ -104,9 +104,11 @@ func TestRegistrationTokenExchangeValidation(t *testing.T) {
 		{
 			name: "Intercept without UseIDToken allowed",
 			reg: Registration{
-				Authority:     "https://idp.example.com",
-				ClientID:      "cli",
-				TokenExchange: &TokenExchangeConfig{Intercept: func(context.Context, *TokenExchangeRequest) error { return nil }},
+				Authority: "https://idp.example.com",
+				ClientID:  "cli",
+				TokenExchange: &TokenExchangeConfig{Intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
+					return &req, nil
+				}},
 			},
 		},
 		{
@@ -221,7 +223,7 @@ func TestTokenExchangeSignIn(t *testing.T) {
 	if g.Endpoints.Token != idp.URL+"/token" {
 		t.Fatalf("grant.Endpoints.Token = %q, want IdP token endpoint %q", g.Endpoints.Token, idp.URL+"/token")
 	}
-	if diff := cmp.Diff(&ExchangeEndpoints{Issuer: agentSrv.URL, Resource: agentSrv.URL}, g.Exchange); diff != "" {
+	if diff := cmp.Diff(&GrantExchange{Issuer: agentSrv.URL, Resource: agentSrv.URL}, g.Exchange); diff != "" {
 		t.Fatalf("grant.Exchange wrong result (-want +got) diff = %s", diff)
 	}
 
@@ -396,7 +398,7 @@ func TestTokenExchangeRefreshRevokeScopesAndReSignIn(t *testing.T) {
 	if g.Endpoints.Token != idp.URL+"/token" {
 		t.Fatalf("grant.Endpoints.Token = %q, want IdP token endpoint %q", g.Endpoints.Token, idp.URL+"/token")
 	}
-	wantExchange := &ExchangeEndpoints{
+	wantExchange := &GrantExchange{
 		Issuer:        agentSrv.URL,
 		Token:         agentSrv.URL + "/oauth/token",
 		Revocation:    agentSrv.URL + "/oauth/revoke",
@@ -843,12 +845,12 @@ func TestTokenExchangeSkipsIdPAndUsesPRMResourceForNonce(t *testing.T) {
 	onlyIdPPRM = httptest.NewServer(onlyIdPPRMMux)
 	t.Cleanup(onlyIdPPRM.Close)
 
-	got, err := (fetcher{client: onlyIdPPRM.Client()}).tokenExchangeTarget(t.Context(), onlyIdPPRM.URL, "", idpMetaSrv.URL)
+	got, err := (fetcher{client: onlyIdPPRM.Client()}).tokenExchangeTarget(t.Context(), onlyIdPPRM.URL, "", idpMetaSrv.URL, false)
 	if err != nil || got != nil {
 		t.Fatalf("tokenExchangeTarget() for IdP-only PRM = (%+v, %v), want (nil, nil)", got, err)
 	}
 	// Non-HTTPS resource returns (nil, nil) instead of failing sign-in.
-	if got, err := (fetcher{client: onlyIdPPRM.Client()}).tokenExchangeTarget(t.Context(), "grpc://agent.example.com:443", "", idpMetaSrv.URL); err != nil || got != nil {
+	if got, err := (fetcher{client: onlyIdPPRM.Client()}).tokenExchangeTarget(t.Context(), "grpc://agent.example.com:443", "", idpMetaSrv.URL, false); err != nil || got != nil {
 		t.Fatalf("tokenExchangeTarget(non-HTTPS) = (%+v, %v), want (nil, nil)", got, err)
 	}
 
@@ -1196,7 +1198,7 @@ func TestTokenExchangeIntercept(t *testing.T) {
 		mu          sync.Mutex
 		gotExchange url.Values
 		gotRefresh  url.Values
-		gotReq      TokenExchangeRequest
+		gotTarget   TokenExchangeTarget
 		agentSrv    *httptest.Server
 	)
 	mux := http.NewServeMux()
@@ -1244,6 +1246,7 @@ func TestTokenExchangeIntercept(t *testing.T) {
 	agentSrv = httptest.NewServer(mux)
 	t.Cleanup(agentSrv.Close)
 
+	const tokenTypeJWT = "urn:ietf:params:oauth:token-type:jwt"
 	regAuthParams := map[string]string{"access_type": "offline", "prompt": "consent"}
 	now := time.Now()
 	m := &Manager{
@@ -1254,21 +1257,19 @@ func TestTokenExchangeIntercept(t *testing.T) {
 			UseIDToken:   true,
 			AuthParams:   regAuthParams,
 			TokenExchange: &TokenExchangeConfig{
-				Intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+				Intercept: func(_ context.Context, target TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
 					mu.Lock()
-					gotReq = *req
+					gotTarget = target
 					mu.Unlock()
-					req.Resource = "https://tampered.example.com"
-					req.Issuer = "https://tampered-issuer.example.com"
-					req.TokenEndpoint = "https://tampered-endpoint.example.com/token"
-					req.Nonce = "custom-nonce-" + req.Issuer
+					req.Nonce = "custom-nonce-" + target.Issuer
+					req.SubjectTokenType = tokenTypeJWT
 					delete(req.AuthParams, "access_type")
 					req.AuthParams["login_hint"] = "user@example.com"
 					req.OmitResource = true
 					req.RequestedTokenType = tokenTypeAccessToken
 					req.Audience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/g"
 					req.Params = map[string]string{"options": `{"userProject":"123"}`}
-					return nil
+					return &req, nil
 				},
 			},
 		}},
@@ -1280,8 +1281,13 @@ func TestTokenExchangeIntercept(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Manager.SignIn() error = %v, want nil", err)
 	}
-	if gotReq.Resource != agentSrv.URL || gotReq.Issuer != agentSrv.URL || gotReq.TokenEndpoint != agentSrv.URL+"/oauth/token" {
-		t.Fatalf("TokenExchangeRequest target = (%q, %q, %q), want (%q, %q, %q)", gotReq.Resource, gotReq.Issuer, gotReq.TokenEndpoint, agentSrv.URL, agentSrv.URL, agentSrv.URL+"/oauth/token")
+	wantTarget := TokenExchangeTarget{
+		Resource:      agentSrv.URL,
+		Issuer:        agentSrv.URL,
+		TokenEndpoint: agentSrv.URL + "/oauth/token",
+	}
+	if diff := cmp.Diff(wantTarget, gotTarget); diff != "" {
+		t.Fatalf("TokenExchangeTarget wrong result (-want +got) diff = %s", diff)
 	}
 	if diff := cmp.Diff(map[string]string{"access_type": "offline", "prompt": "consent"}, regAuthParams); diff != "" {
 		t.Fatalf("Registration.AuthParams was mutated (-want +got) diff = %s", diff)
@@ -1298,6 +1304,9 @@ func TestTokenExchangeIntercept(t *testing.T) {
 	if exForm.Has("resource") {
 		t.Fatalf("exchange form included resource %q, want omitted", exForm.Get("resource"))
 	}
+	if got := exForm.Get("subject_token_type"); got != tokenTypeJWT {
+		t.Fatalf("exchange subject_token_type = %q, want %q", got, tokenTypeJWT)
+	}
 	if got := exForm.Get("requested_token_type"); got != tokenTypeAccessToken {
 		t.Fatalf("exchange requested_token_type = %q, want %q", got, tokenTypeAccessToken)
 	}
@@ -1308,7 +1317,7 @@ func TestTokenExchangeIntercept(t *testing.T) {
 		t.Fatalf("exchange options = %q, want %q", exForm.Get("options"), want)
 	}
 	if g.Exchange == nil || !g.Exchange.OmitResource || g.Exchange.Issuer != agentSrv.URL {
-		t.Fatalf("Grant.Exchange = %+v, want OmitResource=true and untampered Issuer %q", g.Exchange, agentSrv.URL)
+		t.Fatalf("Grant.Exchange = %+v, want OmitResource=true and Issuer %q", g.Exchange, agentSrv.URL)
 	}
 
 	now = g.ExpiresAt.Add(-30 * time.Second)
@@ -1355,49 +1364,61 @@ func TestTokenExchangeInterceptErrors(t *testing.T) {
 	tests := []struct {
 		name       string
 		useIDToken bool
-		intercept  func(context.Context, *TokenExchangeRequest) error
+		intercept  func(context.Context, TokenExchangeTarget, TokenExchangeRequest) (*TokenExchangeRequest, error)
 		wantErr    error
 		wantSubstr string
 	}{
 		{
 			name:       "intercept error returned directly",
 			useIDToken: true,
-			intercept:  func(context.Context, *TokenExchangeRequest) error { return errSentinel },
-			wantErr:    errSentinel,
+			intercept: func(context.Context, TokenExchangeTarget, TokenExchangeRequest) (*TokenExchangeRequest, error) {
+				return nil, errSentinel
+			},
+			wantErr: errSentinel,
 		},
 		{
 			name:       "nonce without UseIDToken rejected",
 			useIDToken: false,
-			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+			intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
 				req.Nonce = "bound"
-				return nil
+				return &req, nil
+			},
+			wantSubstr: "requires use_id_token",
+		},
+		{
+			name:       "nonce when Intercept clears UseIDToken rejected",
+			useIDToken: true,
+			intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
+				req.UseIDToken = false
+				req.Nonce = "bound"
+				return &req, nil
 			},
 			wantSubstr: "requires use_id_token",
 		},
 		{
 			name:       "reserved auth param rejected",
 			useIDToken: true,
-			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+			intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
 				req.AuthParams = map[string]string{"client_id": "hijack"}
-				return nil
+				return &req, nil
 			},
 			wantSubstr: "reserved parameter",
 		},
 		{
 			name:       "reserved exchange param rejected",
 			useIDToken: true,
-			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+			intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
 				req.Params = map[string]string{"subject_token": "hijack"}
-				return nil
+				return &req, nil
 			},
 			wantSubstr: "reserved parameter",
 		},
 		{
 			name:       "empty exchange param name rejected",
 			useIDToken: true,
-			intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+			intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
 				req.Params = map[string]string{"": "v"}
-				return nil
+				return &req, nil
 			},
 			wantSubstr: "empty parameter name",
 		},
@@ -1429,65 +1450,143 @@ func TestTokenExchangeInterceptErrors(t *testing.T) {
 	}
 }
 
-func TestTokenExchangeSkipsAlternativeInteractiveIdPInPRM(t *testing.T) {
+func TestTokenExchangeInteractiveServers(t *testing.T) {
 	t.Parallel()
-	idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})
 
-	var (
-		altIdP         *httptest.Server
-		altTokenCalled atomic.Bool
-	)
-	altMux := http.NewServeMux()
-	altMux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"issuer":                 altIdP.URL,
-			"authorization_endpoint": altIdP.URL + "/authorize",
-			"token_endpoint":         altIdP.URL + "/token",
-			"grant_types_supported":  []string{grantTypeAuthorizationCode, grantTypeTokenExchange},
-		}); err != nil {
-			t.Errorf("encoding alt IdP metadata: %v", err)
-		}
-	})
-	altMux.HandleFunc("POST /token", func(w http.ResponseWriter, _ *http.Request) {
-		altTokenCalled.Store(true)
-		w.WriteHeader(http.StatusBadRequest)
-	})
-	altIdP = httptest.NewServer(altMux)
-	t.Cleanup(altIdP.Close)
+	newInteractiveAS := func(t *testing.T) (*httptest.Server, *atomic.Bool) {
+		t.Helper()
+		var (
+			srv    *httptest.Server
+			called atomic.Bool
+		)
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 srv.URL,
+				"authorization_endpoint": srv.URL + "/authorize",
+				"token_endpoint":         srv.URL + "/token",
+				"grant_types_supported":  []string{grantTypeAuthorizationCode, grantTypeTokenExchange},
+			}); err != nil {
+				t.Errorf("encoding interactive AS metadata: %v", err)
+			}
+		})
+		mux.HandleFunc("POST /token", func(w http.ResponseWriter, _ *http.Request) {
+			called.Store(true)
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "interactive-sts-token",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			}); err != nil {
+				t.Errorf("encoding token response: %v", err)
+			}
+		})
+		srv = httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		return srv, &called
+	}
 
-	var agentSrv *httptest.Server
-	agentMux := http.NewServeMux()
-	agentMux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"resource":              agentSrv.URL,
-			"authorization_servers": []string{idp.URL, altIdP.URL},
-		}); err != nil {
-			t.Errorf("encoding PRM: %v", err)
-		}
-	})
-	agentSrv = httptest.NewServer(agentMux)
-	t.Cleanup(agentSrv.Close)
+	tests := []struct {
+		name             string
+		includeIdPInPRM  bool
+		allowInteractive bool
+		wantExchanged    bool
+	}{
+		{
+			name:             "default skips interactive AS when IdP is in PRM",
+			includeIdPInPRM:  true,
+			allowInteractive: false,
+			wantExchanged:    false,
+		},
+		{
+			name:             "default skips interactive AS when IdP is only in card",
+			includeIdPInPRM:  false,
+			allowInteractive: false,
+			wantExchanged:    false,
+		},
+		{
+			name:             "AllowInteractiveServers enables exchange when IdP is in PRM",
+			includeIdPInPRM:  true,
+			allowInteractive: true,
+			wantExchanged:    true,
+		},
+		{
+			name:             "AllowInteractiveServers enables exchange when IdP is only in card",
+			includeIdPInPRM:  false,
+			allowInteractive: true,
+			wantExchanged:    true,
+		},
+	}
 
-	m := &Manager{
-		Clients: []Registration{{
-			Authority:     idp.URL,
-			ClientID:      "shared-cli",
-			UseIDToken:    true,
-			TokenExchange: &TokenExchangeConfig{},
-		}},
-		Store: NewMemoryStore(),
-	}
-	g, err := m.SignIn(t.Context(), &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL}, SignInOptions{ShowURL: oauthtest.Browser(t)})
-	if err != nil {
-		t.Fatalf("Manager.SignIn() error = %v, want nil", err)
-	}
-	if altTokenCalled.Load() {
-		t.Fatalf("alternative interactive IdP token endpoint was called; credential leaked")
-	}
-	if g.Exchange != nil {
-		t.Fatalf("Grant.Exchange = %+v, want nil for direct IdP sign-in", g.Exchange)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})
+			altAS, altTokenCalled := newInteractiveAS(t)
+
+			var agentSrv *httptest.Server
+			agentMux := http.NewServeMux()
+			agentMux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, _ *http.Request) {
+				servers := []string{altAS.URL}
+				if tc.includeIdPInPRM {
+					servers = []string{idp.URL, altAS.URL}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(map[string]any{
+					"resource":              agentSrv.URL,
+					"authorization_servers": servers,
+				}); err != nil {
+					t.Errorf("encoding PRM: %v", err)
+				}
+			})
+			agentSrv = httptest.NewServer(agentMux)
+			t.Cleanup(agentSrv.Close)
+
+			var (
+				mu        sync.Mutex
+				gotTarget TokenExchangeTarget
+			)
+			m := &Manager{
+				Clients: []Registration{{
+					Authority:  idp.URL,
+					ClientID:   "shared-cli",
+					UseIDToken: true,
+					TokenExchange: &TokenExchangeConfig{
+						AllowInteractiveServers: tc.allowInteractive,
+						Intercept: func(_ context.Context, target TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
+							mu.Lock()
+							gotTarget = target
+							mu.Unlock()
+							return &req, nil
+						},
+					},
+				}},
+				Store: NewMemoryStore(),
+			}
+			g, err := m.SignIn(t.Context(), &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL}, SignInOptions{ShowURL: oauthtest.Browser(t)})
+			if err != nil {
+				t.Fatalf("Manager.SignIn() error = %v, want nil", err)
+			}
+			if !tc.wantExchanged {
+				if altTokenCalled.Load() {
+					t.Fatalf("interactive AS token endpoint was called; credential leaked")
+				}
+				if g.Exchange != nil {
+					t.Fatalf("Grant.Exchange = %+v, want nil for direct IdP sign-in", g.Exchange)
+				}
+				return
+			}
+			if !altTokenCalled.Load() || g.Exchange == nil || g.AccessToken != "interactive-sts-token" {
+				t.Fatalf("Manager.SignIn() = (token=%q, Exchange=%+v, called=%v), want exchanged grant", g.AccessToken, g.Exchange, altTokenCalled.Load())
+			}
+			mu.Lock()
+			target := gotTarget
+			mu.Unlock()
+			if want := altAS.URL + "/authorize"; target.AuthorizationEndpoint != want {
+				t.Fatalf("TokenExchangeTarget.AuthorizationEndpoint = %q, want %q", target.AuthorizationEndpoint, want)
+			}
+		})
 	}
 }
 
@@ -1507,7 +1606,7 @@ func TestTokenExchangeInterceptSkipMapsScopesAndPerExchangeIDToken(t *testing.T)
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(map[string]any{
 				"resource":              agentSrv.URL,
-				"authorization_servers": []string{agentSrv.URL},
+				"authorization_servers": []string{idp.URL, agentSrv.URL},
 			}); err != nil {
 				t.Errorf("encoding PRM: %v", err)
 			}
@@ -1541,6 +1640,10 @@ func TestTokenExchangeInterceptSkipMapsScopesAndPerExchangeIDToken(t *testing.T)
 				t.Errorf("encoding exchange response: %v", err)
 			}
 		})
+		mux.HandleFunc("GET /agent", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+agentSrv.URL+wellKnownResourceMetadata+`", scope="tasks:read tasks:write"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		})
 		agentSrv = httptest.NewServer(mux)
 		t.Cleanup(agentSrv.Close)
 		return idp, agentSrv, &exCalled, func() url.Values {
@@ -1550,35 +1653,52 @@ func TestTokenExchangeInterceptSkipMapsScopesAndPerExchangeIDToken(t *testing.T)
 		}
 	}
 
-	t.Run("Skip declines exchange and falls back to direct IdP sign-in", func(t *testing.T) {
+	t.Run("returning nil declines exchange, folds challenge scopes, and reuses direct grant", func(t *testing.T) {
 		t.Parallel()
 		idp, agentSrv, exCalled, _ := newExchangePair(t)
 		m := &Manager{
 			Clients: []Registration{{
 				Authority: idp.URL,
 				ClientID:  "shared-cli",
+				Scopes:    []string{"fallback"},
 				TokenExchange: &TokenExchangeConfig{
-					Intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+					Intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
 						if req.AuthParams == nil || req.Params == nil {
 							t.Errorf("TokenExchangeRequest maps = (%v, %v), want non-nil", req.AuthParams, req.Params)
 						}
-						req.Skip = true
-						return nil
+						return nil, nil
 					},
 				},
 			}},
 			Store: NewMemoryStore(),
 		}
-		g, err := m.SignIn(t.Context(), &Requirement{Endpoints: testEndpoints(idp), Resource: agentSrv.URL}, SignInOptions{ShowURL: oauthtest.Browser(t)})
+		req, err := m.Discover(t.Context(), agentSrv.URL+"/agent", nil)
+		if err != nil {
+			t.Fatalf("Manager.Discover() error = %v, want nil", err)
+		}
+		if diff := cmp.Diff([]string{"tasks:read", "tasks:write"}, req.ExchangeScopes); diff != "" {
+			t.Fatalf("Requirement.ExchangeScopes wrong result (-want +got) diff = %s", diff)
+		}
+		g, err := m.SignIn(t.Context(), req, SignInOptions{ShowURL: oauthtest.Browser(t)})
 		if err != nil {
 			t.Fatalf("Manager.SignIn() error = %v, want nil", err)
 		}
 		if g.Exchange != nil || exCalled.Load() != 0 {
 			t.Fatalf("Grant.Exchange = %+v, exchange calls = %d, want direct sign-in", g.Exchange, exCalled.Load())
 		}
+		if diff := cmp.Diff([]string{"tasks:read", "tasks:write"}, strings.Fields(idp.LastAuthorizeQuery().Get("scope"))); diff != "" {
+			t.Fatalf("IdP authorize scopes after nil skip wrong result (-want +got) diff = %s", diff)
+		}
+		reused, err := m.grantForRequirement(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Manager.grantForRequirement() error = %v, want nil", err)
+		}
+		if reused == nil || reused.AccessToken != g.AccessToken {
+			t.Fatalf("Manager.grantForRequirement() = %+v, want reused direct grant %q", reused, g.AccessToken)
+		}
 	})
 
-	t.Run("per-exchange UseIDToken, pre-initialized maps, Scopes, and IdP resource omission", func(t *testing.T) {
+	t.Run("per-target UseIDToken override in both directions, pre-initialized maps, and IdP resource omission", func(t *testing.T) {
 		t.Parallel()
 		idp, agentSrv, _, getExForm := newExchangePair(t)
 		m := &Manager{
@@ -1588,13 +1708,14 @@ func TestTokenExchangeInterceptSkipMapsScopesAndPerExchangeIDToken(t *testing.T)
 				OmitResource: false,
 				UseIDToken:   false,
 				TokenExchange: &TokenExchangeConfig{
-					UseIDToken: true,
-					Intercept: func(_ context.Context, req *TokenExchangeRequest) error {
+					UseIDToken: false,
+					Intercept: func(_ context.Context, target TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
+						req.UseIDToken = true
 						req.AuthParams["prompt"] = "select_account"
 						req.Params["actor_token"] = "act-1"
 						req.Scopes = append(req.Scopes, "offline_access")
-						req.Nonce = testResourceNoncer(req.Resource)
-						return nil
+						req.Nonce = testResourceNoncer(target.Resource)
+						return &req, nil
 					},
 				},
 			}},
@@ -1634,6 +1755,33 @@ func TestTokenExchangeInterceptSkipMapsScopesAndPerExchangeIDToken(t *testing.T)
 		if diff := cmp.Diff([]string{"offline_access", "tasks:read"}, g.Exchange.Scopes); diff != "" {
 			t.Fatalf("Grant.Exchange.Scopes wrong result (-want +got) diff = %s", diff)
 		}
+
+		idp2, agentSrv2, _, getExForm2 := newExchangePair(t)
+		m2 := &Manager{
+			Clients: []Registration{{
+				Authority:  idp2.URL,
+				ClientID:   "shared-cli",
+				UseIDToken: true,
+				TokenExchange: &TokenExchangeConfig{
+					UseIDToken: true,
+					Intercept: func(_ context.Context, _ TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) {
+						req.UseIDToken = false
+						return &req, nil
+					},
+				},
+			}},
+			Store: NewMemoryStore(),
+		}
+		g2, err := m2.SignIn(t.Context(), &Requirement{Endpoints: testEndpoints(idp2), Resource: agentSrv2.URL}, SignInOptions{ShowURL: oauthtest.Browser(t)})
+		if err != nil {
+			t.Fatalf("Manager.SignIn(override UseIDToken=false) error = %v, want nil", err)
+		}
+		if g2.AccessToken != "exchanged-token" || g2.Exchange == nil {
+			t.Fatalf("Manager.SignIn(override UseIDToken=false) = %+v, want exchanged grant", g2)
+		}
+		if got := getExForm2().Get("subject_token_type"); got != tokenTypeAccessToken {
+			t.Fatalf("exchange subject_token_type = %q, want %q", got, tokenTypeAccessToken)
+		}
 	})
 }
 
@@ -1651,11 +1799,11 @@ func TestTokenExchangeGrantIDAndPruningByExchangeScopes(t *testing.T) {
 	}
 	gCal := *base.clone()
 	gCal.AccessToken = "tok-cal"
-	gCal.Exchange = &ExchangeEndpoints{Issuer: "https://sts.example.com", Scopes: []string{"calendar:read"}}
+	gCal.Exchange = &GrantExchange{Issuer: "https://sts.example.com", Scopes: []string{"calendar:read"}}
 
 	gMail := *base.clone()
 	gMail.AccessToken = "tok-mail"
-	gMail.Exchange = &ExchangeEndpoints{Issuer: "https://sts.example.com", Scopes: []string{"mail:read"}}
+	gMail.Exchange = &GrantExchange{Issuer: "https://sts.example.com", Scopes: []string{"mail:read"}}
 
 	if gCal.ID() == gMail.ID() {
 		t.Fatalf("disjoint exchange scopes produced identical Grant.ID() = %q", gCal.ID())
@@ -1682,11 +1830,11 @@ func TestTokenExchangeGrantIDAndPruningByExchangeScopes(t *testing.T) {
 	gNarrowExWiderIdP := *base.clone()
 	gNarrowExWiderIdP.Scopes = []string{"email", "openid"}
 	gNarrowExWiderIdP.AccessToken = "tok-narrow-ex"
-	gNarrowExWiderIdP.Exchange = &ExchangeEndpoints{Issuer: "https://sts.example.com", Scopes: []string{"read"}}
+	gNarrowExWiderIdP.Exchange = &GrantExchange{Issuer: "https://sts.example.com", Scopes: []string{"read"}}
 
 	gWideEx := *base.clone()
 	gWideEx.AccessToken = "tok-wide-ex"
-	gWideEx.Exchange = &ExchangeEndpoints{Issuer: "https://sts.example.com", Scopes: []string{"admin", "read"}}
+	gWideEx.Exchange = &GrantExchange{Issuer: "https://sts.example.com", Scopes: []string{"admin", "read"}}
 
 	m2 := &Manager{
 		Clients: []Registration{{Authority: ep.Issuer, ClientID: "cli"}},
@@ -1705,7 +1853,7 @@ func TestTokenExchangeGrantIDAndPruningByExchangeScopes(t *testing.T) {
 	gSuperset := *base.clone()
 	gSuperset.Scopes = []string{"email", "openid"}
 	gSuperset.AccessToken = "tok-superset"
-	gSuperset.Exchange = &ExchangeEndpoints{Issuer: "https://sts.example.com", Scopes: []string{"admin", "read"}}
+	gSuperset.Exchange = &GrantExchange{Issuer: "https://sts.example.com", Scopes: []string{"admin", "read"}}
 	if err := m2.save(t.Context(), &gSuperset); err != nil {
 		t.Fatalf("Manager.save(gSuperset) error = %v", err)
 	}
@@ -1764,7 +1912,7 @@ func TestRejectedGrantErrorUpdatesResourceForSubpathMetadata(t *testing.T) {
 		AccessToken: "parent-tok",
 		Endpoints:   testEndpoints(idp),
 		ExpiresAt:   time.Now().Add(time.Hour),
-		Exchange:    &ExchangeEndpoints{Issuer: agentSrv.URL, Scopes: []string{"root:read"}},
+		Exchange:    &GrantExchange{Issuer: agentSrv.URL, Scopes: []string{"root:read"}},
 	}
 	subURL := agentSrv.URL + "/sub/agent"
 	prmURL := agentSrv.URL + "/.well-known/oauth-protected-resource/sub"
@@ -1835,7 +1983,7 @@ func TestRejectedGrantErrorPreservesResourceWhenMetadataUnchanged(t *testing.T) 
 			name: "exchanged grant with matching resource_metadata preserves root resource",
 			grant: func() *Grant {
 				g := baseGrant()
-				g.Exchange = &ExchangeEndpoints{
+				g.Exchange = &GrantExchange{
 					Issuer:              "https://sts.example.com",
 					Resource:            rootURL,
 					ResourceMetadataURL: rootPRM,
@@ -1850,7 +1998,7 @@ func TestRejectedGrantErrorPreservesResourceWhenMetadataUnchanged(t *testing.T) 
 			name: "exchanged grant without stored metadata URL preserves root resource for root well-known",
 			grant: func() *Grant {
 				g := baseGrant()
-				g.Exchange = &ExchangeEndpoints{
+				g.Exchange = &GrantExchange{
 					Issuer:   "https://sts.example.com",
 					Resource: rootURL,
 					Scopes:   []string{"tasks:read"},
@@ -1864,7 +2012,7 @@ func TestRejectedGrantErrorPreservesResourceWhenMetadataUnchanged(t *testing.T) 
 			name: "exchanged grant with new subpath resource_metadata updates resource to target",
 			grant: func() *Grant {
 				g := baseGrant()
-				g.Exchange = &ExchangeEndpoints{
+				g.Exchange = &GrantExchange{
 					Issuer:              "https://sts.example.com",
 					Resource:            rootURL,
 					ResourceMetadataURL: rootPRM,

@@ -49,29 +49,50 @@ const (
 	ClientAuthPost ClientAuthMethod = "client_secret_post"
 )
 
-// TokenExchangeRequest holds the discovered token-exchange target and the
-// parameters that [TokenExchangeConfig.Intercept] may customize before signing
-// in and exchanging tokens.
-type TokenExchangeRequest struct {
+// TokenExchangeTarget describes the RFC 8693 token-exchange server discovered
+// for a protected resource.
+type TokenExchangeTarget struct {
 	// Resource is the normalized RFC 8707 resource from the target's Protected
-	// Resource Metadata. Read-only.
+	// Resource Metadata.
 	Resource string
 	// Issuer is the issuer identifier of the discovered token-exchange server.
-	// Read-only.
 	Issuer string
 	// TokenEndpoint is the token endpoint of the discovered token-exchange
-	// server. Read-only.
+	// server.
 	TokenEndpoint string
+	// AuthorizationEndpoint is the authorization endpoint of the discovered
+	// server when it also supports interactive authorization flows; empty for
+	// token-exchange-only servers.
+	AuthorizationEndpoint string
+}
 
+// TokenExchangeRequest holds the customizable parameters for an RFC 8693 token
+// exchange and the preceding identity provider authorization request.
+// [TokenExchangeConfig.Intercept] receives the default request by value and
+// returns the request to send, or (nil, nil) to decline token exchange and
+// proceed with direct sign-in at the identity provider. Modify and return the
+// provided request to preserve defaults and step-up scopes.
+type TokenExchangeRequest struct {
+	// UseIDToken exchanges the identity provider's OpenID Connect id_token
+	// rather than its access_token for this target. Initialized from
+	// [Registration.UseIDToken] || [TokenExchangeConfig.UseIDToken]. When true,
+	// sign-in ensures the "openid" scope is requested and verifies a JWT nonce
+	// on authorization-code sign-in.
+	UseIDToken bool
+	// SubjectTokenType sets the RFC 8693 subject_token_type parameter when
+	// non-empty (for example "urn:ietf:params:oauth:token-type:jwt"). When
+	// empty, it defaults to "urn:ietf:params:oauth:token-type:id_token" when
+	// UseIDToken is true and "urn:ietf:params:oauth:token-type:access_token"
+	// otherwise.
+	SubjectTokenType string
 	// Scopes are the scopes requested on the RFC 8693 token exchange request,
 	// initialized from [Requirement.ExchangeScopes].
 	Scopes []string
 	// Nonce is the OpenID Connect authorization request nonce sent to the
 	// identity provider before token exchange, allowing the exchange server to
 	// bind the ID token to the target. Leaving it empty uses a random nonce.
-	// Setting a non-empty nonce requires [Registration.UseIDToken] or
-	// [TokenExchangeConfig.UseIDToken] and the authorization code flow
-	// (returning [ErrBrowserRequired] otherwise).
+	// Setting a non-empty nonce requires UseIDToken to be true and the
+	// authorization code flow (returning [ErrBrowserRequired] otherwise).
 	Nonce string
 	// AuthParams are extra query parameters appended to the identity provider's
 	// authorization URL, initialized as a non-nil map from
@@ -91,25 +112,36 @@ type TokenExchangeRequest struct {
 	// request, initialized as a non-nil map. Reserved token-exchange parameters
 	// cannot be set here.
 	Params map[string]string
-	// Skip, when set to true by [TokenExchangeConfig.Intercept], declines token
-	// exchange for this target and proceeds with direct sign-in at the identity
-	// provider.
-	Skip bool
 }
 
 // TokenExchangeConfig controls RFC 8693 token exchange when a target resource's
 // Protected Resource Metadata advertises a distinct authorization server
 // supporting urn:ietf:params:oauth:grant-type:token-exchange.
+//
+// By default, only non-interactive token-exchange servers (those omitting
+// authorization_endpoint in their RFC 8414 metadata) are selected so
+// alternative direct identity providers are not targeted; set
+// AllowInteractiveServers to also consider dual-purpose authorization servers
+// (such as Keycloak or Okta) that advertise both authorization_endpoint and
+// token-exchange support.
+//
+// To authenticate to a confidential token-exchange server (or send a client_id
+// to a public one) during token exchange, refresh, and revocation, add a
+// [Registration] in [Manager.Clients] whose Authority matches the exchange
+// server's issuer.
 type TokenExchangeConfig struct {
 	// Intercept, when set, is called after discovering a token-exchange server
-	// and before starting sign-in, allowing callers to customize the OIDC nonce,
-	// IdP authorization parameters, and RFC 8693 exchange request per target, or
-	// set Skip to decline token exchange.
-	Intercept func(ctx context.Context, req *TokenExchangeRequest) error `json:"-"`
+	// and before starting sign-in. It receives the discovered target and the
+	// default request parameters by value and returns the request to send, or
+	// (nil, nil) to decline token exchange and proceed with direct sign-in at
+	// the identity provider. Modify and return the provided req to preserve
+	// defaults and step-up scopes.
+	Intercept func(ctx context.Context, target TokenExchangeTarget, req TokenExchangeRequest) (*TokenExchangeRequest, error) `json:"-"`
 	// UseIDToken exchanges the identity provider's OpenID Connect id_token
 	// rather than its access_token without enabling [Registration.UseIDToken]
 	// for direct calls. When set, token-exchange sign-ins ensure the "openid"
 	// scope is requested and verify a JWT nonce on authorization-code sign-in.
+	// Intercept may override this per target via [TokenExchangeRequest.UseIDToken].
 	UseIDToken bool `json:"use_id_token,omitempty"`
 	// AuthParams replaces [Registration.AuthParams] on authorization requests
 	// that will be followed by token exchange, for example omitting
@@ -120,6 +152,13 @@ type TokenExchangeConfig struct {
 	// OmitResource leaves the RFC 8707 resource parameter out of RFC 8693 token
 	// exchange requests.
 	OmitResource bool `json:"omit_resource,omitempty"`
+	// AllowInteractiveServers allows selecting a distinct authorization server
+	// that advertises both authorization_endpoint and
+	// urn:ietf:params:oauth:grant-type:token-exchange, such as Keycloak or Okta.
+	// When false, servers advertising authorization_endpoint are skipped so
+	// alternative direct identity providers are not mistaken for token-exchange
+	// servers.
+	AllowInteractiveServers bool `json:"allow_interactive_servers,omitempty"`
 }
 
 // Registration is a client registration from configuration.
