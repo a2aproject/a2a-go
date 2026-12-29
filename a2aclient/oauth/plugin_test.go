@@ -556,7 +556,7 @@ func TestPluginAfterUnauthenticated(t *testing.T) {
 			manager:  func(t *testing.T) *Manager { return newManager(as) },
 			answers:  []error{unauthenticated(bearer)},
 			wantSent: [][]string{nil},
-			want:     &SignInRequiredError{Requirement: &Requirement{Endpoints: testEndpoints(as), Resource: agent}},
+			want:     &SignInRequiredError{Requirement: &Requirement{Endpoints: testEndpoints(as), Resource: agent, ResourceMetadataURL: prm.URL + "/prm"}},
 		},
 		{
 			name: "bearer challenge picks the grant of the server's client",
