@@ -66,13 +66,19 @@ func (h *jsonrpcHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}()
 
 	var payload jsonrpc.ServerRequest
-	if err := utils.DecodeJSON(req.Body, &payload); err != nil {
+	dec := json.NewDecoder(req.Body)
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
 		requestErr := a2a.ErrParseError
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) {
 			requestErr = a2a.ErrInvalidRequest
 		}
 		h.writeJSONRPCError(ctx, rw, requestErr, nil)
+		return
+	}
+	if err := utils.ExpectEOF(dec); err != nil {
+		h.writeJSONRPCError(ctx, rw, a2a.ErrParseError, nil)
 		return
 	}
 
