@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -55,6 +56,7 @@ type tokenClient struct {
 	timeout time.Duration
 	now     func() time.Time
 	sleep   func(ctx context.Context, d time.Duration) error
+	auth    clientAuth
 }
 
 func (c tokenClient) fetcher() fetcher {
@@ -66,6 +68,15 @@ func (c tokenClient) fetcher() fetcher {
 	default:
 		return fetcher{client: defaultHTTPClient}
 	}
+}
+
+func (c tokenClient) authFetcher(clientID string) fetcher {
+	f := c.fetcher()
+	f.auth = c.auth
+	if f.auth.clientID == "" {
+		f.auth.clientID = clientID
+	}
+	return f
 }
 
 func (c tokenClient) clock() time.Time {
@@ -97,6 +108,14 @@ func (c tokenClient) newGrant(e Endpoints, key grantKey, omitResource bool, t *t
 	return g
 }
 
+func (c tokenClient) newIDTokenGrant(e Endpoints, key grantKey, omitResource bool, t *tokenResponse, expiry time.Time) *Grant {
+	now := c.clock()
+	g := &Grant{Endpoints: e, CreatedAt: now.UTC(), OmitResource: omitResource}
+	g.setKey(key)
+	g.applyIDToken(t, now, expiry)
+	return g
+}
+
 // authorizationRequest is an authorization code request with PKCE (RFC 7636).
 // The fields are exported so a caller can keep the request until the redirect
 // comes back, but State and Verifier must stay secret.
@@ -109,6 +128,8 @@ type authorizationRequest struct {
 	State string
 	// Verifier is the PKCE code verifier sent with the code exchange.
 	Verifier string
+	// Nonce binds an OpenID Connect ID token to this authorization request.
+	Nonce string
 	// Endpoints are the endpoints of the authorization server.
 	Endpoints Endpoints
 	// Key identifies the grant being requested.
@@ -116,6 +137,16 @@ type authorizationRequest struct {
 	// OmitResource reports that the request leaves out the RFC 8707 resource
 	// indicator; the code exchange and the grant's refreshes leave it out too.
 	OmitResource bool
+	// UseIDToken reports that the code exchange stores id_token instead of
+	// access_token.
+	UseIDToken bool
+}
+
+type authRequestOptions struct {
+	OmitResource bool
+	UseIDToken   bool
+	Nonce        string
+	AuthParams   map[string]string
 }
 
 // newAuthorizationRequest builds an authorization code request with PKCE for the
@@ -124,6 +155,10 @@ type authorizationRequest struct {
 // of their choosing (RFC 8252 §7.3). It returns [ErrNoAuthorizationEndpoint]
 // when the server only offers the device authorization grant.
 func newAuthorizationRequest(e Endpoints, key grantKey, redirectURI string, omitResource bool) (*authorizationRequest, error) {
+	return newAuthorizationRequestWithOptions(e, key, redirectURI, authRequestOptions{OmitResource: omitResource})
+}
+
+func newAuthorizationRequestWithOptions(e Endpoints, key grantKey, redirectURI string, opts authRequestOptions) (*authorizationRequest, error) {
 	if err := checkKeyIssuer(e, key); err != nil {
 		return nil, err
 	}
@@ -140,15 +175,33 @@ func newAuthorizationRequest(e Endpoints, key grantKey, redirectURI string, omit
 	if redirectURI == "" {
 		return nil, errors.New("no redirect URI")
 	}
+	nonce := opts.Nonce
+	if opts.UseIDToken && nonce == "" {
+		nonce = rand.Text()
+	}
 	ar := &authorizationRequest{
 		RedirectURI:  redirectURI,
 		State:        rand.Text(),
 		Verifier:     newVerifier(),
+		Nonce:        nonce,
 		Endpoints:    e,
 		Key:          key,
-		OmitResource: omitResource,
+		OmitResource: opts.OmitResource,
+		UseIDToken:   opts.UseIDToken,
 	}
 	q := authURL.Query()
+	if len(opts.AuthParams) > 0 {
+		keys := make([]string, 0, len(opts.AuthParams))
+		for k := range opts.AuthParams {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if k != "" && !reservedAuthParams[strings.ToLower(k)] {
+				q.Set(k, opts.AuthParams[k])
+			}
+		}
+	}
 	q.Set("response_type", "code")
 	q.Set("client_id", key.ClientID)
 	q.Set("redirect_uri", redirectURI)
@@ -158,8 +211,11 @@ func newAuthorizationRequest(e Endpoints, key grantKey, redirectURI string, omit
 	if len(key.Scopes) > 0 {
 		q.Set("scope", strings.Join(key.Scopes, " "))
 	}
-	if r := resourceIndicator(key, omitResource); r != "" {
+	if r := resourceIndicator(key, opts.OmitResource); r != "" {
 		q.Set("resource", r)
+	}
+	if ar.Nonce != "" {
+		q.Set("nonce", ar.Nonce)
 	}
 	authURL.RawQuery = q.Encode()
 	ar.URL = authURL.String()
@@ -201,7 +257,18 @@ func (c tokenClient) ExchangeCode(ctx context.Context, ar *authorizationRequest,
 	form.Set("code", code)
 	form.Set("redirect_uri", ar.RedirectURI)
 	form.Set("code_verifier", ar.Verifier)
-	t, err := c.fetcher().token(ctx, ar.Endpoints.Token, form)
+	f := c.authFetcher(ar.Key.ClientID)
+	if ar.UseIDToken {
+		t, nonce, expiry, err := f.idToken(ctx, ar.Endpoints.Token, ar.Key.Issuer, ar.Key.ClientID, c.clock(), form)
+		if err != nil {
+			return nil, err
+		}
+		if ar.Nonce != "" && subtle.ConstantTimeCompare([]byte(nonce), []byte(ar.Nonce)) != 1 {
+			return nil, errors.New("id_token nonce does not match the authorization request")
+		}
+		return c.newIDTokenGrant(ar.Endpoints, ar.Key, ar.OmitResource, t, expiry), nil
+	}
+	t, err := f.token(ctx, ar.Endpoints.Token, form)
 	if err != nil {
 		return nil, err
 	}
@@ -230,6 +297,8 @@ type deviceAuthorization struct {
 	// OmitResource reports that the request left out the RFC 8707 resource
 	// indicator; the polls and the grant's refreshes leave it out too.
 	OmitResource bool
+	// UseIDToken reports that polling stores id_token instead of access_token.
+	UseIDToken bool
 
 	deviceCode string
 }
@@ -263,7 +332,7 @@ func (c tokenClient) StartDeviceAuthorization(ctx context.Context, e Endpoints, 
 		form.Set("resource", r)
 	}
 	var resp deviceAuthorizationResponse
-	if err := c.fetcher().postForm(ctx, e.DeviceAuthorization, form, &resp); err != nil {
+	if err := c.authFetcher(key.ClientID).postForm(ctx, e.DeviceAuthorization, form, &resp); err != nil {
 		return nil, fmt.Errorf("starting the device authorization: %w", err)
 	}
 	verification := resp.VerificationURI
@@ -324,9 +393,22 @@ func (c tokenClient) PollDeviceAuthorization(ctx context.Context, da *deviceAuth
 		}
 		form := tokenForm(grantTypeDeviceCode, da.Key.ClientID, resourceIndicator(da.Key, da.OmitResource))
 		form.Set("device_code", da.deviceCode)
-		t, err := c.fetcher().token(pollCtx, da.Endpoints.Token, form)
+		f := c.authFetcher(da.Key.ClientID)
+		var (
+			t      *tokenResponse
+			expiry time.Time
+			err    error
+		)
+		if da.UseIDToken {
+			t, _, expiry, err = f.idToken(pollCtx, da.Endpoints.Token, da.Key.Issuer, da.Key.ClientID, c.clock(), form)
+		} else {
+			t, err = f.token(pollCtx, da.Endpoints.Token, form)
+		}
 		switch {
 		case err == nil:
+			if da.UseIDToken {
+				return c.newIDTokenGrant(da.Endpoints, da.Key, da.OmitResource, t, expiry), nil
+			}
 			return c.newGrant(da.Endpoints, da.Key, da.OmitResource, t), nil
 		case pollCtx.Err() != nil && ctx.Err() == nil:
 			return nil, fmt.Errorf("the device code expired before the request was approved: %w", pollCtx.Err())
@@ -371,7 +453,17 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 	}
 	form := tokenForm(grantTypeRefreshToken, g.ClientID, resourceIndicator(g.key(), g.OmitResource))
 	form.Set("refresh_token", g.RefreshToken)
-	t, err := c.fetcher().token(ctx, g.Endpoints.Token, form)
+	f := c.authFetcher(g.ClientID)
+	if g.UseIDToken {
+		t, _, expiry, err := f.idToken(ctx, g.Endpoints.Token, g.Issuer, g.ClientID, c.clock(), form)
+		if err != nil {
+			return nil, err
+		}
+		updated := g.clone()
+		updated.applyIDToken(t, c.clock(), expiry)
+		return updated, nil
+	}
+	t, err := f.token(ctx, g.Endpoints.Token, form)
 	if err != nil {
 		return nil, err
 	}
@@ -381,9 +473,16 @@ func (c tokenClient) Refresh(ctx context.Context, g *Grant) (*Grant, error) {
 }
 
 // Revoke revokes the grant's refresh token, or its access token when it has none
-// (RFC 7009). It returns [ErrNoRevocationEndpoint] when the server does not
-// support revocation.
+// (RFC 7009). An ID-token-only grant without a refresh token is not revocable
+// under RFC 7009 and returns nil without calling the revocation endpoint. It
+// returns [ErrNoRevocationEndpoint] when the server does not support revocation.
 func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
+	if g.UseIDToken && g.RefreshToken == "" {
+		if g.AccessToken == "" {
+			return errors.New("the grant has no token to revoke")
+		}
+		return nil
+	}
 	if g.Endpoints.Revocation == "" {
 		return fmt.Errorf("%w: %s", ErrNoRevocationEndpoint, g.Endpoints.Issuer)
 	}
@@ -395,7 +494,7 @@ func (c tokenClient) Revoke(ctx context.Context, g *Grant) error {
 		return errors.New("the grant has no token to revoke")
 	}
 	form := url.Values{"token": {token}, "token_type_hint": {hint}, "client_id": {g.ClientID}}
-	return c.fetcher().postForm(ctx, g.Endpoints.Revocation, form, nil)
+	return c.authFetcher(g.ClientID).postForm(ctx, g.Endpoints.Revocation, form, nil)
 }
 
 // checkKeyIssuer checks that key is for the authorization server of e, unless e

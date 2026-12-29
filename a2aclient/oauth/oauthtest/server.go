@@ -77,10 +77,20 @@ type ServerOptions struct {
 	DenyAuthorization bool
 	// TLS serves https with the certificate returned by [AuthServer.Certificate].
 	TLS bool
+	// ClientSecret requires token, device authorization and revocation requests
+	// to include this client_secret.
+	ClientSecret string
+	// ClientAuthMethod restricts how ClientSecret must be sent when non-empty:
+	// "client_secret_basic" or "client_secret_post". Empty accepts either.
+	ClientAuthMethod string
+	// IDTokens includes a JWT id_token in token and refresh responses when the
+	// "openid" scope was requested, echoing the authorization request's nonce
+	// on the initial exchange.
+	IDTokens bool
 }
 
 type codeGrant struct {
-	clientID, redirectURI, challenge, resource, scope string
+	clientID, redirectURI, challenge, resource, scope, nonce string
 }
 
 type tokenInfo struct {
@@ -262,12 +272,65 @@ func (s *AuthServer) authorize(w http.ResponseWriter, r *http.Request) {
 			challenge:   q.Get("code_challenge"),
 			resource:    q.Get("resource"),
 			scope:       q.Get("scope"),
+			nonce:       q.Get("nonce"),
 		}
 		s.mu.Unlock()
 		back.Set("code", code)
 	}
 	redirect.RawQuery = back.Encode()
 	http.Redirect(w, r, redirect.String(), http.StatusFound)
+}
+
+func (s *AuthServer) authenticateClient(w http.ResponseWriter, r *http.Request) (string, bool) {
+	rawAuth := r.Header.Get("Authorization")
+	hasBasic := strings.HasPrefix(rawAuth, "Basic ")
+	hasFormID := r.PostForm.Has("client_id")
+	hasFormSecret := r.PostForm.Has("client_secret")
+	if hasBasic && (hasFormID || hasFormSecret) {
+		oauthError(r.Context(), w, "invalid_request")
+		return "", false
+	}
+	var clientID, clientSecret, method string
+	if hasBasic {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(rawAuth, "Basic "))
+		if err != nil {
+			oauthError(r.Context(), w, "invalid_client")
+			return "", false
+		}
+		rawID, rawSecret, ok := strings.Cut(string(decoded), ":")
+		if !ok {
+			oauthError(r.Context(), w, "invalid_client")
+			return "", false
+		}
+		id, err1 := url.QueryUnescape(rawID)
+		sec, err2 := url.QueryUnescape(rawSecret)
+		if err1 != nil || err2 != nil {
+			oauthError(r.Context(), w, "invalid_client")
+			return "", false
+		}
+		clientID, clientSecret, method = id, sec, "client_secret_basic"
+	} else {
+		clientID = r.PostForm.Get("client_id")
+		clientSecret = r.PostForm.Get("client_secret")
+		if hasFormSecret {
+			method = "client_secret_post"
+		}
+	}
+	if s.opts.ClientSecret != "" {
+		if clientSecret != s.opts.ClientSecret {
+			oauthError(r.Context(), w, "invalid_client")
+			return "", false
+		}
+		if s.opts.ClientAuthMethod != "" && method != s.opts.ClientAuthMethod {
+			oauthError(r.Context(), w, "invalid_client")
+			return "", false
+		}
+	}
+	return clientID, true
+}
+
+func hasOpenIDScope(scope string) bool {
+	return slices.Contains(strings.Fields(scope), "openid")
 }
 
 func (s *AuthServer) token(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +341,10 @@ func (s *AuthServer) token(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.forms["/token"] = r.PostForm
+	clientID, ok := s.authenticateClient(w, r)
+	if !ok {
+		return
+	}
 	switch r.PostForm.Get("grant_type") {
 	case "authorization_code":
 		c, ok := s.codes[r.PostForm.Get("code")]
@@ -286,31 +353,40 @@ func (s *AuthServer) token(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case !ok:
 			oauthError(r.Context(), w, "invalid_grant")
-		case c.clientID != r.PostForm.Get("client_id") || c.redirectURI != r.PostForm.Get("redirect_uri"):
+		case c.clientID != clientID || c.redirectURI != r.PostForm.Get("redirect_uri"):
 			oauthError(r.Context(), w, "invalid_grant")
 		case base64.RawURLEncoding.EncodeToString(sum[:]) != c.challenge:
 			oauthError(r.Context(), w, "invalid_grant")
 		default:
-			s.issue(r.Context(), w, c.clientID, firstNonEmpty(r.PostForm.Get("resource"), c.resource), c.scope)
+			s.issue(r.Context(), w, c.clientID, firstNonEmpty(r.PostForm.Get("resource"), c.resource), c.scope, c.nonce)
 		}
 	case "refresh_token":
 		info, ok := s.refresh[r.PostForm.Get("refresh_token")]
-		if !ok || info.revoked || info.clientID != r.PostForm.Get("client_id") {
+		if !ok || info.revoked || info.clientID != clientID {
 			oauthError(r.Context(), w, "invalid_grant")
 			return
 		}
 		if s.opts.RotateRefreshTokens {
 			info.revoked = true
-			s.issue(r.Context(), w, info.clientID, info.resource, info.scope)
+			s.issue(r.Context(), w, info.clientID, info.resource, info.scope, "")
 			return
 		}
+		exp := time.Now().Add(s.opts.TokenLifetime)
 		access := rand.Text()
-		s.access[access] = &tokenInfo{clientID: info.clientID, resource: info.resource, scope: info.scope, expires: time.Now().Add(s.opts.TokenLifetime)}
-		writeJSON(r.Context(), w, http.StatusOK, map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": int(s.opts.TokenLifetime / time.Second)})
+		s.access[access] = &tokenInfo{clientID: info.clientID, resource: info.resource, scope: info.scope, expires: exp}
+		resp := map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": int(s.opts.TokenLifetime / time.Second)}
+		if s.opts.IDTokens && hasOpenIDScope(info.scope) {
+			idTok := s.makeIDToken(info.clientID, "", exp)
+			s.access[idTok] = &tokenInfo{clientID: info.clientID, resource: info.resource, scope: info.scope, expires: exp}
+			resp["id_token"] = idTok
+		}
+		writeJSON(r.Context(), w, http.StatusOK, resp)
 	case "urn:ietf:params:oauth:grant-type:device_code":
 		d, ok := s.devices[r.PostForm.Get("device_code")]
 		switch {
 		case !ok:
+			oauthError(r.Context(), w, "invalid_grant")
+		case d.clientID != clientID:
 			oauthError(r.Context(), w, "invalid_grant")
 		case d.denied:
 			oauthError(r.Context(), w, "access_denied")
@@ -321,7 +397,7 @@ func (s *AuthServer) token(w http.ResponseWriter, r *http.Request) {
 			oauthError(r.Context(), w, "authorization_pending")
 		default:
 			delete(s.devices, r.PostForm.Get("device_code"))
-			s.issue(r.Context(), w, d.clientID, firstNonEmpty(r.PostForm.Get("resource"), d.resource), d.scope)
+			s.issue(r.Context(), w, d.clientID, firstNonEmpty(r.PostForm.Get("resource"), d.resource), d.scope, "")
 		}
 	default:
 		oauthError(r.Context(), w, "unsupported_grant_type")
@@ -329,28 +405,61 @@ func (s *AuthServer) token(w http.ResponseWriter, r *http.Request) {
 }
 
 // issue writes a token response; s.mu must be held.
-func (s *AuthServer) issue(ctx context.Context, w http.ResponseWriter, clientID, resource, scope string) {
+func (s *AuthServer) issue(ctx context.Context, w http.ResponseWriter, clientID, resource, scope, nonce string) {
+	exp := time.Now().Add(s.opts.TokenLifetime)
 	access, refresh := rand.Text(), rand.Text()
-	s.access[access] = &tokenInfo{clientID: clientID, resource: resource, scope: scope, expires: time.Now().Add(s.opts.TokenLifetime)}
+	s.access[access] = &tokenInfo{clientID: clientID, resource: resource, scope: scope, expires: exp}
 	s.refresh[refresh] = &tokenInfo{clientID: clientID, resource: resource, scope: scope}
-	writeJSON(ctx, w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"access_token":  access,
 		"token_type":    "Bearer",
 		"expires_in":    int(s.opts.TokenLifetime / time.Second),
 		"refresh_token": refresh,
 		"scope":         scope,
-	})
+	}
+	if s.opts.IDTokens && hasOpenIDScope(scope) {
+		idTok := s.makeIDToken(clientID, nonce, exp)
+		s.access[idTok] = &tokenInfo{clientID: clientID, resource: resource, scope: scope, expires: exp}
+		resp["id_token"] = idTok
+	}
+	writeJSON(ctx, w, http.StatusOK, resp)
+}
+
+func (s *AuthServer) makeIDToken(clientID, nonce string, exp time.Time) string {
+	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	claims := map[string]any{
+		"iss": s.URL,
+		"aud": clientID,
+		"sub": "user-123",
+		"exp": exp.Unix(),
+		"jti": rand.Text(),
+	}
+	if nonce != "" {
+		claims["nonce"] = nonce
+	}
+	payload, _ := json.Marshal(claims)
+	return base64.RawURLEncoding.EncodeToString(header) + "." +
+		base64.RawURLEncoding.EncodeToString(payload) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte("sig"))
 }
 
 func (s *AuthServer) device(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil || r.PostForm.Get("client_id") == "" {
+	if err := r.ParseForm(); err != nil {
+		oauthError(r.Context(), w, "invalid_request")
+		return
+	}
+	clientID, ok := s.authenticateClient(w, r)
+	if !ok {
+		return
+	}
+	if clientID == "" {
 		oauthError(r.Context(), w, "invalid_request")
 		return
 	}
 	dc, uc := rand.Text(), rand.Text()[:8]
 	s.mu.Lock()
 	s.forms["/device"] = r.PostForm
-	s.devices[dc] = &deviceGrant{clientID: r.PostForm.Get("client_id"), resource: r.PostForm.Get("resource"), scope: r.PostForm.Get("scope"), userCode: uc}
+	s.devices[dc] = &deviceGrant{clientID: clientID, resource: r.PostForm.Get("resource"), scope: r.PostForm.Get("scope"), userCode: uc}
 	s.mu.Unlock()
 	writeJSON(r.Context(), w, http.StatusOK, map[string]any{
 		"device_code":               dc,
@@ -381,6 +490,9 @@ func (s *AuthServer) activate(w http.ResponseWriter, r *http.Request) {
 func (s *AuthServer) revoke(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		oauthError(r.Context(), w, "invalid_request")
+		return
+	}
+	if _, ok := s.authenticateClient(w, r); !ok {
 		return
 	}
 	tok := r.PostForm.Get("token")
