@@ -1795,6 +1795,103 @@ func TestRejectedGrantErrorUpdatesResourceForSubpathMetadata(t *testing.T) {
 	}
 }
 
+func TestRejectedGrantErrorPreservesResourceWhenMetadataUnchanged(t *testing.T) {
+	t.Parallel()
+	const (
+		rootURL = "https://agent.example.com"
+		subURL  = "https://agent.example.com/a2a/v1/rpc"
+		rootPRM = "https://agent.example.com/.well-known/oauth-protected-resource"
+		subPRM  = "https://agent.example.com/.well-known/oauth-protected-resource/a2a/v1"
+	)
+	ep := Endpoints{
+		Issuer:        "https://idp.example.com",
+		Authorization: "https://idp.example.com/auth",
+		Token:         "https://idp.example.com/token",
+	}
+	baseGrant := func() *Grant {
+		return &Grant{
+			Issuer:      ep.Issuer,
+			ClientID:    "cli",
+			Resource:    rootURL,
+			Scopes:      []string{"openid"},
+			AccessToken: "tok",
+			Endpoints:   ep,
+		}
+	}
+
+	tests := []struct {
+		name         string
+		grant        func() *Grant
+		metaURL      string
+		wantResource string
+	}{
+		{
+			name:         "non-exchange grant preserves root resource",
+			grant:        baseGrant,
+			metaURL:      rootPRM,
+			wantResource: rootURL,
+		},
+		{
+			name: "exchanged grant with matching resource_metadata preserves root resource",
+			grant: func() *Grant {
+				g := baseGrant()
+				g.Exchange = &ExchangeEndpoints{
+					Issuer:              "https://sts.example.com",
+					Resource:            rootURL,
+					ResourceMetadataURL: rootPRM,
+					Scopes:              []string{"tasks:read"},
+				}
+				return g
+			},
+			metaURL:      rootPRM,
+			wantResource: rootURL,
+		},
+		{
+			name: "exchanged grant without stored metadata URL preserves root resource for root well-known",
+			grant: func() *Grant {
+				g := baseGrant()
+				g.Exchange = &ExchangeEndpoints{
+					Issuer:   "https://sts.example.com",
+					Resource: rootURL,
+					Scopes:   []string{"tasks:read"},
+				}
+				return g
+			},
+			metaURL:      rootPRM,
+			wantResource: rootURL,
+		},
+		{
+			name: "exchanged grant with new subpath resource_metadata updates resource to target",
+			grant: func() *Grant {
+				g := baseGrant()
+				g.Exchange = &ExchangeEndpoints{
+					Issuer:              "https://sts.example.com",
+					Resource:            rootURL,
+					ResourceMetadataURL: rootPRM,
+					Scopes:              []string{"tasks:read"},
+				}
+				return g
+			},
+			metaURL:      subPRM,
+			wantResource: subURL,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			chs := parseChallenges([]string{`Bearer error="insufficient_scope", scope="tasks:write", resource_metadata="` + tc.metaURL + `"`})
+			got := rejectedGrantError(tc.grant(), subURL, chs, a2a.ErrUnauthorized)
+			if got.Requirement.Resource != tc.wantResource {
+				t.Fatalf("rejectedGrantError().Requirement.Resource = %q, want %q", got.Requirement.Resource, tc.wantResource)
+			}
+			if got.Requirement.ResourceMetadataURL != tc.metaURL {
+				t.Fatalf("rejectedGrantError().Requirement.ResourceMetadataURL = %q, want %q", got.Requirement.ResourceMetadataURL, tc.metaURL)
+			}
+		})
+	}
+}
+
 func TestPluginCardFallbackReusesPRMWithoutRefetch(t *testing.T) {
 	t.Parallel()
 	idp := oauthtest.NewAuthServer(t, oauthtest.ServerOptions{OIDCOnly: true, IDTokens: true})

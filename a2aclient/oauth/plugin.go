@@ -355,9 +355,12 @@ func rejectedGrantError(g *Grant, baseURL string, chs []challenge, err error) *S
 	r := g.requirement()
 	bc, ok := bearerChallenge(chs)
 	if ok && bc.Params["resource_metadata"] != "" {
-		r.ResourceMetadataURL = bc.Params["resource_metadata"]
-		if target := NormalizeResource(baseURL); target != "" && target != r.Resource {
-			r.Resource = target
+		metaURL := bc.Params["resource_metadata"]
+		r.ResourceMetadataURL = metaURL
+		if g.Exchange != nil && !isSameResourceMetadata(g, metaURL) {
+			if target := NormalizeResource(baseURL); target != "" && target != r.Resource {
+				r.Resource = target
+			}
 		}
 	}
 	if !ok || bc.Params["error"] != "insufficient_scope" {
@@ -369,6 +372,17 @@ func rejectedGrantError(g *Grant, baseURL string, chs []challenge, err error) *S
 		r.Scopes = normalizeScopes(slices.Concat(r.Scopes, splitScopes(bc.Params["scope"])))
 	}
 	return &SignInRequiredError{Requirement: r, Reason: "the agent asked for more scopes than the stored grant has", Err: err}
+}
+
+func isSameResourceMetadata(g *Grant, metaURL string) bool {
+	if g.Exchange.ResourceMetadataURL != "" {
+		return metaURL == g.Exchange.ResourceMetadataURL
+	}
+	u, err := url.Parse(NormalizeResource(g.Resource))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return slices.Contains(resourceMetadataURLs(u), metaURL)
 }
 
 // checkTokenDestination refuses to send a bearer token where it would travel in
