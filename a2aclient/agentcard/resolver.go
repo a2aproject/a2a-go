@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -192,6 +193,13 @@ func readCardFile(u *url.URL) ([]byte, error) {
 		return nil, fmt.Errorf("file URL %q has no path", u)
 	}
 
+	if runtime.GOOS == "windows" && len(path) >= 4 && path[0] == '/' && path[2:4] == ":/" {
+		// A local drive-letter URI has an extra leading slash compared with a Windows path.
+		drive := path[1]
+		if ('A' <= drive && drive <= 'Z') || ('a' <= drive && drive <= 'z') {
+			path = path[1:]
+		}
+	}
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read card file: %w", err)
