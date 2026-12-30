@@ -198,3 +198,40 @@ type heartbeaterLease struct {
 
 func (l *heartbeaterLease) HeartbeatInterval() time.Duration { return time.Second }
 func (l *heartbeaterLease) Heartbeat(context.Context) error  { return nil }
+
+func TestInMemoryQueue_CancelAllowedWhenQuotaFull(t *testing.T) {
+	queue := NewInMemory(nil)
+	execStarted := make(chan struct{})
+	releaseExec := make(chan struct{})
+	cancelCalled := make(chan a2a.TaskID, 1)
+
+	queue.RegisterHandler(
+		HandlerConfig{Limiter: limiter.ConcurrencyConfig{MaxExecutions: 1}},
+		func(ctx context.Context, p *Payload) (a2a.SendMessageResult, error) {
+			if p.Type == PayloadTypeExecute {
+				close(execStarted)
+				<-releaseExec
+				return nil, nil
+			}
+			if p.Type == PayloadTypeCancel {
+				cancelCalled <- p.TaskID
+			}
+			return nil, nil
+		},
+	)
+
+	tid := a2a.NewTaskID()
+	if _, err := queue.Write(t.Context(), &Payload{Type: PayloadTypeExecute, TaskID: tid}); err != nil {
+		t.Fatalf("execute Write() error = %v", err)
+	}
+	<-execStarted
+
+	// Execution quota is full, but cancel must still proceed.
+	if _, err := queue.Write(t.Context(), &Payload{Type: PayloadTypeCancel, TaskID: tid}); err != nil {
+		t.Fatalf("cancel Write() error = %v, want nil", err)
+	}
+	if got := <-cancelCalled; got != tid {
+		t.Fatalf("cancel handler got task %q, want %q", got, tid)
+	}
+	close(releaseExec)
+}

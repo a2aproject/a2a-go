@@ -37,10 +37,12 @@ type pushQueue struct {
 func NewPushQueue(writer Writer) (Queue, HandlerFn) {
 	queue := &pushQueue{Writer: writer}
 	handler := HandlerFn(func(ctx context.Context, p *Payload) (a2a.SendMessageResult, error) {
-		if !queue.concurrencyQuota.tryAcquire() {
-			return nil, ErrConcurrencyLimitExceeded
+		if p.Type != PayloadTypeCancel {
+			if !queue.concurrencyQuota.tryAcquire() {
+				return nil, ErrConcurrencyLimitExceeded
+			}
+			defer queue.concurrencyQuota.release()
 		}
-		defer queue.concurrencyQuota.release()
 		return queue.handlerFn(ctx, p)
 	})
 	return queue, handler
