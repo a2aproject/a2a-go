@@ -15,11 +15,13 @@
 package a2aacp
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"mime"
 	"net/http"
 	"slices"
@@ -360,20 +362,24 @@ func rawBlock(i int, p *a2a.Part, data a2a.Raw, caps acp.PromptCapabilities) (ac
 			mimeType = "text/plain"
 		}
 	}
-	encoded := base64.StdEncoding.EncodeToString(data)
 	base := mediaType(mimeType)
 	refuse := fmt.Errorf("the agent does not accept %s attachments", mimeType)
-	switch {
-	case strings.HasPrefix(base, "image/") && caps.Image:
-		return acp.ContentBlock{Type: "image", Data: encoded, MimeType: mimeType}, nil
-	case strings.HasPrefix(base, "audio/") && caps.Audio:
-		return acp.ContentBlock{Type: "audio", Data: encoded, MimeType: mimeType}, nil
-	case !caps.EmbeddedContext:
-		return acp.ContentBlock{}, refuse
-	}
 	name := p.Filename
 	if name == "" {
 		name = fmt.Sprintf("part-%d", i)
+	}
+	switch {
+	case strings.HasPrefix(base, "image/") && caps.Image:
+		if base == "image/png" {
+			if _, err := png.DecodeConfig(bytes.NewReader(data)); err != nil {
+				return acp.ContentBlock{}, fmt.Errorf("attachment %q has an invalid PNG header", name)
+			}
+		}
+		return acp.ContentBlock{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: mimeType}, nil
+	case strings.HasPrefix(base, "audio/") && caps.Audio:
+		return acp.ContentBlock{Type: "audio", Data: base64.StdEncoding.EncodeToString(data), MimeType: mimeType}, nil
+	case !caps.EmbeddedContext:
+		return acp.ContentBlock{}, refuse
 	}
 	res := &acp.EmbeddedResource{URI: "attachment:" + name, MimeType: mimeType}
 	switch {
@@ -383,7 +389,7 @@ func rawBlock(i int, p *a2a.Part, data a2a.Raw, caps acp.PromptCapabilities) (ac
 		}
 		res.Text = string(data)
 	case base == "application/pdf":
-		res.Blob = encoded
+		res.Blob = base64.StdEncoding.EncodeToString(data)
 	default:
 		return acp.ContentBlock{}, refuse
 	}
